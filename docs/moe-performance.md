@@ -4,6 +4,8 @@ The [pinned Qwen3-Coder-30B-A3B-Instruct Q4_K_M](plan.md#reference-artifacts) ha
 
 **Recommendation.** Start with the default round-robin placement. Test calibration on a separate workload before adopting it. Balanced placement had the best raw decode speed here. Round-robin finished the scored workload sooner with fewer generated tokens.
 
+For longer responses, see [sustained MoE decode](sustained-moe.md) for a separate comparison with rolling expert placement and the same llama.cpp peer.
+
 ## Time per correct answer
 
 The [ten questions](../tests/qwen-answers.json) cover extraction, arithmetic, code reading and classification. We ran one greedy pass for each configuration with a 32-token cap and no prompt reuse. All configurations passed the same seven cases. The two calibrated configurations used a trace from a separate code completion. Times include failed attempts, exclude loading and warm-up, and divide by seven.

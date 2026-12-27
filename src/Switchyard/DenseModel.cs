@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Switchyard;
 
@@ -139,7 +140,7 @@ internal sealed partial class DenseModel : IDisposable
         embeddings.ReadRow(token, state.X);
         // All query and key heads, including replay passes, use the same angles.
         for (var i = 0; i < ropeFrequencies.Length; i++)
-            state.Rotation[i] = MathF.SinCos(position * ropeFrequencies[i]);
+            (state.Rotation[i], state.Rotation[i + ropeFrequencies.Length]) = MathF.SinCos(position * ropeFrequencies[i]);
     }
 
     private void Forward(State state, int token, int position, CancellationToken cancellation)
@@ -197,6 +198,7 @@ internal sealed partial class DenseModel : IDisposable
             {
                 state.MatVec.Multiply(state.Normalized, layer.Router, state.RouterScores);
                 state.EvaluateExperts(layer, [state], position, cancellation);
+                state.Rolling?.Observe(i, state.Choices);
             }
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();
@@ -234,20 +236,41 @@ internal sealed partial class DenseModel : IDisposable
         }
     }
 
-    private void Rotate(Span<float> vector, ReadOnlySpan<(float Sin, float Cos)> rotation)
+    // Store sine and cosine in separate runs so a Qwen head can rotate
+    // consecutive channels together. Both outputs use the original pair.
+    private void Rotate(Span<float> vector, ReadOnlySpan<float> rotation)
     {
-        for (var pair = 0; pair < rotation.Length; pair++)
+        var half = headWidth / 2;
+        var sin = rotation[..half];
+        var cos = rotation[half..];
+        var s = MemoryMarshal.Cast<float, Vector<float>>(sin);
+        var c = MemoryMarshal.Cast<float, Vector<float>>(cos);
+        for (var offset = 0; offset < vector.Length; offset += headWidth)
         {
-            var (sin, cos) = rotation[pair];
-            // Qwen3 pairs corresponding entries of each half. Llama GGUF pairs neighbors.
-            var start = splitHalf ? pair : 2 * pair;
-            var stride = splitHalf ? headWidth / 2 : 1;
-            for (var offset = start; offset < vector.Length; offset += headWidth)
+            var head = vector.Slice(offset, headWidth);
+            var pair = 0;
+            if (splitHalf)
             {
-                var first = vector[offset];
-                var second = vector[offset + stride];
-                vector[offset] = first * cos - second * sin;
-                vector[offset + stride] = first * sin + second * cos;
+                var first = MemoryMarshal.Cast<float, Vector<float>>(head[..half]);
+                var second = MemoryMarshal.Cast<float, Vector<float>>(head[half..]);
+                for (var i = 0; i < s.Length; i++)
+                {
+                    var x = first[i];
+                    var y = second[i];
+                    first[i] = x * c[i] - y * s[i];
+                    second[i] = x * s[i] + y * c[i];
+                }
+                pair = s.Length * Vector<float>.Count;
+            }
+            // Llama uses adjacent channels. Handle partial Qwen vectors too.
+            for (; pair < half; pair++)
+            {
+                var a = splitHalf ? pair : 2 * pair;
+                var b = a + (splitHalf ? half : 1);
+                var x = head[a];
+                var y = head[b];
+                head[a] = x * cos[pair] - y * sin[pair];
+                head[b] = x * sin[pair] + y * cos[pair];
             }
         }
     }
@@ -255,7 +278,12 @@ internal sealed partial class DenseModel : IDisposable
     private void Normalize(ReadOnlySpan<float> input, ReadOnlySpan<float> weights, Span<float> result)
     {
         var scale = 1 / MathF.Sqrt(Dot(input, input) / input.Length + epsilon);
-        for (var i = 0; i < input.Length; i++)
+        var x = MemoryMarshal.Cast<float, Vector<float>>(input);
+        var w = MemoryMarshal.Cast<float, Vector<float>>(weights);
+        var output = MemoryMarshal.Cast<float, Vector<float>>(result);
+        for (var i = 0; i < x.Length; i++)
+            output[i] = x[i] * scale * w[i];
+        for (var i = x.Length * Vector<float>.Count; i < input.Length; i++)
             result[i] = input[i] * scale * weights[i];
     }
 
@@ -274,7 +302,11 @@ internal sealed partial class DenseModel : IDisposable
 
     private static void AddResidual(Span<float> target, ReadOnlySpan<float> residual)
     {
-        for (var i = 0; i < target.Length; i++)
+        var x = MemoryMarshal.Cast<float, Vector<float>>(target);
+        var r = MemoryMarshal.Cast<float, Vector<float>>(residual);
+        for (var i = 0; i < x.Length; i++)
+            x[i] += r[i];
+        for (var i = x.Length * Vector<float>.Count; i < target.Length; i++)
             target[i] += residual[i];
     }
 
@@ -282,7 +314,7 @@ internal sealed partial class DenseModel : IDisposable
     {
         public CpuMatVec MatVec { get; } = new(model.Cpu,
             Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)), model.workers);
-        public (float Sin, float Cos)[] Rotation { get; } = new (float, float)[model.ropeFrequencies.Length];
+        public float[] Rotation { get; } = new float[model.headWidth];
         public float[] X { get; } = new float[model.width];
         public float[] Normalized { get; } = new float[model.width];
         public float[] Query { get; } = new float[model.queryWidth];

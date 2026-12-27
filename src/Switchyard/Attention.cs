@@ -56,8 +56,18 @@ internal sealed partial class DenseModel
 
     private static void Softmax(Span<float> scores)
     {
+        var blocks = MemoryMarshal.Cast<float, Vector<float>>(scores);
+        var end = blocks.Length * Vector<float>.Count;
         var max = scores[^1];
-        for (var i = 0; i < scores.Length - 1; i++)
+        if (!blocks.IsEmpty)
+        {
+            var peaks = blocks[0];
+            for (var i = 1; i < blocks.Length; i++)
+                peaks = Vector.Max(peaks, blocks[i]);
+            for (var i = 0; i < Vector<float>.Count; i++)
+                max = MathF.Max(max, peaks[i]);
+        }
+        for (var i = end; i < scores.Length - 1; i++)
             max = MathF.Max(max, scores[i]);
         var total = 0f;
         for (var i = 0; i < scores.Length; i++)
@@ -65,7 +75,11 @@ internal sealed partial class DenseModel
             scores[i] = MathF.Exp(scores[i] - max);
             total += scores[i];
         }
-        for (var i = 0; i < scores.Length; i++)
+        // Keep the exponential sum in its original order and divide by
+        // the total directly, preserving FP32 rounding for every score.
+        for (var i = 0; i < blocks.Length; i++)
+            blocks[i] /= total;
+        for (var i = end; i < scores.Length; i++)
             scores[i] /= total;
     }
 

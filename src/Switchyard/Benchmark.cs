@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Switchyard;
@@ -108,20 +109,30 @@ internal static class Benchmark
         var speeds = new double[runs];
         var gaps = new List<double>();
         var sample = new StringBuilder();
+        // A placement change may alter FP32 rounding. Check the measured
+        // greedy trajectory against the printed warm-up after each timer stops.
+        List<int>? tokenIds = options.Profile && sampling.Temperature == 0 ? [] : null;
+        int[] reference = [];
         long timedKernels = 0, timedSteps = 0;
         for (var i = -1; i < times.Length; i++)
         {
             if (i == 0)
                 StartCapture();
             var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
+            tokenIds?.Clear();
             clock.Restart();
             var session = model.CreateSession(prompt, options.Limit, sampling: sampling);
+            // Keep the unmeasured pass from training rolling placement on the test prompt.
+            session.LearnDuringDecode = i >= 0;
             var start = clock.Elapsed;
             session.Prefill(default, promptCache);
             var prefill = clock.Elapsed - start;
             var first = session.Decode(default);
             var firstTime = clock.Elapsed;
+            tokenIds?.Add(first.Id);
             session.Profile = profile;
+            if (model.Cuda is { } accelerator)
+                profile?.TrackDevice(accelerator.DecodeCounters);
             var previous = firstTime;
             var startLaunches = profile == null ? null : model.Cuda?.Stats.Launches;
             if (i == -1)
@@ -130,6 +141,7 @@ internal static class Benchmark
             {
                 var token = session.Decode(default);
                 var now = clock.Elapsed;
+                tokenIds?.Add(token.Id);
                 if (i >= 0)
                 {
                     var gap = (now - previous).TotalMilliseconds;
@@ -150,6 +162,8 @@ internal static class Benchmark
             {
                 Console.WriteLine($"Warm-up       {session.PromptTokens} prompt · {session.CompletionTokens} generated · {session.FinishReason}");
                 Console.WriteLine($"Completion    {sample}");
+                if (tokenIds != null)
+                    reference = tokenIds.ToArray();
                 continue;
             }
 
@@ -161,6 +175,13 @@ internal static class Benchmark
             var interval = (total - firstTime).TotalSeconds;
             speeds[i] = interval > 0 ? (session.CompletionTokens - 1) / interval : double.NaN;
             Console.WriteLine($"Run {i + 1}         {Format(firstTimes[i], speeds[i], times[i])}");
+            if (tokenIds != null)
+            {
+                var common = reference.AsSpan().CommonPrefixLength(CollectionsMarshal.AsSpan(tokenIds));
+                Console.WriteLine(common == reference.Length && common == tokenIds.Count
+                    ? $"Tokens {i + 1}      all {common} IDs match warm-up"
+                    : $"Tokens {i + 1}      differs from warm-up at token {common + 1} · {tokenIds.Count} generated vs {reference.Length}");
+            }
             profile?.Print(i + 1);
         }
         Array.Sort(prefillTimes);

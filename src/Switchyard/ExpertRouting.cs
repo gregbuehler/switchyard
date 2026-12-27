@@ -167,8 +167,7 @@ internal sealed partial class DenseModel
                 {
                     var weight = lane.Choices[rank].Weight;
                     var slice = lane.ExpertOutputs.AsSpan(rank * owner.width, owner.width);
-                    for (var i = 0; i < slice.Length; i++)
-                        lane.Projected[i] += weight * slice[i];
+                    Accumulate(lane.Projected, slice, weight);
                 }
             }
         }

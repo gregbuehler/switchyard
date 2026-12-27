@@ -1,6 +1,6 @@
 namespace Switchyard;
 
-internal enum CudaPlacement { RoundRobin, Contiguous, Frequency, Balanced, Adaptive }
+internal enum CudaPlacement { RoundRobin, Contiguous, Frequency, Balanced, Adaptive, Rolling }
 
 internal static class CudaPlacementPlanner
 {
@@ -11,7 +11,8 @@ internal static class CudaPlacementPlanner
         "frequency" => CudaPlacement.Frequency,
         "balanced" => CudaPlacement.Balanced,
         "adaptive" => CudaPlacement.Adaptive,
-        _ => throw new ArgumentException("Use --cuda-placement round-robin, contiguous, frequency, balanced or adaptive.")
+        "rolling" => CudaPlacement.Rolling,
+        _ => throw new ArgumentException("Use --cuda-placement round-robin, contiguous, frequency, balanced, adaptive or rolling.")
     };
 
     public static string Name(CudaPlacement policy) => policy == CudaPlacement.RoundRobin
@@ -28,6 +29,8 @@ internal static class CudaPlacementPlanner
             throw new ArgumentException("Expected one positive expert size per layer.");
 
         var policy = options.Placement;
+        if (policy == CudaPlacement.Rolling)
+            policy = options.Calibration == null ? CudaPlacement.RoundRobin : CudaPlacement.Balanced;
         if (policy == CudaPlacement.Adaptive)
             policy = options.Calibration == null ? CudaPlacement.RoundRobin : CudaPlacement.Frequency;
 

@@ -62,6 +62,9 @@ def main():
     assert hashlib.sha256(MODEL.read_bytes()).hexdigest() == "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
     assert run(str(MODEL), PROMPT, "24") == EXPECTED + "\n"
     assert run("run", MODEL.stem, PROMPT) == EXPECTED + "\n"
+    profile = run("bench", MODEL.stem, PROMPT, "--max-tokens", "24", "--runs", "2", "--profile")
+    assert profile.count("all 24 IDs match warm-up") == 2
+    assert profile.count("steps 1-23 ") == 2
     with subprocess.Popen(CLI + ["serve", str(MODEL), "--port", "0", "--monitor",
                                  "--model-id", "stories15m"], stderr=subprocess.PIPE, text=True) as server:
         try:

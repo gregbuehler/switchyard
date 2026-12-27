@@ -92,6 +92,44 @@ public class CudaTests
         finally { File.Delete(path); }
     }
 
+    [CudaFact]
+    public void RollingUsesOnlyRealDecodeStepsAndKeepsTheWeightCap()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path, active: 1);
+            using var file = new Gguf(path);
+            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+                Placement: CudaPlacement.Rolling, Graphs: true));
+            var gpu = model.Cuda!;
+            Assert.Equal(1, gpu.Stats.Experts);
+            var bytes = gpu.WeightBytes;
+            var input = new string('C', 30);
+            var warm = model.CreateSession(input, 48);
+            warm.LearnDuringDecode = false;
+            warm.Prefill(default);
+            var expected = new List<int>();
+            while (warm.FinishReason == null)
+                expected.Add(warm.Decode(default).Id);
+            Assert.Equal(0L, gpu.Stats.ExpertReplacements);
+            Assert.Equal(48, expected.Count);
+
+            var session = model.CreateSession(input, 48);
+            session.Prefill(default);
+            Assert.Equal(0L, gpu.Stats.ExpertReplacements);
+            var prior = gpu.Stats.DeviceAssignments;
+            for (var i = 0; i < expected.Count; i++)
+            {
+                Assert.Equal(expected[i], session.Decode(default).Id);
+                Assert.Equal(i < RollingRouting.Interval ? 0L : 1L, gpu.Stats.ExpertReplacements);
+                Assert.Equal(bytes, gpu.WeightBytes);
+            }
+            Assert.True(gpu.Stats.DeviceAssignments > prior);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public void CudaIsLocalAndExplicit()
     {

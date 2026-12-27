@@ -30,6 +30,9 @@ internal sealed unsafe partial class CudaBackend
     private long enqueueTicks, cpuTicks, waitTicks, activeLayers, overlappedLayers;
     private double streamMs, overlapMs;
     public bool Profiling { get; set; }
+    internal DecodeProfile.DeviceTotals DecodeCounters() => new(deviceAssignments, hostAssignments,
+        launches, uploads, replacements, Ms(enqueueTicks), Ms(waitTicks));
+
     public string TimingSummary =>
         $"Expert timing {activeLayers} GPU layers · {overlappedLayers} mixed · {Ms(enqueueTicks):F2} ms enqueue · {Ms(cpuTicks):F2} ms CPU · {Ms(waitTicks):F2} ms wait · {streamMs:F2} ms stream · {overlapMs:F2} ms minimum span overlap (including warm-up)\n" +
         $"CUDA graphs   {graphs.Count} captured · {graphReplays} replays · {replacements} expert replacements";

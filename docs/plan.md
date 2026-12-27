@@ -1,6 +1,6 @@
 # Switchyard implementation plan
 
-The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed and adaptive [expert placement](placement.md). Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
+The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed, adaptive and [rolling expert placement](placement.md) during [sustained decode](sustained-moe.md). Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 

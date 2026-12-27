@@ -101,13 +101,15 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 
 [CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
 
-For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced` and `adaptive`. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
+For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive` and `rolling`. `adaptive` updates placement between requests. `rolling` can move experts during a long response. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
 ## Benchmark diagnostics
 
-On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps.
+On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps. Each window reports the 95th percentile and maximum token gap. For greedy completions, `Tokens` compares every measured token ID with the warm-up and reports the first mismatch, including a length difference.
+
+For [hybrid MoE](sustained-moe.md), `Window` includes the GPU share of expert assignments, kernel count per step, expert submission and wait times, total host-to-device traffic, replacement count and time spent updating placement. The raw benchmark disables rolling exchanges during warm-up. Use a fresh process for each cold placement trial.
 
 `--metal-output` requires an [optional Apple silicon build](../README.md#experimental-metal-projection) and packed Q8_0 vocabulary weights. It runs that projection on Metal for each sample, with the rest of the model on CPU. Unsupported configurations fail explicitly. Both flags are limited to `bench`.
 

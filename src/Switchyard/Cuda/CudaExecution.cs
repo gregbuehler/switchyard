@@ -39,6 +39,8 @@ internal sealed partial class DenseModel
                 }
                 if (options.Placement == CudaPlacement.Adaptive)
                     adaptive = new AdaptivePlacement(options, ids, expertCount, costs);
+                if (options.Placement == CudaPlacement.Rolling)
+                    rollingCosts = costs;
             }
             device.Upload();
             return device;

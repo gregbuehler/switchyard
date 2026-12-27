@@ -94,6 +94,7 @@ internal sealed partial class DenseModel
         public string? FinishReason { get; private set; }
         internal ReadOnlySpan<float> LastLogits => state.Logits;
         internal DecodeProfile? Profile { set => state.Profile = value; }
+        internal bool LearnDuringDecode { get; set; } = true;
 
         public void Prefill(CancellationToken cancellation, PromptCache? cache = null, string? cacheKey = null)
         {
@@ -116,6 +117,9 @@ internal sealed partial class DenseModel
             cancellation.ThrowIfCancellationRequested();
             if (CompletionTokens > 0)
             {
+                if (CompletionTokens == 1 && LearnDuringDecode && model.rollingCosts != null &&
+                    Remaining >= 2 * RollingRouting.Interval)
+                    state.Rolling = new RollingRouting(model.layers.Length, model.expertCount);
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }
@@ -131,7 +135,14 @@ internal sealed partial class DenseModel
                 token = sampler.Next(state.Logits);
             }
 
-            return Commit(token);
+            var result = Commit(token);
+            if (FinishReason == null && Remaining >= RollingRouting.Interval && state.Rolling is { } rolling)
+            {
+                state.Profile?.Start();
+                model.RefreshExperts(rolling, cancellation);
+                state.Profile?.Placement();
+            }
+            return result;
         }
 
         private (int Id, string Text) Commit(int token)
@@ -153,7 +164,11 @@ internal sealed partial class DenseModel
             if (parser?.Calls.Length > 0)
                 FinishReason = "tool_calls";
             if (FinishReason != null && state.Observations?.EndRequest() is { } trace)
+            {
+                state.Profile?.Start();
                 model.adaptive!.Update(model, trace);
+                state.Profile?.Placement();
+            }
             return (token, text);
         }
 

@@ -33,10 +33,23 @@ Use `--cuda-placement MODE` with local `run`, `serve`, `bench` or `plan`. This f
 | `frequency` | Required | Highest observed selections per aligned byte first, across all layers. |
 | `balanced` | Required | The most selected expert from each layer, then the second most selected, and so on. Within a round, higher selections per aligned byte go first. |
 | `adaptive` | Optional | Start with frequency when seeded, otherwise round-robin. Update between requests. |
+| `rolling` | Optional | Start with balanced when seeded, otherwise round-robin. Update during decode. |
 
 The calibrated policies break ties by expert ID, then layer order. Frequency uses a greedy ordering. Different matrix sizes can leave unused space. Balanced spreads slots across layers but may put work on both devices in more layers. Contiguous can reduce mixed layers even with lower assignment coverage.
 
 Adaptive placement keeps a per-layer distribution of observed selections. A completed request contributes half the next score and the existing history contributes half, independent of request length. Without a seed the first observation sets the distribution. At a request boundary, at most 32 higher-scoring experts can replace colder residents of equal total aligned size. Cancelled requests and complete cache hits with no fresh routing leave placement unchanged. Warm-up requests can affect subsequent placement. A plan previews only the initial allocation. Adaptive history lasts for the loaded model's lifetime and can reflect requests from different clients.
+
+## Rolling placement for long responses
+
+[Rolling placement](../src/Switchyard/Cuda/RollingRouting.cs) tracks which experts the router selects **during this response**. It preserves the router's top-k and the weight budget. CPU and GPU reductions can round differently, so a change of placement may change the generated text.
+
+- Start tracking when the first token has been sampled and at least 32 tokens remain in the generation budget. Prompt evaluation, cached prompt positions and the raw benchmark warm-up contribute no scores.
+- Every 16 decode steps, compare the most selected CPU experts with the least selected residents in the same layer. Require a score advantage of at least five. Halve scores after ranking, rounding down.
+- Apply the largest gains first, reusing equal-sized slots. Move up to eight experts per step with a 24 MiB upload target. A larger expert can move alone. Discard pending candidates when the next ranking is ready. Stop moving weights when fewer than 16 tokens remain or generation ends.
+
+Scores expire with the request. Replacements already made persist for the loaded model, including after cancellation. A later request may inherit the previous client's placement. A plan shows only the initial allocation. Use a fresh process and `--runs 1` to measure the first response. Multiple runs in one process also measure the effect of reuse.
+
+Transfers can cost more than they save when demand shifts quickly. Compare [sustained decode](sustained-moe.md) against a static policy on representative prompts.
 
 ## Validate on the target device
 

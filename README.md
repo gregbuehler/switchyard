@@ -7,7 +7,8 @@ Switchyard is a C# inference engine for local models. Run dense and mixture-of-e
 - [Optional inference controls](docs/inference-options.md) explains which experiments change model behavior and how to verify cheaper drafts with the full model.
 - [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
-- [MoE performance](docs/moe-performance.md) compares prefill, sustained decode and time per correct answer across CPU and CUDA placements.
+- [MoE performance](docs/moe-performance.md) compares prefill, decode and time per correct answer across CPU and CUDA placements.
+- [Sustained MoE decode](docs/sustained-moe.md) tracks placement, transfer costs and token latency over longer responses.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
 ## CPU smoke run
@@ -122,6 +123,8 @@ switchyard bench "$model" "Write a C# iterator for even numbers." --activations 
 switchyard bench "$model" "Write a C# binary search." --activations q8 --cuda-mib 4096 \
   --cuda-placement balanced --cuda-routes train.json --profile
 ```
+
+For longer responses, try `--cuda-placement rolling` with or without a trace. Switchyard can move frequently selected experts into existing GPU slots during generation. Use `--profile` to compare transfer costs, latency and the fraction of expert selections handled by the GPU [over time](docs/sustained-moe.md).
 
 ### Prompt caching
 

@@ -41,8 +41,8 @@ internal sealed class Options
           --cuda-mib N                     cap resident weight MiB (implies --cuda)
           --cuda-graphs                    replay eligible decode projections (implies --cuda)
           --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
-                                           frequency, balanced or adaptive expert placement
-          --cuda-routes FILE               required for frequency and balanced, optional for adaptive
+                                           frequency, balanced, adaptive or rolling placement
+          --cuda-routes FILE               required for frequency and balanced, optional for adaptive or rolling
           --save-routes FILE               write measured MoE counts to a new file (bench, CPU or CUDA)
           --eval-routes FILE               estimate held-out assignment coverage (plan with --cuda-mib)
           --kernel auto|scalar|neon|avx2    default auto
@@ -287,7 +287,7 @@ internal sealed class Options
         if (options.Cuda?.Placement is (CudaPlacement.Frequency or CudaPlacement.Balanced) && options.CudaRoutes == null)
             throw new ArgumentException("Frequency and balanced placement require --cuda-routes FILE.");
         if (options.CudaRoutes != null && options.Cuda?.Placement is (CudaPlacement.RoundRobin or CudaPlacement.Contiguous))
-            throw new ArgumentException("Use --cuda-routes with frequency, balanced or adaptive placement.");
+            throw new ArgumentException("Use --cuda-routes with frequency, balanced, adaptive or rolling placement.");
         if (options.EvalRoutes != null && options.Cuda?.WeightLimit == null)
             throw new ArgumentException("Use --eval-routes with an explicit --cuda-mib budget.");
         if (options.SaveRoutes != null && options.DraftModel != null)
