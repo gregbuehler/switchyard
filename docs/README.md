@@ -1,6 +1,6 @@
 # Switchyard documentation
 
-Start with the [quickstart](../README.md#try-it) or the [download and installation examples](guides/examples.md).
+Start with the [quickstart](../README.md#quickstart) or the [download and installation examples](guides/examples.md).
 
 ## Run and serve
 

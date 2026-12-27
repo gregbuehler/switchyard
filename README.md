@@ -1,57 +1,70 @@
 # Switchyard
 
-Switchyard is a local inference engine written in C# for dense and mixture-of-experts models in GGUF format. Run a model from the terminal or serve an OpenAI-compatible subset of Chat Completions with streaming.
+Switchyard is a C# inference engine for running GGUF language models locally. Chat in your terminal or serve a model to apps that use the OpenAI Chat Completions API. The CPU engine runs on Windows, Linux and macOS without GPU libraries or llama.cpp.
 
-For models larger than VRAM, Switchyard can keep selected projections and experts on one NVIDIA GPU and run the remaining work on the CPU. The full model, active context and workspace must still fit in host memory. CUDA is experimental. The default CPU path needs no GPU libraries or llama.cpp.
+**Models can be larger than GPU memory.** With [experimental CUDA support](docs/guides/cuda.md), the CPU and one NVIDIA GPU can share the work. In [a Qwen3-Coder 30B test](docs/benchmarks/cuda-windows.md#full-model-on-windows), Switchyard ran a 16.75 GiB model with a 6 GiB budget for GPU weights. System RAM still needs to hold the full model, context and working buffers.
 
-## Try it
+## Quickstart
 
-Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). From the repository root, build and run the tests. The core tests generate small GGUF files locally.
+With the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) installed, build the CLI and download [Qwen3-0.6B](docs/benchmarks/methodology.md#reference-artifacts) (610 MiB). Chat runs offline on your CPU.
 
-```sh
-dotnet build -c Release
-dotnet test -c Release --no-build
-```
-
-Use a compatible GGUF you have or [download a small chat model](docs/guides/examples.md#benchmark-qwen3-06b). This example uses a POSIX shell.
+In Windows PowerShell, use `curl.exe` and put the download command on one line without the `\`.
 
 ```sh
-model=models/Qwen3-0.6B-Q8_0.gguf
-dotnet run --project src/Switchyard -c Release --no-build -- inspect "$model"
-dotnet run --project src/Switchyard -c Release --no-build -- run "$model" --chat
+git clone https://github.com/gregbuehler/switchyard.git
+cd switchyard
+dotnet publish src/Switchyard -c Release --self-contained true -o bin
+
+curl -fL --create-dirs -o models/Qwen3-0.6B-Q8_0.gguf \
+  https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+
+./bin/Switchyard run Qwen3-0.6B-Q8_0 --chat
 ```
 
-Use `plan MODEL` to check tensor shapes and estimate memory before loading weights. For a raw completion, use `run MODEL "Once upon a time"`. See the [CLI guide](docs/guides/cli.md) for model selection, sampling and remote connections.
+Once the model loads, try these three lines.
 
-## Serve a model
+```text
+What does a railway switch do? Answer in one sentence.
+/stats
+Explain that to a five-year-old.
+```
+
+After the second reply, you’ll see how long it took to start answering and how many prompt tokens Switchyard reused. Type `/clear` to start over or `/exit` to quit.
+
+## Connect an app
+
+Exit chat, then serve the same model.
 
 ```sh
-dotnet run --project src/Switchyard -c Release --no-build -- serve "$model" --model-id local --monitor
+./bin/Switchyard serve Qwen3-0.6B-Q8_0 --model-id local --monitor
 ```
 
-From a second terminal, send a request.
+Set your client’s **base URL** to `http://127.0.0.1:8080/v1` and **model** to `local`. To watch requests, run `./bin/Switchyard top` in a second terminal.
 
-```sh
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"local","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
-```
-
-The server listens on loopback without authentication. It serves one model and accepts one active generation at a time. Clients supply conversation history and execute any tools they choose to allow. See the [HTTP contract](docs/guides/http-api.md) and [remote monitoring](docs/guides/cli.md#watch-a-service).
+The server listens on loopback without authentication and handles one generation at a time. See the [supported API subset](docs/guides/http-api.md) for streaming, conversation history and tool calls.
 
 ## Compatibility
 
-| GGUF architecture | Current execution | Conversation support |
-| --- | --- | --- |
-| `llama` | Dense, SentencePiece with byte fallback | Raw completion, including the TinyStories fixture |
-| `qwen3` | Dense, Qwen byte-level BPE | Recognized hybrid templates support reasoning. Tools require a recognized tool template. |
-| `qwen3moe` | Normalized top-k routing, separate gate/up/down, no shared experts | Direct chat on the tested Coder template. Hybrid templates use the same checks as dense Qwen3. |
+| GGUF architecture | What you can run |
+| --- | --- |
+| `qwen3` | Dense models with chat, reasoning effort and tool calls on supported templates |
+| `qwen3moe` | [Mixture-of-experts models](docs/architecture/moe.md) including Qwen3-Coder 30B, which supports direct chat |
+| `llama` | Raw text completion with SentencePiece and byte fallback, including the [27 MB TinyStories example](docs/guides/examples.md#cpu-smoke-run) |
 
-Exact tensor layout, quantization, tokenizer and template matter. Supported tensor types are F32, Q8_0, Q3_K, Q4_K, Q5_K and Q6_K. Other GGUF variants may be incompatible. The optional Apple silicon Metal experiment covers the vocabulary projection in benchmarks.
+**Have your own GGUF?** Substitute its path below to check chat features and estimate memory before loading the weights.
 
-## Explore
+```sh
+./bin/Switchyard inspect models/Qwen3-0.6B-Q8_0.gguf
+./bin/Switchyard plan models/Qwen3-0.6B-Q8_0.gguf
+```
 
-- [Documentation](docs/README.md) covers operation, architecture and the roadmap.
-- [CPU and CUDA placement](docs/guides/cuda.md) explains how to divide memory between attention and experts.
-- [Benchmarks](docs/benchmarks/README.md) pair throughput with per-task correctness and time per successful answer.
-- [Contributing](CONTRIBUTING.md) explains how to run checks and [add a model family](docs/architecture/adding-models.md).
+Compatibility depends on the tensor layout and tokenizer. Supported types are `F32`, `Q8_0` and [`Q3_K` through `Q6_K`](docs/architecture/k-quants.md).
+
+## Explore further
+
+- **Run a larger model.** Set a [GPU memory budget](docs/guides/cuda.md) and choose [which experts stay on the GPU](docs/guides/placement.md).
+- **Tune a conversation.** Set a [reasoning budget](docs/guides/cli.md#effort) or [reuse prompt history](docs/guides/prompt-cache.md).
+- **Measure performance.** Compare [time per correct answer](docs/benchmarks/README.md) alongside token throughput.
+- **Work on the engine.** Follow [a request from prompt to token](docs/architecture/runtime.md#from-a-request-to-a-token) or [add a model family](docs/architecture/adding-models.md).
+
+[All documentation](docs/README.md) · [CLI reference](docs/guides/cli.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
