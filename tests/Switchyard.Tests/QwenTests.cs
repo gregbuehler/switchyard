@@ -123,6 +123,38 @@ public class QwenTests
         }
     }
 
+    [QwenFact]
+    public void HalfCachePreservesFixedPrefixesAndParallelHeadOrder()
+    {
+        using var file = new Gguf(ModelPath);
+        using var reference = new DenseModel(file);
+        using var half = new DenseModel(file, cpu: new CpuOptions(halfCache: true));
+        using var serial = new DenseModel(file, cpu: new CpuOptions(threads: 1, halfCache: true));
+        foreach (var text in new[] { "Once upon a time", "Hello 🌍\n你好",
+            "The capital of France is", "def fib(n):\n    return", "What is 2 + 2?" })
+        {
+            var expected = reference.CreateSession(text, 1);
+            var actual = half.CreateSession(text, 1);
+            expected.Prefill(default);
+            actual.Prefill(default);
+            Assert.Equal(expected.Decode(default).Id, actual.Decode(default).Id);
+            var max = 0f;
+            for (var i = 0; i < expected.LastLogits.Length; i++)
+                max = MathF.Max(max, MathF.Abs(expected.LastLogits[i] - actual.LastLogits[i]));
+            Assert.InRange(max, 0, 0.1f);
+        }
+
+        var a = half.CreateSession("Once upon a time", 24);
+        var b = serial.CreateSession("Once upon a time", 24);
+        a.Prefill(default);
+        b.Prefill(default);
+        while (a.FinishReason == null)
+        {
+            Assert.Equal(a.Decode(default), b.Decode(default));
+            Assert.True(a.LastLogits.SequenceEqual(b.LastLogits));
+        }
+    }
+
     private static void AssertClose(float expected, float actual) =>
         Assert.InRange(MathF.Abs(expected - actual), 0f, 0.005f);
 }

@@ -8,7 +8,7 @@ internal sealed class Options
           switchyard inspect <model>
           switchyard run [model] [prompt] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
-          switchyard bench [model] [prompt] [--max-tokens N] [layer options]
+          switchyard bench [model] [prompt] [--max-tokens N] [--profile] [layer options]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
@@ -24,6 +24,7 @@ internal sealed class Options
           --kernel auto|scalar|neon|avx2    default auto
           --weights packed|f32              keep Q8_0 packed by default
           --activations f32|q8              Q8 is approximate and requires packed weights
+          --kv-cache f32|f16                store prior keys and values in FP32 (default) or FP16
         Experimental layer options for plan and bench only, numbered from zero
           --skip-layers 1,3    or    --loop-layers 1-3 [--iterations 2]
         """;
@@ -36,6 +37,7 @@ internal sealed class Options
     public int Port { get; private set; } = 8080;
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
+    public bool Profile { get; private set; }
     public bool Monitor { get; private set; }
     public bool Json { get; private set; }
     public string? Skip { get; private set; }
@@ -68,6 +70,7 @@ internal sealed class Options
         var kernel = CpuKernel.Auto;
         var packed = true;
         var quantize = false;
+        var halfCache = false;
         var cpuCommand = options.Command is "run" or "serve" or "plan" or "bench";
         var seen = new HashSet<string>();
         for (var i = 1; i < args.Length; i++)
@@ -119,7 +122,16 @@ internal sealed class Options
                         _ => throw new ArgumentException("Use --activations f32 or q8.")
                     };
                     break;
+                case "--kv-cache" when cpuCommand:
+                    halfCache = Value() switch
+                    {
+                        "f32" => false,
+                        "f16" => true,
+                        _ => throw new ArgumentException("Use --kv-cache f32 or f16.")
+                    };
+                    break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
+                case "--profile" when options.Command == "bench": options.Profile = true; break;
                 case "--max-tokens" when options.Command is "run" or "bench": options.Limit = LimitOf(Value()); break;
                 case "--skip-layers" when options.Command is "plan" or "bench": options.Skip = Value(); break;
                 case "--loop-layers" when options.Command is "plan" or "bench": options.Loop = Value(); break;
@@ -141,9 +153,9 @@ internal sealed class Options
             }
         }
 
-        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations"]))
+        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache"]))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
-        options.Cpu = new CpuOptions(kernel, threads, packed, quantize);
+        options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache);
         if (options.Command is "status" or "top")
             options.Remote ??= "http://127.0.0.1:8080/";
         var valid = options.Command switch

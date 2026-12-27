@@ -11,10 +11,12 @@ internal sealed record CpuOptions
     public int Threads { get; }
     public bool Packed { get; }
     public bool Quantize { get; }
+    public bool HalfCache { get; }
     public bool InterleaveRows => Packed && BitConverter.IsLittleEndian && Kernel == CpuKernel.Neon &&
         (!Quantize || Dp.IsSupported);
 
-    public CpuOptions(CpuKernel kernel = CpuKernel.Auto, int? threads = null, bool packed = true, bool quantize = false)
+    public CpuOptions(CpuKernel kernel = CpuKernel.Auto, int? threads = null, bool packed = true,
+        bool quantize = false, bool halfCache = false)
     {
         Kernel = kernel == CpuKernel.Auto ? Native : kernel;
         if (Kernel != CpuKernel.Scalar && Kernel != Native)
@@ -26,6 +28,7 @@ internal sealed record CpuOptions
         Threads = threads ?? Math.Min(Environment.ProcessorCount, 4);
         Packed = packed;
         Quantize = quantize;
+        HalfCache = halfCache;
     }
 
     public static CpuKernel Native => Avx2.IsSupported ? CpuKernel.Avx2 :
@@ -36,6 +39,7 @@ internal sealed record CpuOptions
         var activations = !Quantize ? "FP32" :
             Kernel == CpuKernel.Neon && !Dp.IsSupported ? "Q8 (scalar dot)" : "Q8";
         return $"{Kernel} · {Threads} {(Threads == 1 ? "thread" : "threads")} · " +
-            $"{(Packed ? "packed" : "FP32")} weights · {activations} activations";
+            $"{(Packed ? "packed" : "FP32")} weights · {activations} activations · " +
+            $"{(HalfCache ? "FP16" : "FP32")} KV";
     }
 }

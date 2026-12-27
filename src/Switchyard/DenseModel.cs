@@ -112,11 +112,11 @@ internal sealed partial class DenseModel : IDisposable
         for (var i = start; i < end; i++)
         {
             cancellation.ThrowIfCancellationRequested();
+            state.Profile?.Start();
             var layer = layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
-            // Only the first pass writes history. Replays use a single scratch pair.
-            var key = replay ? state.ReplayKV.AsMemory(0, kvWidth) : state.Keys[i].AsMemory(position * kvWidth, kvWidth);
-            var value = replay ? state.ReplayKV.AsMemory(kvWidth) : state.Values[i].AsMemory(position * kvWidth, kvWidth);
+            var cache = state.Cache[i];
+            var (key, value) = cache.Destinations(position, replay, state.CurrentKV);
             state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
                 new(layer.Key, key), new(layer.Value, value));
             if (layer.QueryNorm != null && layer.KeyNorm != null)
@@ -126,9 +126,14 @@ internal sealed partial class DenseModel : IDisposable
             }
             Rotate(state.Query, state.Rotation);
             Rotate(key.Span, state.Rotation);
-            Attend(state, i, position, key.Span, value.Span);
+            state.Profile?.Projections();
+            if (!replay)
+                cache.Commit(position, key.Span, value.Span);
+            state.Attend(cache, position, key, value);
+            state.Profile?.Attention();
             state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             AddResidual(state.X, state.Projected);
+            state.Profile?.Projections();
 
             Normalize(state.X, layer.FeedForwardNorm, state.Normalized);
             state.MatVec.Project(state.Normalized, new(layer.Gate, state.Gate), new(layer.Up, state.Up));
@@ -139,16 +144,15 @@ internal sealed partial class DenseModel : IDisposable
             }
             state.MatVec.Multiply(state.Gate, layer.Down, state.Projected);
             AddResidual(state.X, state.Projected);
+            state.Profile?.FeedForward();
         }
     }
 
-    private void Attend(State state, int layer, int position, ReadOnlySpan<float> currentKey, ReadOnlySpan<float> currentValue)
+    private void AttendHeads(State state, KvCache cache, int position, ReadOnlySpan<float> currentKey,
+        ReadOnlySpan<float> currentValue, int firstHead, int endHead, Span<float> scores, Span<float> historyHead)
     {
-        ReadOnlySpan<float> keys = state.Keys[layer].AsSpan(0, position * kvWidth);
-        ReadOnlySpan<float> values = state.Values[layer].AsSpan(0, position * kvWidth);
-        var scores = state.Scores.AsSpan(0, position + 1);
         var scale = 1 / MathF.Sqrt(headWidth);
-        for (var head = 0; head < heads; head++)
+        for (var head = firstHead; head < endHead; head++)
         {
             var offset = head * headWidth;
             var kvOffset = head / (heads / kvHeads) * headWidth;
@@ -159,7 +163,7 @@ internal sealed partial class DenseModel : IDisposable
 
             for (var t = 0; t < position; t++)
             {
-                var key = keys.Slice(t * kvWidth + kvOffset, headWidth);
+                var key = cache.ReadKey(t * kvWidth + kvOffset, historyHead);
                 scores[t] = Dot(query, key) * scale;
                 max = MathF.Max(max, scores[t]);
             }
@@ -175,7 +179,7 @@ internal sealed partial class DenseModel : IDisposable
             for (var t = 0; t <= position; t++)
             {
                 var value = t == position ? currentValue.Slice(kvOffset, headWidth)
-                    : values.Slice(t * kvWidth + kvOffset, headWidth);
+                    : cache.ReadValue(t * kvWidth + kvOffset, historyHead);
                 Accumulate(result, value, scores[t] / total);
             }
         }
@@ -249,6 +253,7 @@ internal sealed partial class DenseModel : IDisposable
 
     private sealed class State(DenseModel model, int positions)
     {
+        public DecodeProfile? Profile { get; set; }
         public CpuMatVec MatVec { get; } = new(model.Cpu,
             Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)), model.workers);
         public (float Sin, float Cos)[] Rotation { get; } = new (float, float)[model.ropeFrequencies.Length];
@@ -259,19 +264,44 @@ internal sealed partial class DenseModel : IDisposable
         public float[] Projected { get; } = new float[model.width];
         public float[] Gate { get; } = new float[model.hiddenWidth];
         public float[] Up { get; } = new float[model.hiddenWidth];
-        public float[] Scores { get; } = new float[positions];
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
         public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
-        public float[] ReplayKV { get; } = model.loop == null ? [] : new float[checked(2 * model.kvWidth)];
-        public float[][] Keys { get; } = CreateCache(model, positions);
-        public float[][] Values { get; } = CreateCache(model, positions);
+        public float[] CurrentKV { get; } = model.loop == null && !model.Cpu.HalfCache ? [] : new float[checked(2 * model.kvWidth)];
+        public KvCache[] Cache { get; } = model.layers
+            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.HalfCache)).ToArray();
 
-        private static float[][] CreateCache(DenseModel model, int positions)
+        // Heads are independent. Reuse the matrix workers for long histories
+        // without changing the reduction order inside a head.
+        private readonly float[] scores = new float[checked(positions * Math.Min(model.heads, model.workers.Count))];
+        private readonly float[] history = new float[checked(model.headWidth * Math.Min(model.heads, model.workers.Count))];
+        private Action<int>? processHeads;
+        private KvCache currentCache = null!;
+        private ReadOnlyMemory<float> currentKey, currentValue;
+        private int position, chunks;
+
+        public void Attend(KvCache cache, int tokenPosition, ReadOnlyMemory<float> key, ReadOnlyMemory<float> value)
         {
-            var cache = new float[model.layers.Length][];
-            for (var i = 0; i < cache.Length; i++)
-                cache[i] = new float[checked(positions * model.kvWidth)];
-            return cache;
+            currentCache = cache;
+            currentKey = key;
+            currentValue = value;
+            position = tokenPosition;
+            var workers = model.workers;
+            chunks = (long)model.queryWidth * position >= 8192L * workers.Count
+                ? Math.Min(model.heads, workers.Count) : 1;
+            if (chunks == 1)
+                ProcessHeads(0);
+            else
+                workers.Run(processHeads ??= ProcessHeads);
+        }
+
+        private void ProcessHeads(int index)
+        {
+            if (index >= chunks)
+                return;
+            var first = (int)((long)model.heads * index / chunks);
+            var end = (int)((long)model.heads * (index + 1) / chunks);
+            model.AttendHeads(this, currentCache, position, currentKey.Span, currentValue.Span, first, end,
+                scores.AsSpan(index * positions, position + 1), history.AsSpan(index * model.headWidth, model.headWidth));
         }
     }
 }

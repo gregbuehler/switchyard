@@ -18,7 +18,7 @@ internal static class Benchmark
         Console.WriteLine($"Block steps   {plan.Steps} per token");
         Console.WriteLine($"CPU           {options.Cpu}");
         var bytes = config.WeightBytes(file, plan, options.Cpu);
-        var cache = checked(2L * config.KvWidth * plan.Layers.Length * sizeof(float));
+        var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.HalfCache);
         Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
         if (options.Command == "plan")
             return;
@@ -36,11 +36,13 @@ internal static class Benchmark
         var sample = new StringBuilder();
         for (var i = -1; i < times.Length; i++)
         {
+            var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
             clock.Restart();
             var session = model.CreateSession(prompt, options.Limit);
             session.Prefill(default);
             var first = session.Decode(default);
             var firstTime = clock.Elapsed;
+            session.Profile = profile;
             var previous = firstTime;
             if (i == -1)
                 sample.Append(first.Text);
@@ -49,7 +51,11 @@ internal static class Benchmark
                 var token = session.Decode(default);
                 var now = clock.Elapsed;
                 if (i >= 0)
-                    gaps.Add((now - previous).TotalMilliseconds);
+                {
+                    var gap = (now - previous).TotalMilliseconds;
+                    gaps.Add(gap);
+                    profile?.Step(gap, session.FinishReason != null);
+                }
                 previous = now;
                 if (i == -1)
                     sample.Append(token.Text);
@@ -67,6 +73,7 @@ internal static class Benchmark
             var interval = (total - firstTime).TotalSeconds;
             speeds[i] = interval > 0 ? (session.CompletionTokens - 1) / interval : double.NaN;
             Console.WriteLine($"Run {i + 1}         {Format(firstTimes[i], speeds[i], times[i])}");
+            profile?.Print(i + 1);
         }
         Array.Sort(times);
         Array.Sort(firstTimes);

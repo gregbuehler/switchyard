@@ -49,6 +49,7 @@ internal sealed partial class DenseModel
         public int CompletionTokens { get; private set; }
         public string? FinishReason { get; private set; }
         internal ReadOnlySpan<float> LastLogits => state.Logits;
+        internal DecodeProfile? Profile { set => state.Profile = value; }
 
         public void Prefill(CancellationToken cancellation)
         {
@@ -73,7 +74,9 @@ internal sealed partial class DenseModel
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }
+            state.Profile?.Start();
             state.MatVec.Multiply(state.X, model.output, state.Logits);
+            state.Profile?.Output();
             var token = 0;
             for (var i = 1; i < state.Logits.Length; i++)
                 if (state.Logits[i] > state.Logits[token])
