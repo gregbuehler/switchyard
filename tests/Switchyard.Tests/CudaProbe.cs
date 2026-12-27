@@ -43,25 +43,25 @@ internal static class CudaProbe
             }
         }
         return max;
+    }
 
-        static WeightMatrix Matrix(uint type)
+    internal static WeightMatrix Matrix(uint type, int width = 512, int rows = 13, int seed = 88)
+    {
+        var rng = new Random(seed);
+        if (type == 0)
+            return new WeightMatrix(width, rows, Enumerable.Range(0, rows * width)
+                .Select(_ => rng.NextSingle() - 0.5f).ToArray());
+        var (elements, bytes) = WeightMatrix.BlockFormat(type);
+        var packed = new byte[width / elements * rows * bytes];
+        rng.NextBytes(packed);
+        for (var p = 0; p < packed.Length; p += bytes)
         {
-            var rng = new Random(88);
-            if (type == 0)
-                return new WeightMatrix(width, rows, Enumerable.Range(0, rows * width)
-                    .Select(_ => rng.NextSingle() - 0.5f).ToArray());
-            var (elements, bytes) = WeightMatrix.BlockFormat(type);
-            var packed = new byte[width / elements * rows * bytes];
-            rng.NextBytes(packed);
-            for (var p = 0; p < packed.Length; p += bytes)
-            {
-                var scale = (Half)((rng.NextSingle() - 0.5f) * 0.001f);
-                BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(type == 14 ? p + 208 : p), scale);
-                if (type is 12 or 13)
-                    BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(p + 2), (Half)0.005f);
-            }
-            return new WeightMatrix(width, rows, packed, type, false);
+            var scale = (Half)((rng.NextSingle() - 0.5f) * 0.001f);
+            BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(type == 14 ? p + 208 : p), scale);
+            if (type is 12 or 13)
+                BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(p + 2), (Half)0.005f);
         }
+        return new WeightMatrix(width, rows, packed, type, false);
     }
 
     public static void CheckHybrid(string path)

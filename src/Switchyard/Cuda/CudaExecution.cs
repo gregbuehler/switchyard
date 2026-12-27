@@ -57,7 +57,7 @@ internal sealed partial class DenseModel
         var elements = n * width;
         var hidden = n * hiddenWidth;
         var gate = 2 * work;
-        gpu.Copy(offset, elements, true);
+        gpu.UploadInput(offset, elements);
         // In mixed groups the F32 sibling must see the original input.
         if (!expert.Gate.Packed)
             gpu.Multiply(expert.Gate, offset, gate, n);
@@ -71,7 +71,7 @@ internal sealed partial class DenseModel
             gpu.Multiply(expert.Up, offset, gate + hidden, n);
         gpu.Activate(gate, gate + hidden, hidden, Cpu.Quantize && expert.Down.Packed);
         gpu.Multiply(expert.Down, gate, work + offset, n);
-        gpu.Copy(work + offset, elements, false);
+        gpu.Download(work + offset, elements);
     }
 
     private void DenseCuda(Expert expert, ReadOnlySpan<Lane> tokens)
@@ -195,13 +195,14 @@ internal sealed partial class CpuMatVec
         var width = input.Length;
         for (var t = 0; t < n; t++)
             (batch?[t] ?? this).input.CopyTo(device.Host(t * width, width));
+        var start = device.Profiling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try
         {
             device.Project(group.AsSpan(0, count), quantized, width, n);
         }
         finally
         {
-            device.Finish();
+            device.FinishProjection(start, count == 3);
         }
         var result = checked(n * width);
         for (var i = 0; i < count; i++)

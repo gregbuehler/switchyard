@@ -26,12 +26,31 @@ internal sealed unsafe partial class CudaBackend
 
     internal const int TileFloats = 20;
     private nint groupedGate, groupedDown, reduceRanks, qkv;
-    private nint started, finished;
+    private nint started, finished, uploaded;
     private long enqueueTicks, cpuTicks, waitTicks, activeLayers, overlappedLayers;
+    private long projectionCalls, projectionSubmit, projectionWait, qkvWait;
     private double streamMs, overlapMs;
     public bool Profiling { get; set; }
     internal DecodeProfile.DeviceTotals DecodeCounters() => new(deviceAssignments, hostAssignments,
-        launches, uploads, replacements, Ms(enqueueTicks), Ms(waitTicks));
+        launches, uploads, replacements, Ms(enqueueTicks), Ms(waitTicks), projectionCalls,
+        Ms(projectionSubmit), Ms(projectionWait), Ms(qkvWait));
+
+    public void FinishProjection(long start, bool isQkv)
+    {
+        if (!Profiling)
+        {
+            Finish();
+            return;
+        }
+        var wait = Stopwatch.GetTimestamp();
+        Finish();
+        var elapsed = Stopwatch.GetTimestamp() - wait;
+        projectionCalls++;
+        projectionSubmit += wait - start;
+        projectionWait += elapsed;
+        if (isQkv)
+            qkvWait += elapsed;
+    }
 
     public string TimingSummary =>
         $"Expert timing {activeLayers} GPU layers · {overlappedLayers} mixed · {Ms(enqueueTicks):F2} ms enqueue · {Ms(cpuTicks):F2} ms CPU · {Ms(waitTicks):F2} ms wait · {streamMs:F2} ms stream · {overlapMs:F2} ms minimum span overlap (including warm-up)\n" +
@@ -50,12 +69,14 @@ internal sealed unsafe partial class CudaBackend
         Check(cuModuleGetFunction(out qkv, module, "qkv"));
         Check(cuEventCreate(out started, 0));
         Check(cuEventCreate(out finished, 0));
+        Check(cuEventCreate(out uploaded, 2)); // CU_EVENT_DISABLE_TIMING
     }
 
     private void ReleaseGrouped()
     {
         if (started != 0) cuEventDestroy_v2(started);
         if (finished != 0) cuEventDestroy_v2(finished);
+        if (uploaded != 0) cuEventDestroy_v2(uploaded);
         foreach (var graph in graphs.Values)
             cuGraphExecDestroy(graph.Exec);
     }
@@ -142,8 +163,8 @@ internal sealed unsafe partial class CudaBackend
         // Both projections share the same version in the common case.
         if (roundGate != roundUp)
             Host(src, size).CopyTo(Host(linear, size));
-        Copy(0, act, true);
-        if (roundGate || roundUp)
+        UploadInput(0, act, roundGate && roundUp ? size : 0);
+        if (roundGate != roundUp)
             Round(src, size);
         var gx = At(roundGate || !roundUp ? src : linear, size);
         var ux = At(roundUp || !roundGate ? src : linear, size);
@@ -164,7 +185,7 @@ internal sealed unsafe partial class CudaBackend
             Interlocked.Increment(ref launches);
         }
         var outputOffset = reduce ? src : dst;
-        Copy(outputOffset, reduce ? size : selected * width, false);
+        Download(outputOffset, reduce ? size : selected * width);
         return outputOffset;
     }
 }

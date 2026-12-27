@@ -86,9 +86,11 @@ internal sealed unsafe partial class CudaBackend
             m.Address = address;
             address += (ulong)AlignedBytes(m);
         }
-        // Pageable uploads use the driver's default stream. The nonblocking
-        // inference stream must not see the new slots before the DMA finishes.
-        Check(cuCtxSynchronize());
+        // A pageable upload can return while DMA is still in flight on
+        // the default stream. Order the next inference behind these copies
+        // without stalling the host or synchronizing unrelated streams.
+        Check(cuEventRecord(uploaded, 0));
+        Check(cuStreamWaitEvent(stream, uploaded, 0));
         var first = matrices.IndexOf(old[0]);
         for (var i = 0; i < next.Length; i++)
         {

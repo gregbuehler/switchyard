@@ -10,7 +10,7 @@ switchyard serve "$model" --cuda-mib 6144 --threads 8 --activations q8 --prompt-
 
 Use `--cuda` to choose a weight budget from free memory on device 0. Either `--cuda-device N` or `--cuda-mib N` enables CUDA too. The latter caps **device weights** in MiB. The example values reproduce one test. The runtime checks free memory after allocating the context, module and workspace, reserves the larger of 256 MiB or 10% of free memory, and honors any lower user cap. A missing driver, unsupported kernel or inability to fit a single projection group fails startup. `plan` reads metadata only. Check actual residency after loading the model.
 
-[Current performance measurements](moe-performance.md) compare these kernels with the original backend and llama.cpp CUDA.
+See [CUDA decode measurements](cuda-decode.md) for the current projection and synchronization results. Earlier [MoE benchmarks](moe-performance.md) cover placement and prefill.
 
 ## How work is divided
 
@@ -18,6 +18,14 @@ Use `--cuda` to choose a weight budget from free memory on device 0. Either `--c
 - The [backend](../src/Switchyard/Cuda/CudaBackend.cs) stores weights in one aligned allocation with separate device scratch and page-locked host staging buffers. [Kernels](../src/Switchyard/Cuda/Projection.cu) support F32, Q8_0, Q4_K, Q5_K and Q6_K and reuse each weight across up to four positions. Q8 activations round in blocks of 32 on device. Products accumulate in FP32.
 - The CPU handles tokenization, normalization, attention over the KV cache, routing, reduction and sampling. Each mixed layer queues copies and computation for resident experts on one nonblocking stream. Their gate, up, SiLU product and down projections stay on the GPU. CPU experts can run while this work is pending. For a mixed layer, the CPU combines the results in routing rank order. When every selected expert is resident, the GPU reduces in that order and returns one vector per token. The [grouped kernels](../src/Switchyard/Cuda/CudaGrouped.cs) stage one normalized input per token, fuse gate, up and SiLU, and use a single down launch across resident experts. Prompt processing reuses weights for up to four tokens per tile. Q, K and V can share one launch.
 - `bench` and `status --json` expose residency, launches, bytes moved and counts of expert assignments. An assignment is one selected expert for one token at one layer. Counters include warm-up, and transfer counters exclude the initial weight upload. Each service handles one generation at a time. CUDA cannot be combined with Metal or draft verification.
+
+### Small inputs and expert uploads
+
+For inputs of at most 64 KiB, a [staging kernel](../src/Switchyard/Cuda/Projection.cu) reads the mapped page-locked buffer directly and can round Q8 activations in the same launch. It copies tile descriptors and rank weights bit for bit. Larger inputs and systems without a mapped device address use asynchronous copies and a separate rounding kernel when needed. Results return via asynchronous copies in both cases. Transfer counters include the logical bytes read by the staging kernel.
+
+The single-token kernels specialize Q8_0 projections and Q4_K expert tiles. Multi-token projections and tiles with multiple assignments use the general kernels. A mixed F32 and quantized projection group still evaluates float matrices with unrounded input.
+
+[Pageable weight uploads](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html) can return before the device copy completes. Each [expert exchange](../src/Switchyard/Cuda/CudaAdaptive.cs) records an event on the default stream after the three copies. The nonblocking inference stream [waits on that event](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html) before consuming new weights. The initial bulk upload still synchronizes the context.
 
 ### Profiling and graphs
 
@@ -66,6 +74,6 @@ Same host, [Qwen3-0.6B Q8_0](plan.md#reference-artifacts), 64 repetitions of ` o
 
 The 64-bit Windows and Linux builds load the [CUDA Driver API](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EXEC.html) on demand. Use an NVIDIA driver and GPU that can load the embedded PTX 8.7 targeting SM 7.5. The checked-in PTX was compiled with [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html) 12.8.93. The source lists an equivalent nvcc command. Only regeneration requires a toolkit. Linux x64 has been cross-published. Live GPU checks so far ran on Windows.
 
-Set `SWITCHYARD_TEST_CUDA=1` on a CUDA host and run `dotnet test -c Release --filter FullyQualifiedName~CudaTests`. The [device tests](../tests/Switchyard.Tests/CudaTests.cs) check graph replay, mixed precision, full-residency ranking, adaptive swaps across cancelled and completed requests, and rolling exchanges under a fixed weight cap. The [projection probes](../tests/Switchyard.Tests/CudaProbe.cs) exercise all five matrix types with both activation modes, uneven row and token counts, and an 18 KiB cap fitting one of three synthetic experts. On the RTX 3080, the largest projection error was 1.43 × 10⁻⁶. All five hybrid tokens matched the CPU, with logit errors within 10⁻⁴.
+Set `SWITCHYARD_TEST_CUDA=1` on a CUDA host and run `dotnet test -c Release --filter FullyQualifiedName~CudaTests`. The [device tests](../tests/Switchyard.Tests/CudaTests.cs) check QKV and expert kernels against batch execution, small and large transfers, graph replay, mixed precision, full-residency ranking, adaptive swaps across cancelled and completed requests, and rolling exchanges under a fixed weight cap. The [projection probes](../tests/Switchyard.Tests/CudaProbe.cs) exercise all five matrix types with both activation modes, uneven row and token counts, and an 18 KiB cap fitting one of three synthetic experts. On the RTX 3080, the largest projection error was 1.43 × 10⁻⁶. All five hybrid tokens matched the CPU, with logit errors within 10⁻⁴.
 
 On the dense model above, `Once upon a time` yielded the same first five greedy IDs on CPU, automatic placement and a 12 MiB cap. Across 151,936 logits at each step the maximum absolute difference from CPU was about 0.000020 for FP32 activations and 0.473 for Q8 activations. Use FP32 activations for numerical checks. Q8 can change decisions near ties.

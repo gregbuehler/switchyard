@@ -9,6 +9,7 @@ Switchyard is a C# inference engine for local models. Run dense and mixture-of-e
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
 - [MoE performance](docs/moe-performance.md) compares prefill, decode and time per correct answer across CPU and CUDA placements.
 - [Sustained MoE decode](docs/sustained-moe.md) tracks placement, transfer costs and token latency over longer responses.
+- [CUDA decode measurements](docs/cuda-decode.md) compare projection and synchronization changes with the previous build and llama.cpp.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
 ## CPU smoke run

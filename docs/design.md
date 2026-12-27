@@ -110,6 +110,8 @@ For example, if **8 GiB** is available for weights and KV after reserving worksp
 
 One expert's three packed matrices occupy 2.53 MiB (`3 × 2,048 × 768 × 144 bytes / 256 weights`). A single decode step selects 384 layer-specific experts, about **972 MiB** of logical weight reads. Uploading every selected expert on demand could therefore move nearly 1 GiB over PCIe per token. A 2,048-element FP32 hidden vector is only 8 KiB, but exchanging it at every layer can introduce 48 synchronization points. [Q4_K block layout](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h)
 
+The [mixed-precision proposal](mixed-precision.md) would fix the encoding of each layer's experts before assigning them to devices. Its selection changes model identity and the size of each expert slot.
+
 The [implemented policies](placement.md) keep KV and attention over the cache on CPU. The [first measurements](moe-performance.md) compare round-robin, contiguous expert groups, frequency, balanced and adaptive placement. The [sustained decode study](sustained-moe.md) measures rolling placement within a response. Extending offload to KV would enable a further comparison under the same VRAM cap.
 
 1. **Contiguous layers.** Split the stack once. Keep each layer's attention, KV, and experts together. This provides a baseline with few device crossings.

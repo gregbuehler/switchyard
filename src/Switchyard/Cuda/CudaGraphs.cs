@@ -65,32 +65,33 @@ internal sealed unsafe partial class CudaBackend
     private void QueueProjection(ReadOnlySpan<CpuMatVec.Projection> group, bool quantized, int width, int n)
     {
         var elements = checked(n * width);
-        Copy(0, elements, true);
+        var roundOnUpload = quantized;
+        foreach (var (matrix, _) in group)
+            roundOnUpload &= matrix.Packed;
+        UploadInput(0, elements, roundOnUpload ? elements : 0);
+        var mixed = quantized && !roundOnUpload;
         var offset = elements;
-        if (group.Length == 3 && group[1].Matrix.Rows == group[2].Matrix.Rows &&
-            (!quantized || (group[0].Matrix.Packed && group[1].Matrix.Packed && group[2].Matrix.Packed)))
+        if (group.Length == 3 && group[1].Matrix.Rows == group[2].Matrix.Rows && !mixed)
         {
-            if (quantized)
-                Round(0, elements);
             ProjectQkv(group[0].Matrix, group[1].Matrix, group[2].Matrix, n);
             offset += n * (group[0].Matrix.Rows + 2 * group[1].Matrix.Rows);
         }
         else
         {
             // Float siblings must read the unrounded input first.
-            for (var pass = 0; pass < (quantized ? 2 : 1); pass++)
+            for (var pass = 0; pass < (mixed ? 2 : 1); pass++)
             {
                 if (pass == 1)
                     Round(0, elements);
                 offset = elements;
                 foreach (var (matrix, _) in group)
                 {
-                    if ((quantized && matrix.Packed) == (pass == 1))
+                    if ((mixed && matrix.Packed) == (pass == 1))
                         Multiply(matrix, 0, offset, n);
                     offset += n * matrix.Rows;
                 }
             }
         }
-        Copy(elements, offset - elements, false);
+        Download(elements, offset - elements);
     }
 }

@@ -1,5 +1,7 @@
 # Sustained MoE decode
 
+These measurements cover the introduction of rolling placement in `12db891`. See the [CUDA follow-up](cuda-decode.md) for the same workloads after optimizing projection kernels and driver synchronization.
+
 [Rolling expert placement](placement.md#rolling-placement-for-long-responses) trades transfers early in a response for less CPU work as generation proceeds. On this C# completion, the GPU share of expert selections grew from 44% in the first 64 decode steps to 73% in the last 64 without a calibration file. Feed-forward time fell by 4.5 ms per step even as the cost of attention grew. The policy is opt-in.
 
 ## Same completion, different placement

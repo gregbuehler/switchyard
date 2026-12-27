@@ -7,7 +7,8 @@ namespace Switchyard;
 internal sealed class DecodeProfile
 {
     internal readonly record struct DeviceTotals(long DeviceSelections, long CpuSelections, long Kernels, long UploadBytes,
-        long Replacements, double SubmitMs, double WaitMs)
+        long Replacements, double SubmitMs, double WaitMs, long ProjectionCalls,
+        double ProjectionSubmitMs, double ProjectionWaitMs, double QkvWaitMs)
     {
         public double Coverage => DeviceSelections + CpuSelections == 0 ? 0 :
             100.0 * DeviceSelections / (DeviceSelections + CpuSelections);
@@ -15,7 +16,9 @@ internal sealed class DecodeProfile
         public static DeviceTotals operator -(DeviceTotals end, DeviceTotals start) =>
             new(end.DeviceSelections - start.DeviceSelections, end.CpuSelections - start.CpuSelections,
                 end.Kernels - start.Kernels, end.UploadBytes - start.UploadBytes,
-                end.Replacements - start.Replacements, end.SubmitMs - start.SubmitMs, end.WaitMs - start.WaitMs);
+                end.Replacements - start.Replacements, end.SubmitMs - start.SubmitMs, end.WaitMs - start.WaitMs,
+                end.ProjectionCalls - start.ProjectionCalls, end.ProjectionSubmitMs - start.ProjectionSubmitMs,
+                end.ProjectionWaitMs - start.ProjectionWaitMs, end.QkvWaitMs - start.QkvWaitMs);
     }
 
     internal readonly record struct Window(int First, int Last, double TotalMs, double ProjectionsMs,
@@ -90,6 +93,9 @@ internal sealed class DecodeProfile
             Console.WriteLine(FormattableString.Invariant(
                 $"Profile {run}     steps {w.First}-{w.Last} · {w.Rate:F2} tok/s · ms/step: proj {w.ProjectionsMs / w.Count:F3} · attention {w.AttentionMs / w.Count:F3} · ffn {w.FeedForwardMs / w.Count:F3} · output {w.OutputMs / w.Count:F3} · p95 {w.P95Ms:F1} · max {w.MaxMs:F1}"));
             var d = w.Device;
+            if (d.ProjectionCalls > 0)
+                Console.WriteLine(FormattableString.Invariant(
+                    $"Projection {run}  steps {w.First}-{w.Last} · {d.ProjectionCalls / (double)w.Count:F1} syncs/step · {d.ProjectionSubmitMs / w.Count:F2} ms submit/step · {d.ProjectionWaitMs / w.Count:F2} ms wait/step including {d.QkvWaitMs / w.Count:F2} ms QKV"));
             if (d.DeviceSelections + d.CpuSelections > 0)
                 Console.WriteLine(FormattableString.Invariant(
                     $"Window {run}      steps {w.First}-{w.Last} · {d.Coverage:F1}% experts on GPU · {d.Kernels / (double)w.Count:F1} kernels/step · {d.SubmitMs / w.Count:F2} ms submit/step · {d.WaitMs / w.Count:F2} ms wait/step · {d.UploadBytes / 1048576.0:F1} MiB sent · {d.Replacements} swaps · {w.PlacementMs / w.Count:F2} ms placement/step"));

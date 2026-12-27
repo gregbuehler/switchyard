@@ -4,7 +4,7 @@ The [pinned Qwen3-Coder-30B-A3B-Instruct Q4_K_M](plan.md#reference-artifacts) ha
 
 **Recommendation.** Start with the default round-robin placement. Test calibration on a separate workload before adopting it. Balanced placement had the best raw decode speed here. Round-robin finished the scored workload sooner with fewer generated tokens.
 
-For longer responses, see [sustained MoE decode](sustained-moe.md) for a separate comparison with rolling expert placement and the same llama.cpp peer.
+For longer responses, see [sustained MoE decode](sustained-moe.md) for a separate comparison with rolling expert placement and the same llama.cpp peer. The [CUDA follow-up](cuda-decode.md) repeats that comparison with faster kernels.
 
 ## Time per correct answer
 

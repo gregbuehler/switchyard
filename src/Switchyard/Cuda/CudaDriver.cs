@@ -37,12 +37,14 @@ internal static unsafe class CudaDriver
     [DllImport(Library)] internal static extern int cuMemAlloc_v2(out ulong ptr, nuint bytes);
     [DllImport(Library)] internal static extern int cuMemFree_v2(ulong ptr);
     [DllImport(Library)] internal static extern int cuMemAllocHost_v2(out nint ptr, nuint bytes);
+    [DllImport(Library)] internal static extern int cuMemHostGetDevicePointer_v2(out ulong ptr, nint host, uint flags);
     [DllImport(Library)] internal static extern int cuMemFreeHost(nint ptr);
     [DllImport(Library)] internal static extern int cuMemcpyHtoD_v2(ulong dst, byte* src, nuint bytes);
     [DllImport(Library)] internal static extern int cuMemcpyHtoDAsync_v2(ulong dst, nint src, nuint bytes, nint stream);
     [DllImport(Library)] internal static extern int cuMemcpyDtoHAsync_v2(nint dst, ulong src, nuint bytes, nint stream);
     [DllImport(Library)] internal static extern int cuStreamCreate(out nint stream, uint flags);
     [DllImport(Library)] internal static extern int cuStreamDestroy_v2(nint stream);
+    [DllImport(Library)] internal static extern int cuStreamWaitEvent(nint stream, nint handle, uint flags);
     [DllImport(Library)] internal static extern int cuStreamSynchronize(nint stream);
     [DllImport(Library)]
     internal static extern int cuLaunchKernel(nint function, uint gx, uint gy, uint gz,

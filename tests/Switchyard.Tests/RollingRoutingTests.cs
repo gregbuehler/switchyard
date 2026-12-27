@@ -91,7 +91,7 @@ public class RollingRoutingTests
         var profile = new DecodeProfile();
         long count = 100;
         profile.TrackDevice(() => new DecodeProfile.DeviceTotals(count, 3 * count,
-            5 * count, 1024 * count, 2 * count, 2.5 * count, count));
+            5 * count, 1024 * count, 2 * count, 2.5 * count, count, 4 * count, count, 2 * count, 0.5 * count));
         for (var step = 1; step <= 67; step++)
         {
             count++;
@@ -102,10 +102,10 @@ public class RollingRoutingTests
         Assert.Equal(61, first.P95Ms);
         Assert.Equal(64, first.MaxMs);
         Assert.Equal(25, first.Device.Coverage);
-        Assert.Equal(new DecodeProfile.DeviceTotals(64, 192, 320, 65536, 128, 160, 64), first.Device);
+        Assert.Equal(new DecodeProfile.DeviceTotals(64, 192, 320, 65536, 128, 160, 64, 256, 64, 128, 32), first.Device);
         var last = profile.Windows[1];
         Assert.Equal(67, last.P95Ms);
         Assert.Equal(67, last.MaxMs);
-        Assert.Equal(new DecodeProfile.DeviceTotals(3, 9, 15, 3072, 6, 7.5, 3), last.Device);
+        Assert.Equal(new DecodeProfile.DeviceTotals(3, 9, 15, 3072, 6, 7.5, 3, 12, 3, 6, 1.5), last.Device);
     }
 }

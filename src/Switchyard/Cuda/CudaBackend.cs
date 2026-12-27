@@ -31,7 +31,8 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     private int device;
     private nint context, stream, module, project, activate, round;
     private nint host;
-    private ulong arena, scratch;
+    private ulong arena, scratch, mapped;
+    private nint stage;
     private readonly int capacity;
     private long uploads, downloads, launches, deviceAssignments, hostAssignments;
     private int projections, experts;
@@ -81,6 +82,9 @@ internal sealed unsafe partial class CudaBackend : IDisposable
             InitializeGrouped(options.Graphs);
             Check(cuMemAlloc_v2(out scratch, (nuint)WorkspaceBytes));
             Check(cuMemAllocHost_v2(out host, (nuint)WorkspaceBytes));
+            Check(cuModuleGetFunction(out stage, module, "stage"));
+            if (cuMemHostGetDevicePointer_v2(out mapped, host, 0) != 0)
+                mapped = 0; // Keep the DMA path when the host allocation cannot be mapped.
             Check(cuMemGetInfo_v2(out var free, out _));
             var available = (long)free - Math.Max(256L << 20, (long)free / 10);
             Budget = Math.Min(options.WeightLimit ?? long.MaxValue, available);
@@ -176,21 +180,37 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     public Span<float> Host(int index, int length) => new((void*)(host + Offset(index, length)), length);
     private ulong At(int index, int length) => scratch + (ulong)Offset(index, length);
 
-    public void Copy(int index, int length, bool toDevice)
+    // Small transfers on the inference stream can avoid a copy-engine
+    // handoff. The tail contains complete 32-element blocks to round.
+    public void UploadInput(int index, int length, int rounded = 0)
     {
-        var p = host + Offset(index, length);
-        var address = At(index, length);
+        if (rounded < 0 || rounded > length || rounded % 32 != 0)
+            throw new ArgumentException("Expected full Q8 activation blocks.");
+        var offset = Offset(index, length);
+        var address = scratch + (ulong)offset;
         var bytes = length * sizeof(float);
-        if (toDevice)
+        if (mapped != 0 && bytes <= 64 * 1024)
         {
-            Check(cuMemcpyHtoDAsync_v2(address, p, (nuint)bytes, stream));
-            Interlocked.Add(ref uploads, bytes);
+            var source = mapped + (ulong)offset;
+            void** args = stackalloc void*[4] { &source, &address, &length, &rounded };
+            Check(cuLaunchKernel(stage, (uint)(length + 127) / 128, 1, 1, 128, 1, 1, 0, stream, args, null));
+            Interlocked.Increment(ref launches);
         }
         else
         {
-            Check(cuMemcpyDtoHAsync_v2(p, address, (nuint)bytes, stream));
-            Interlocked.Add(ref downloads, bytes);
+            Check(cuMemcpyHtoDAsync_v2(address, host + offset, (nuint)bytes, stream));
+            if (rounded != 0)
+                Round(index + length - rounded, rounded);
         }
+        Interlocked.Add(ref uploads, bytes);
+    }
+
+    public void Download(int index, int length)
+    {
+        var offset = Offset(index, length);
+        var bytes = length * sizeof(float);
+        Check(cuMemcpyDtoHAsync_v2(host + offset, scratch + (ulong)offset, (nuint)bytes, stream));
+        Interlocked.Add(ref downloads, bytes);
     }
 
     public void Multiply(WeightMatrix matrix, int input, int output, int count)

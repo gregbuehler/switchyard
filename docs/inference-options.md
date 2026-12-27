@@ -4,6 +4,8 @@
 
 The **target** is the model whose answers the caller wants. A **draft** is a cheaper way to guess upcoming tokens. The target checks those guesses before they can affect output. Placement decides where each operation runs. Keep these three decisions independent.
 
+The proposed [mixed-precision expert map](mixed-precision.md) would change the target's stored weights. Evaluate it under a distinct model ID with the original activation and KV settings.
+
 ## What changes the answer?
 
 For a model that normally selects eight experts per layer, consider two benchmarks.

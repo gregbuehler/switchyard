@@ -60,13 +60,15 @@ The [CUDA backend](cuda.md) can keep groups of projections and whole experts on 
 
 Run initial prompts, decode, and short follow-up prompts on held-out tasks. Include an agent tool return with a long shared prefix. Check the answer and measure the follow-up latency and total task time. Compare with the same message history replayed directly over HTTP to separate client and tool time from inference.
 
-**Measured workloads.** [Coder measurements](moe-performance.md) cover five expert placement policies and compare time per correct answer with the previous engine. Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
+**Measured workloads.** [CUDA decode measurements](cuda-decode.md) separate projection waits from expert work and compare the same C# completion with llama.cpp. [Coder measurements](moe-performance.md) cover five expert placement policies and compare time per correct answer with the previous engine. Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.
 
 ## Optional inference experiments
 
 Keep the [inference controls](inference-options.md) outside the first HTTP release criteria. Introduce them in `plan` and `bench` first. Keep the default execution path as a reproducible control for each artifact and backend.
+
+**Mixed precision.** The [expert precision experiment](mixed-precision.md) proposes starting with four Q6_K layers among Q4_K experts. Validate single-file controls, quality and memory at fixed placement before retuning residency.
 
 **Multi-token verification.** The [external draft benchmark](inference-options.md#multi-token-prediction-and-external-drafts) checks greedy proposals in causal batches and compares all emitted IDs with ordinary target decoding. Use `--batch-size 1` for the serial control. The [Qwen regression test](../tests/Switchyard.Tests/QwenTests.cs) forces a rejection and compares subsequent tokens and final logits with the baseline. Reuse that verifier for a checkpoint with trained multi-token prediction heads once its architecture, tensors and token offsets have reference tests.
 

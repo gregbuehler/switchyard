@@ -34,11 +34,43 @@ __device__ __forceinline__ float read_weight(const byte *p, int i, int type) {
     return half_at(p) * (scale * code) - half_at(p+2) * minval;
 }
 
+// Single-token fast paths keep the original accumulation and shuffle order.
+// A Q4_K superblock has eight groups of 32 weights. Unroll them together so
+// the compiler can share scales and split each packed byte just once.
+template<int Type>
+__device__ __forceinline__ float decode_dot(const byte *row, const float *x, int width) {
+    int lane = threadIdx.x & 31;
+    float s = 0;
+    if (Type == 12) {
+        for (int b = 0; b < width; b += 256) {
+            const byte *p = row + (b >> 8) * 144;
+            #pragma unroll
+            for (int g = 0; g < 8; g++) {
+                int i = g * 32 + lane;
+                s += read_weight(p, i, 12) * x[b + i];
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for (int i = lane; i < width; i += 32)
+            s += read_weight(row, i, 8) * x[i];
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1)
+        s += __shfl_down_sync(0xffffffff, s, step);
+    return s;
+}
+
 extern "C" __global__ void project(const byte *weights, const float *x, float *out,
                                     int width, int rows, int stride, int type, int count) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
+    if (count == 1 && type == 8) {
+        float s = decode_dot<8>(weights + (unsigned long long)row * stride, x, width);
+        if (!lane) out[row] = s;
+        return;
+    }
     float sums[4] = {};
     int t = blockIdx.y * 4;
     for (int i = lane; i < width; i += 32) {
@@ -62,15 +94,18 @@ extern "C" __global__ void activate(float *gate, const float *up, int elements) 
     if (i < elements) gate[i] = gate[i] / (1 + expf(-gate[i])) * up[i];
 }
 
-// For device-side expert down projections, match the CPU's simulated Q8 input.
-extern "C" __global__ void round_q8(float *input, int elements) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= elements) return;
-    float x = input[i], peak = fabsf(x);
+// Match the CPU's simulated Q8 input. All lanes in a warp participate.
+__device__ __forceinline__ float rounded_q8(float x) {
+    float peak = fabsf(x);
     for (int step = 16; step; step >>= 1)
         peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, step));
     float d = peak / 127.f;
-    input[i] = d == 0.f ? 0.f : rintf(x / d) * d;
+    return d == 0.f ? 0.f : rintf(x / d) * d;
+}
+
+extern "C" __global__ void round_q8(float *input, int elements) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) input[i] = rounded_q8(input[i]);
 }
 
 // Keep these layouts in sync with DeviceMatrix and ExpertTile in CudaGrouped.cs.
@@ -109,6 +144,11 @@ extern "C" __global__ void qkv(Matrix q, Matrix k, Matrix v, const float *x, flo
         m = k;
         if (row >= kr) { row -= kr; out += kr * count; m = v; }
     }
+    if (count == 1 && m.type == 8) {
+        float s = decode_dot<8>(m.row(row), x, width);
+        if (!lane) out[row] = s;
+        return;
+    }
     float sums[4] = {};
     int t = blockIdx.y * 4;
     for (int i = lane; i < width; i += 32) {
@@ -133,6 +173,13 @@ __device__ __forceinline__ void gate_rows(const Tile &tile, const float *x, cons
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
+    if (N == 1 && tile.gate.type == 12 && tile.up.type == 12) {
+        int offset = tile.token[0] * width;
+        float a = decode_dot<12>(tile.gate.row(row), x + offset, width);
+        float b = decode_dot<12>(tile.up.row(row), y + offset, width);
+        if (!lane) hidden[tile.slot[0] * rows + row] = a / (1 + expf(-a)) * b;
+        return;
+    }
     float g[N] = {}, u[N] = {};
     for (int i = lane; i < width; i += 32) {
         float a = read_weight(tile.gate.row(row), i, tile.gate.type);
@@ -159,6 +206,12 @@ __device__ __forceinline__ void down_rows(const Tile &tile, const float *hidden,
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
+    if (N == 1 && tile.down.type == 12) {
+        int offset = tile.slot[0];
+        float s = decode_dot<12>(tile.down.row(row), hidden + offset * width, width);
+        if (!lane) output[offset * rows + row] = s;
+        return;
+    }
     float sums[N] = {};
     for (int i = lane; i < width; i += 32) {
         float w = read_weight(tile.down.row(row), i, tile.down.type);
@@ -202,4 +255,18 @@ extern "C" __global__ void reduce_ranks(const float *src, const float *weights,
         s = __fadd_rn(s, __fmul_rn(weights[j], src[j * width + i]));
     }
     output[blockIdx.y * width + i] = s;
+}
+
+// Read a small pinned input directly. Assign full warps to the Q8 suffix
+// even if an expert tile header shifts it off a 32-element boundary.
+// Copy the remaining prefix bitwise because it can contain device pointers.
+extern "C" __global__ void stage(const unsigned *src, unsigned *dst, int count, int rounded) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if (i < rounded) {
+        int j = count - rounded + i;
+        dst[j] = __float_as_uint(rounded_q8(__uint_as_float(src[j])));
+    } else {
+        dst[i - rounded] = src[i - rounded];
+    }
 }

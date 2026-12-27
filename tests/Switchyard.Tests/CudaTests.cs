@@ -45,7 +45,8 @@ public class CudaTests
                     actual.Prefill(default);
                     // QKV, attention output, two expert projections, up
                     // to four rounding kernels and the rank reduction.
-                    Assert.InRange(gpu.Cuda.Stats.Launches - before, 5L, 9L);
+                    // Mixed input or FP32 can add one staging kernel.
+                    Assert.InRange(gpu.Cuda.Stats.Launches - before, 5L, 10L);
                     while (expected.FinishReason == null)
                     {
                         Assert.Equal(expected.Decode(default), actual.Decode(default));
@@ -57,6 +58,116 @@ public class CudaTests
             }
         }
         finally { File.Delete(path); }
+    }
+
+    [CudaFact]
+    public void SmallAndLargeTransfersPreserveHeadersAndRoundOnlyTheSuffix()
+    {
+        const int limit = 65536 / sizeof(float);
+        const int header = CudaBackend.TileFloats;
+        using var gpu = new CudaBackend(new(), limit + 128);
+        using var scope = gpu.Enter();
+        Assert.Throws<ArgumentException>(() => gpu.UploadInput(0, 32, 31));
+        Assert.Throws<ArgumentException>(() => gpu.UploadInput(0, 32, 64));
+        var input = new float[limit + 32];
+        var suffix = input.AsSpan(header);
+        for (var i = 0; i < header; i++)
+            input[i] = BitConverter.Int32BitsToSingle(unchecked((int)0xff800001) + i);
+        for (var i = 32; i < suffix.Length; i++)
+            suffix[i] = MathF.Sin(i);
+        var small = Transfer(limit - 32);
+        var large = Transfer(limit);
+        Assert.Equal(BitConverter.SingleToInt32Bits(input[0]), BitConverter.SingleToInt32Bits(small[0]));
+        Assert.Equal(input[..header].Select(BitConverter.SingleToInt32Bits),
+            large[..header].Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(small, large[..small.Length]);
+        Assert.Equal(new float[32], small[header..(header + 32)]);
+        Assert.NotEqual(input[header + 32], small[header + 32]);
+        Assert.Equal(gpu.Stats.UploadedBytes, gpu.Stats.DownloadedBytes);
+
+        float[] Transfer(int rounded)
+        {
+            const int offset = 3;
+            var length = rounded + header;
+            var buffer = gpu.Host(offset, length);
+            input.AsSpan(0, length).CopyTo(buffer);
+            gpu.UploadInput(offset, length, rounded);
+            gpu.Finish();
+            buffer.Clear();
+            gpu.Download(offset, length);
+            gpu.Finish();
+            return buffer.ToArray();
+        }
+    }
+
+    [CudaFact]
+    public void SingleTokenQkvMatchesBatchedProjectionAndGraphReplay()
+    {
+        const int width = 544;
+        using var workers = new CpuWorkers(1);
+        foreach (var mixed in new[] { false, true })
+        {
+            var q = CudaProbe.Matrix(8, width, 17);
+            var k = CudaProbe.Matrix(mixed ? 0u : 8u, width, 7, 23);
+            var v = CudaProbe.Matrix(8, width, 7, 42);
+            using var gpu = new CudaBackend(new(Graphs: true), 2 * (width + 31));
+            gpu.Reserve(false, q, k, v);
+            gpu.Upload();
+            foreach (var quantized in new[] { false, true })
+            {
+                var options = new CpuOptions(threads: 1, quantize: quantized);
+                var lanes = new[] { new CpuMatVec(options, width, workers), new CpuMatVec(options, width, workers) };
+                var inputs = lanes.Select((_, t) => Enumerable.Range(0, width)
+                    .Select(i => MathF.Sin(i + 0.3f * t)).ToArray()).ToArray();
+                var expected = new[] { new float[31], new float[31] };
+                for (var t = 0; t < lanes.Length; t++)
+                    lanes[t].Prepare(inputs[t], new(q, expected[t].AsMemory(0, 17)),
+                        new(k, expected[t].AsMemory(17, 7)), new(v, expected[t].AsMemory(24)));
+                CpuMatVec.ProjectBatch(lanes, lanes.Length);
+                for (var t = 0; t < lanes.Length; t++)
+                {
+                    var actual = new float[31];
+                    lanes[t].Project(inputs[t], new(q, actual.AsMemory(0, 17)),
+                        new(k, actual.AsMemory(17, 7)), new(v, actual.AsMemory(24)));
+                    Assert.Equal(expected[t], actual);
+                }
+            }
+            Assert.Equal(2L, gpu.Stats.GraphReplays);
+        }
+    }
+
+    [CudaFact]
+    public void SingleTokenQ4ExpertsMatchBatchedTiles()
+    {
+        const int width = 512;
+        var gate = CudaProbe.Matrix(12, width, width, 1);
+        var up = CudaProbe.Matrix(12, width, width, 2);
+        var down = CudaProbe.Matrix(12, width, width, 3);
+        using var gpu = new CudaBackend(new(), 6 * width + CudaBackend.TileFloats);
+        gpu.Reserve(true, gate, up, down);
+        gpu.Upload();
+        using var scope = gpu.Enter();
+        foreach (var rounded in new[] { false, true })
+        {
+            // With only one of two ranks resident the header is 20 floats.
+            // The first Q8 activation warp starts after that unaligned prefix.
+            var expected = Run(2, rounded);
+            var actual = Run(1, rounded);
+            Assert.Contains(expected, x => x != 0);
+            Assert.Equal(expected, actual);
+        }
+
+        float[] Run(int count, bool rounded)
+        {
+            int[] indices = [0, 1];
+            gpu.SetTile(0, gate, up, down, indices.AsSpan(0, count), indices.AsSpan(0, count));
+            var input = gpu.Host(CudaBackend.TileFloats, count * width);
+            for (var i = 0; i < input.Length; i++)
+                input[i] = MathF.Cos(i * 0.17f);
+            var result = gpu.RunTiles(1, count, 2, count, width, width, rounded, rounded, rounded);
+            gpu.Finish();
+            return gpu.Host(result, width).ToArray();
+        }
     }
 
     [CudaFact]
