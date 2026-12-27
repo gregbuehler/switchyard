@@ -7,7 +7,7 @@ Switchyard is a C# inference engine for laptops, desktops, and local servers. It
 ## Scope and constraints
 
 - **Runtime ownership.** Implement GGUF loading, tokenization, model execution, CPU kernels, sampling, and placement in C#. Use vendor libraries and device kernels for GPU work. Use llama.cpp as an external reference for correctness and timing only.
-- **First deployment.** Optimize for one interactive user, one loaded model, and one active generation per process. The reference desktop has a Ryzen CPU, 128 GB of RAM, and a 10 GB RTX 3080. Verify CUDA on Windows and Linux from the first GPU milestone. The Apple Silicon MacBook runs the CPU tests and the local development service.
+- **First deployment.** Optimize for one interactive user, one loaded model, and one active generation per process. Verify CUDA on Windows and Linux from the first GPU milestone. The Apple Silicon MacBook runs the CPU tests and the local development service.
 - **Portability.** Choose placement from the model, available memory, and supported operations. Keep CUDA types behind the execution boundary. ROCm, Metal, multiple GPUs, and concurrent batching are later options.
 - **Compatibility.** Start with the part of OpenAI Chat Completions used by a test script and Pi. An Anthropic Messages adapter can reuse the same runtime later.
 
@@ -54,7 +54,13 @@ Both [reference GGUFs](plan.md#reference-artifacts) use the `gpt2` tokenizer fam
 
 **Routing belongs to the model.** For Coder, the router scores 128 experts, selects the top eight, and renormalizes their probabilities. Each selected expert applies gate, up, and down projections. Combine the weighted outputs once before the residual addition. Placement determines where those exact experts run. A cache miss must preserve the selected experts and their weights. [Qwen3 MoE implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
 
-## What fits on the 3080
+## Memory planning
+
+Compute the expert budget from usable device memory after accounting for non-expert weights placed there, KV at the requested context, temporary buffers, and headroom. Check available host memory for the CPU weights and staging buffers. On shared-memory systems, account for all allocations against the physical pool once. Use measured CPU throughput and transfer costs to choose among feasible placements. [MoE inference survey](moe-survey.md#first-measurements)
+
+### Worked example
+
+The development desktop has a Ryzen CPU, 128 GB of RAM, and a 10 GB RTX 3080. These capacities are inputs to this example only.
 
 The target model contains about **16.75 GiB** of packed weights. Expanding 30.53 billion parameters to FP32 would use about **113.7 GiB** before runtime allocations. The file's `Q4_K_M` label describes a mix of encodings. Dispatch by the type of each tensor. [Reference Coder GGUF](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf)
 

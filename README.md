@@ -3,7 +3,8 @@
 Switchyard is a C# inference engine for local models. The goal is to serve coding models larger than GPU memory by splitting inference across a CPU and GPU. The current .NET 10 CLI runs a small GGUF model on CPU.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
-- [Implementation plan](docs/plan.md) tracks the steps from the CLI to a Pi tool call on a Ryzen and RTX 3080, with acceptance tests and a benchmark protocol.
+- [Implementation plan](docs/plan.md) tracks the steps from the CLI to a Pi tool call, with acceptance tests and a benchmark protocol.
+- [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
 ## Apple Silicon smoke run
 
