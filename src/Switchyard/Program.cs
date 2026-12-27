@@ -69,6 +69,13 @@ static async Task<int> MainAsync(string[] args)
     if (remote == null)
     {
         var path = ModelLibrary.Resolve(name);
+        if (options.Command == "pack")
+        {
+            using var sources = new Gguf(path, options.ExpertMap);
+            sources.Pack(options.Output!);
+            Console.WriteLine($"Packed {sources.Map!.Id} · {new FileInfo(options.Output!).Length} bytes · {options.Output}");
+            return 0;
+        }
         if (options.Command is "plan" or "bench")
         {
             Benchmark.Run(path, options);

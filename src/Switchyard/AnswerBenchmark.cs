@@ -13,15 +13,17 @@ internal static class AnswerBenchmark
         JsonElement Arguments, string Result);
 
     internal sealed record Case(string Prompt, string? Expected = null, string[]? Matches = null,
-        string[]? Rejects = null, Case[]? FollowUps = null, ToolFixture? Tool = null, string? System = null);
+        string[]? Rejects = null, Case[]? FollowUps = null, ToolFixture? Tool = null, string? System = null,
+        string? Category = null, int[][]? IntegerTests = null);
     internal readonly record struct Result(string Status, int Prompt, int Generated, int Thinking,
         double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false,
-        int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0);
+        int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0, bool RepeatedTail = false);
 
     public static void Run(DenseModel model, string name, Options options, double loadMs, Action? afterWarmup = null,
         BenchmarkMonitor? monitor = null, ExpertMap? map = null)
     {
-        var cases = Parse(File.ReadAllText(options.Tasks!));
+        var taskBytes = File.ReadAllBytes(options.Tasks!);
+        var cases = Parse(Encoding.UTF8.GetString(taskBytes).TrimStart('\uFEFF'));
         if (!model.SupportsTools && cases.Any(c => Turns(c).Any(t => t.Tool != null)))
             throw new ArgumentException("Tool tasks require a model with a supported function template.");
         var limit = options.Limit!.Value;
@@ -75,6 +77,7 @@ internal static class AnswerBenchmark
                 model = name,
                 expertMap = map == null ? null : new { map.Id, map.BaseSha256, map.DonorSha256, map.DonorLayers },
                 tasks = Path.GetFileName(options.Tasks),
+                tasksSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(taskBytes)),
                 limit,
                 cpu = model.Cpu.ToString(),
                 metalOutput = model.Metal?.Device,
@@ -94,6 +97,9 @@ internal static class AnswerBenchmark
                     sampling = sampling.Resolve(enabled),
                     promptCache = caches[enabled]?.Stats,
                     metrics = Metrics(results[enabled]),
+                    categories = cases.Select((task, index) => (task.Category, Result: results[enabled][index]))
+                        .GroupBy(x => x.Category ?? "other")
+                        .ToDictionary(g => g.Key, g => Metrics(g.Select(x => x.Result).ToArray())),
                     attempts = results[enabled]
                 })
             }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
@@ -132,13 +138,16 @@ internal static class AnswerBenchmark
         static bool ValidTurn(Case? turn) =>
             turn != null && !string.IsNullOrWhiteSpace(turn.Prompt) &&
             (turn.Expected != null
-                ? !string.IsNullOrWhiteSpace(turn.Expected) && turn.Matches == null && turn.Rejects == null
+                ? !string.IsNullOrWhiteSpace(turn.Expected) && turn.Matches == null && turn.Rejects == null && turn.IntegerTests == null
+                : turn.IntegerTests != null
+                ? turn.Matches == null && turn.Rejects == null && turn.IntegerTests.Length is > 0 and <= 256 &&
+                    turn.IntegerTests.All(row => row is { Length: 3 })
                 : Valid(turn.Matches) && Valid(turn.Rejects)) &&
             (turn.Tool is not { } tool || (QwenTools.ValidName(tool.Name) && tool.Result != null &&
                 tool.Parameters.ValueKind == JsonValueKind.Object && tool.Arguments.ValueKind == JsonValueKind.Object));
         if (cases == null || cases.Length == 0 || cases.Any(c => !ValidTurn(c) ||
-            c.FollowUps?.Any(t => !ValidTurn(t) || t.FollowUps != null || t.System != null) == true))
-            throw new InvalidDataException("Each turn needs a prompt and either an expected answer or matches and rejects. Tool fixtures require object parameters, arguments and a string result.");
+            c.FollowUps?.Any(t => !ValidTurn(t) || t.FollowUps != null || t.System != null || t.Category != null) == true))
+            throw new InvalidDataException("Each turn needs a prompt and an expected answer, regex matches and rejects, or integerTests triples. Tool fixtures require object parameters, arguments and a string result.");
         return cases;
     }
 
@@ -162,10 +171,10 @@ internal static class AnswerBenchmark
         double firstToken = 0;
         int prompt = 0, cached = 0, generated = 0, thinking = 0, visible = 0;
         int requests = 0, calls = 0, completed = 0;
-        bool capped = false;
+        bool capped = false, repeated = false;
 
         Result Finish(string status) => new(status, prompt, generated, thinking, first,
-            timer.Elapsed.TotalMilliseconds, visible, firstToken, capped, cached, requests, calls, completed);
+            timer.Elapsed.TotalMilliseconds, visible, firstToken, capped, cached, requests, calls, completed, repeated);
 
         foreach (var step in Turns(task))
         {
@@ -211,6 +220,8 @@ internal static class AnswerBenchmark
                     invalidCall = true;
                 }
 
+                var textAnswer = answer.ToString();
+                repeated |= HasRepeatedTail(textAnswer);
                 generated += session.CompletionTokens;
                 thinking += turn.ThinkingTokens;
                 visible += turn.AnswerTokens;
@@ -232,7 +243,6 @@ internal static class AnswerBenchmark
                 }
                 if (needsCall)
                     return Finish("missing_tool_call");
-                var textAnswer = answer.ToString();
                 var status = Score(session.FinishReason!, turn, textAnswer, step);
                 if (status != "correct")
                     return Finish(status);
@@ -252,7 +262,9 @@ internal static class AnswerBenchmark
             return "unfinished";
         var result = answer.Trim();
         var correct = task.Expected is string expected
-            ? result == expected.Trim() : PassesTests(result, task.Matches!, task.Rejects!);
+            ? result == expected.Trim()
+            : task.IntegerTests != null ? IntegerExpression.Passes(result, task.IntegerTests)
+            : PassesTests(result, task.Matches!, task.Rejects!);
         return correct ? "correct" : "wrong";
     }
 
@@ -274,8 +286,22 @@ internal static class AnswerBenchmark
         }
     }
 
+    // Diagnostic only. A valid answer can contain deliberate repetitions.
+    internal static bool HasRepeatedTail(ReadOnlySpan<char> text)
+    {
+        text = text.TrimEnd();
+        for (int period = 1; period <= 128 && period * 4 <= text.Length; period++)
+        {
+            int length = Math.Max(48, 4 * period);
+            if (text.Length >= length && text[^length..^period].SequenceEqual(text[(text.Length - length + period)..]))
+                return true;
+        }
+        return false;
+    }
+
     internal sealed record Totals(int Correct, int Truncated, double TotalMs, long Generated, long Thinking,
-        long Answer, double CorrectPerMinute, double? MsPerCorrect, double? TokensPerCorrect);
+        long Answer, double CorrectPerMinute, double? MsPerCorrect, double? TokensPerCorrect,
+        int Attempts, int RepeatedTails, long FailedTokens);
 
     internal static Totals Metrics(IReadOnlyList<Result> runs)
     {
@@ -284,7 +310,8 @@ internal static class AnswerBenchmark
         var generated = runs.Sum(r => (long)r.Generated);
         return new Totals(correct, runs.Count(r => r.Status == "truncated"), elapsed, generated,
             runs.Sum(r => (long)r.Thinking), runs.Sum(r => (long)r.Answer), elapsed > 0 ? 60000.0 * correct / elapsed : 0,
-            correct == 0 ? null : elapsed / correct, correct == 0 ? null : (double)generated / correct);
+            correct == 0 ? null : elapsed / correct, correct == 0 ? null : (double)generated / correct, runs.Count,
+            runs.Count(r => r.RepeatedTail), runs.Where(r => r.Status != "correct").Sum(r => (long)r.Generated));
     }
 
     internal static string Summary(IReadOnlyList<Result> runs)
@@ -293,6 +320,6 @@ internal static class AnswerBenchmark
         var cost = m.Correct == 0 ? "no correct answers" : FormattableString.Invariant(
             $"{m.MsPerCorrect:F1} ms/correct · {m.TokensPerCorrect:F1} generated tokens/correct");
         return FormattableString.Invariant(
-            $"{m.Correct}/{runs.Count} correct · {m.Truncated} truncated · {m.TotalMs:F1} ms total · {m.Generated} generated · {cost} · {m.CorrectPerMinute:F2} correct/min");
+            $"{m.Correct}/{runs.Count} correct · {m.Truncated} truncated · {m.RepeatedTails} repeated tails · {m.FailedTokens} tokens on failed tasks · {m.TotalMs:F1} ms total · {m.Generated} generated · {cost} · {m.CorrectPerMinute:F2} correct/min");
     }
 }

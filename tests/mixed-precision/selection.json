@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "objective": "lossReductionPerMiB",
+  "baseSha256": "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
+  "donorSha256": "72a9b20a19c70db56e1ccd01fb35b0f0842d67d28e7c3bdff762df860120b769",
+  "candidates": [
+    2,
+    4,
+    6,
+    46
+  ],
+  "limit": 4,
+  "positions": 47,
+  "corpusSha256": "eb45f06997134d101cbcbefdc80575d887609e3a75431e0f8f0f30f38dd2e3fa",
+  "cpu": "Avx2 \u00b7 8 threads \u00b7 packed weights \u00b7 Q8 activations \u00b7 FP32 KV \u00b7 batch 32",
+  "baseLoss": 2.5493834410757867,
+  "loss": 2.3841184027010573,
+  "rounds": [
+    {
+      "startLoss": 2.5493834410757867,
+      "trials": [
+        {
+          "layer": 2,
+          "addedBytes": 155713536,
+          "loss": 2.5115578352559416,
+          "improvement": 0.037825605819845176,
+          "gainPerMiB": 0.00025471788430872174
+        },
+        {
+          "layer": 4,
+          "addedBytes": 155713536,
+          "loss": 2.5846866430713757,
+          "improvement": -0.035303201995589006,
+          "gainPerMiB": -0.00023773199997029635
+        },
+        {
+          "layer": 6,
+          "addedBytes": 155713536,
+          "loss": 2.553127687024323,
+          "improvement": -0.0037442459485363955,
+          "gainPerMiB": -2.521377743122152e-05
+        },
+        {
+          "layer": 46,
+          "addedBytes": 155713536,
+          "loss": 2.4576783547701537,
+          "improvement": 0.09170508630563301,
+          "gainPerMiB": 0.0006175426687248014
+        }
+      ],
+      "winner": 46
+    },
+    {
+      "startLoss": 2.4576783547701537,
+      "trials": [
+        {
+          "layer": 2,
+          "addedBytes": 155713536,
+          "loss": 2.3911031329020607,
+          "improvement": 0.06657522186809306,
+          "gainPerMiB": 0.00044831799237773104
+        },
+        {
+          "layer": 4,
+          "addedBytes": 155713536,
+          "loss": 2.4573173376674586,
+          "improvement": 0.0003610171026950937,
+          "gainPerMiB": 2.4310916006403615e-06
+        },
+        {
+          "layer": 6,
+          "addedBytes": 155713536,
+          "loss": 2.461741731075558,
+          "improvement": -0.004063376305404098,
+          "gainPerMiB": -2.7362803403394603e-05
+        }
+      ],
+      "winner": 2
+    },
+    {
+      "startLoss": 2.3911031329020607,
+      "trials": [
+        {
+          "layer": 4,
+          "addedBytes": 155713536,
+          "loss": 2.388420803498552,
+          "improvement": 0.002682329403508543,
+          "gainPerMiB": 1.8062824266050797e-05
+        },
+        {
+          "layer": 6,
+          "addedBytes": 155713536,
+          "loss": 2.3976307911090404,
+          "improvement": -0.006527658206979758,
+          "gainPerMiB": -4.395729432309602e-05
+        }
+      ],
+      "winner": 4
+    },
+    {
+      "startLoss": 2.388420803498552,
+      "trials": [
+        {
+          "layer": 6,
+          "addedBytes": 155713536,
+          "loss": 2.3841184027010573,
+          "improvement": 0.0043024007974947764,
+          "gainPerMiB": 2.8972395942725766e-05
+        }
+      ],
+      "winner": 6
+    }
+  ],
+  "id": "mix-0e2e2321befc7fbf0b85",
+  "donorLayers": [
+    2,
+    4,
+    6,
+    46
+  ]
+}

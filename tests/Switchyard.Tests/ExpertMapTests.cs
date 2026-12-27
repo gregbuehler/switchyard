@@ -76,6 +76,81 @@ public sealed class ExpertMapTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PackPreservesTargetAndIsSelfContained(int count)
+    {
+        WritePair();
+        var path = Path.Combine(dir.FullName, "packed.gguf");
+        string id;
+        float[] logits;
+        using (var file = new Gguf(Base, WriteMap(Enumerable.Range(0, count).ToArray())))
+        {
+            id = file.Map!.Id;
+            logits = Evaluate(file);
+            file.Pack(path);
+            Assert.Throws<IOException>(() => file.Pack(path));
+        }
+        File.Delete(Base);
+        File.Delete(Donor);
+        using var packed = new Gguf(path);
+        Assert.Equal(id, packed.Map!.Id);
+        Assert.Empty(packed.Map.Donor);
+        Assert.Equal(0u, packed.Get("general.file_type", 0u));
+        Assert.Equal(logits, Evaluate(packed));
+        Assert.Equal(count > 0 ? 14u : 12u, packed.TensorType("blk.0.ffn_gate_exps.weight"));
+        Assert.Equal(count > 1 ? 14u : 12u, packed.TensorType("blk.1.ffn_down_exps.weight"));
+        Assert.Throws<ArgumentException>(() => new Gguf(path, "ignored.json"));
+
+        static float[] Evaluate(Gguf file)
+        {
+            using var model = new DenseModel(file);
+            var session = model.CreateSession("ABC", 3);
+            session.Prefill(default);
+            session.Decode(default);
+            return session.LastLogits.ToArray();
+        }
+    }
+
+    [Fact]
+    public void IncrementalSelectionReplaysEveryRemainingLayerAndWritesAPortableMap()
+    {
+        WritePair();
+        var corpus = Path.Combine(dir.FullName, "texts.json");
+        var report = Path.Combine(dir.FullName, "scores.json");
+        var output = Path.Combine(dir.CreateSubdirectory("export").FullName, "selected.json");
+        File.WriteAllText(corpus, """["ABCABC","BAC"]""");
+        var options = Options.Parse(["bench", Base, "--expert-map", WriteMap([0, 1]), "--expert-sweep", corpus,
+            "--select-layers", "2", "--output", output, "--report", report]);
+        Benchmark.Run(Base, options);
+        using var chosen = new Gguf(Base, output);
+        using var json = JsonDocument.Parse(File.ReadAllText(report));
+        var data = json.RootElement;
+        Assert.Equal(chosen.Map!.Id, data.GetProperty("id").GetString());
+        Assert.True(data.GetProperty("loss").GetDouble() <= data.GetProperty("baseLoss").GetDouble());
+        var remaining = new HashSet<int> { 0, 1 };
+        foreach (var round in data.GetProperty("rounds").EnumerateArray())
+        {
+            Assert.Equal(remaining.Order(), round.GetProperty("trials").EnumerateArray().Select(t => t.GetProperty("layer").GetInt32()));
+            if (round.GetProperty("winner").ValueKind != JsonValueKind.Null)
+                Assert.True(remaining.Remove(round.GetProperty("winner").GetInt32()));
+        }
+        Assert.Equal(2 - remaining.Count, chosen.Map.DonorLayers.Length);
+        Assert.Throws<IOException>(() => Benchmark.Run(Base, options));
+    }
+
+    [Fact]
+    public void SelectionRequiresPositiveMarginalGainAndRanksByByte()
+    {
+        DenseModel.Promotion[] trials = [new(0, 100, 0.8, 0.2), new(1, 10, 0.9, 0.1), new(2, 1, 1.5, -0.5)];
+        Assert.Equal(1, DenseModel.BestPromotion(trials)!.Layer);
+        Assert.Null(DenseModel.BestPromotion(trials[2..]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["pack", "m", "--output", "file.gguf"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "m", "--select-layers", "1"]));
+    }
+
     [Fact]
     public void CanonicalIdentityPinsBothFilesAndLayerSelection()
     {
@@ -198,6 +273,8 @@ public sealed class ExpertMapTests : IDisposable
         Assert.Equal(Math.Log(4), different.Loss, 6);
         Assert.Equal(0.5 * Math.Log(4.0 / 3), different.Kl, 6);
         Assert.True(different.Changed);
+        Assert.Equal(different.Loss, DenseModel.NextTokenLoss([0, MathF.Log(3)], 0), 10);
+        Assert.Throws<InvalidDataException>(() => DenseModel.NextTokenLoss([float.NaN, 1], 1));
     }
 
     [Fact]

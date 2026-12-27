@@ -34,6 +34,9 @@ internal sealed partial class DenseModel : IDisposable
     private readonly LayerPlan.Loop? loop;
 
     public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null, bool metalOutput = false, CudaOptions? cuda = null)
+        : this(file, plan, cpu, metalOutput, cuda, false) { }
+
+    private DenseModel(Gguf file, LayerPlan? plan, CpuOptions? cpu, bool metalOutput, CudaOptions? cuda, bool startFromBase)
     {
         if (cuda != null && metalOutput)
             throw new ArgumentException("Select one GPU backend.");
@@ -94,7 +97,7 @@ internal sealed partial class DenseModel : IDisposable
                     ? [new Expert(Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
                         Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
                         Matrix(prefix + "ffn_down.weight", hiddenWidth, width))]
-                    : LoadExperts(file.ExpertSource(plan.Layers[i]), plan.Layers[i], cuda == null && Cpu.InterleaveRows),
+                    : LoadExperts(startFromBase ? file : file.ExpertSource(plan.Layers[i]), plan.Layers[i], cuda == null && Cpu.InterleaveRows),
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }

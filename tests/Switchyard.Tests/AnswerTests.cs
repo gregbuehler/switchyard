@@ -126,6 +126,35 @@ public class AnswerTests
     }
 
     [Fact]
+    public void IntegerCodeHasBoundedExecutionAndChecksAllCases()
+    {
+        var task = Assert.Single(AnswerBenchmark.Parse("""
+            [{"prompt":"f","category":"arithmetic","integerTests":[[1,2,5],[-3,2,13],[0,5,25]]}]
+            """));
+        string Grade(string answer) => AnswerBenchmark.Score("stop", new QwenTurn(), answer, task);
+        Assert.Equal("correct", Grade("x*x + ( y * y )"));
+        Assert.Equal("wrong", Grade("5"));
+        foreach (var text in new[] { "1/0", "2147483647+3", "x*x+y*y;", "x*y)", "System.Exit()", "x +", new string('-', 257) })
+            Assert.Equal("wrong", Grade(text));
+        Assert.True(IntegerExpression.Passes("-x/2 + y%2", [[5, 3, -1]]));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""[{"prompt":"q","integerTests":[[1,2]]}]"""));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""[{"prompt":"q","expected":"1","integerTests":[[1,2,3]]}]"""));
+    }
+
+    [Fact]
+    public void RepetitionIsDiagnosticAndFailuresStayInTheBudget()
+    {
+        Assert.True(AnswerBenchmark.HasRepeatedTail("prefix" + string.Concat(Enumerable.Repeat("abcd", 12))));
+        Assert.False(AnswerBenchmark.HasRepeatedTail("0123456789"));
+        Assert.False(AnswerBenchmark.HasRepeatedTail(new string('a', 80) + "b"));
+        var metrics = AnswerBenchmark.Metrics([new("wrong", 1, 10, 0, null, 200, RepeatedTail: true),
+            new("correct", 2, 3, 0, 10, 100)]);
+        Assert.Equal(1, metrics.RepeatedTails);
+        Assert.Equal(10, metrics.FailedTokens);
+        Assert.Equal(13, metrics.TokensPerCorrect);
+    }
+
+    [Fact]
     public void FailuresConsumeTimeAndTokensEvenIfNoAnswersPass()
     {
         var miss = new AnswerBenchmark.Result("truncated", 3, 12, 12, null, 160);

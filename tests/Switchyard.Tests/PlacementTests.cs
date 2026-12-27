@@ -10,6 +10,44 @@ public sealed class PlacementTests : IDisposable
     public void Dispose() => temp.Delete(recursive: true);
 
     [Fact]
+    public void CostProfileMatchesCpuAndRoutesAndEveryEncoding()
+    {
+        MoeFixture.Write(Model, layers: new([12, 14]));
+        using var file = new Gguf(Model);
+        var config = new DenseConfig(file);
+        var trace = RoutingTrace.Create(file, config, LayerPlan.Create(2));
+        var cpu = new CpuOptions();
+        var profile = new ExpertCosts(1, trace.RouterDigest, trace.TopK, cpu.ToString(), "test", 0,
+            [new(12, 12, 12, 40, 20), new(14, 14, 14, 100, 20)]);
+        profile.Save(Routes);
+        Assert.Equal([10.0, 40.0], ExpertCosts.Load(Routes).Resolve(file, trace, cpu, 0));
+        foreach (var invalid in new[] { profile with { TopK = 7 }, profile with { RouterDigest = "x" },
+            profile with { Cpu = "" }, profile with { Formats = [profile.Formats[0]] },
+            profile with { Formats = [..profile.Formats, profile.Formats[0]] } })
+            Assert.Throws<InvalidDataException>(() => invalid.Resolve(file, trace, cpu, 0));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["plan", "m", "--cuda-placement", "cost"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "m", "--measure-costs", "x"]));
+    }
+
+    [Fact]
+    public void CostPlacementAndExchangesUseBenefitPerByte()
+    {
+        var trace = new RoutingTrace(1, "r", [0, 1], 3, 1, [[10, 9, 1], [11, 7, 2]]);
+        var options = new CudaOptions(Placement: CudaPlacement.Cost, Calibration: trace, SavingsUs: [1, 4]);
+        var ordered = CudaPlacementPlanner.Order(options, trace.Layers, 3, [100, 200]);
+        Assert.Equal([(1, 0), (0, 0), (1, 1), (0, 1)], ordered[..4]);
+        var tracker = new RollingRouting(2, 3, [0.01, 0.02]);
+        for (var i = 0; i < RollingRouting.Interval; i++)
+        {
+            tracker.Observe(0, [new(1, 1)]);
+            tracker.Observe(1, [new(i < 12 ? 1 : 2, 1)]);
+            var moves = tracker.Advance((_, id) => id == 0, [100, 200]);
+            if (i + 1 == RollingRouting.Interval)
+                Assert.Equal(1, moves[0].Layer);
+        }
+    }
+
+    [Fact]
     public void CpuCalibrationCountsOnlyTimedWorkAndPlansWithoutDriver()
     {
         MoeFixture.Write(Model);

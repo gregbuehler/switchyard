@@ -10,7 +10,10 @@ internal sealed class Options
           switchyard inspect <model>
           switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
+          switchyard pack <model> --expert-map map.json --output mixed.gguf
+          switchyard bench <model> --expert-map candidates.json --expert-sweep texts.json --select-layers N --output map.json
           switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--monitor] [layer options]
+          switchyard bench <model> --cuda-mib N --measure-costs costs.json
           switchyard bench <model> --expert-map map.json --expert-sweep texts.json [--report scores.json]
           switchyard bench <model> --expert-map ref.json --expert-sweep heldout.json --compare-maps a.json,b.json
           switchyard bench [model] --tasks cases.json [--effort LEVEL] [--report results.json]
@@ -45,10 +48,14 @@ internal sealed class Options
           --cuda-mib N                     cap resident weight MiB (implies --cuda)
           --cuda-graphs                    replay eligible decode projections (implies --cuda)
           --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
-                                           frequency, balanced, adaptive or rolling placement
-          --cuda-routes FILE               required for frequency and balanced, optional for adaptive or rolling
+                                           frequency, balanced, adaptive, rolling or cost placement
+          --cuda-routes FILE               required for frequency, balanced and cost, optional for adaptive or rolling
+          --cuda-costs FILE                use measured expert costs with --cuda-placement cost
+          --measure-costs FILE             time routed expert groups on CPU and CUDA (bench)
           --expert-map FILE                load a pinned second GGUF for the listed MoE layers
           --expert-sweep FILE              CPU bench of donor layers on a JSON array of texts
+          --select-layers N               greedily promote up to N candidates on the sweep texts
+          --output FILE                    create a selected map (.json) or packed model (.gguf)
           --compare-maps FILE1,FILE2       score whole maps and the base on the sweep texts
           --save-routes FILE               write measured MoE counts to a new file (bench, CPU or CUDA)
           --eval-routes FILE               estimate held-out assignment coverage (plan with --cuda-mib)
@@ -73,8 +80,12 @@ internal sealed class Options
     public int? PromptCacheMiB { get; private set; }
     public int PromptCacheEntries { get; private set; } = 16;
     public CudaOptions? Cuda { get; private set; }
+    public string? CudaCosts { get; private set; }
+    public string? MeasureCosts { get; private set; }
     public string? CudaRoutes { get; private set; }
     public string? ExpertMap { get; private set; }
+    public string? Output { get; private set; }
+    public int? SelectLayers { get; private set; }
     public string? ExpertSweep { get; private set; }
     public string[]? CompareMaps { get; private set; }
     public string? SaveRoutes { get; private set; }
@@ -113,7 +124,7 @@ internal sealed class Options
         static int LimitOf(string value) => int.TryParse(value, out var n) && n > 0
             ? n : throw new ArgumentException("The token limit must be a positive integer.");
 
-        if (args[0] is not ("run" or "list" or "inspect" or "serve" or "status" or "top" or "bench" or "plan"))
+        if (args[0] is not ("run" or "list" or "inspect" or "serve" or "status" or "top" or "bench" or "plan" or "pack"))
         {
             if (args.Length is < 2 or > 3 || args[0].StartsWith('-'))
                 throw new ArgumentException("Unknown command or missing prompt.");
@@ -170,11 +181,15 @@ internal sealed class Options
                 case "--cuda-placement" when cpuCommand:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Placement = CudaPlacementPlanner.Parse(Value()) };
                     break;
+                case "--measure-costs" when options.Command == "bench": options.MeasureCosts = Value(); break;
+                case "--cuda-costs" when cpuCommand: options.CudaCosts = Value(); break;
                 case "--cuda-routes" when cpuCommand:
                     options.Cuda ??= new CudaOptions();
                     options.CudaRoutes = Value();
                     break;
-                case "--expert-map" when cpuCommand: options.ExpertMap = Value(); break;
+                case "--output" when options.Command is "pack" or "bench": options.Output = Value(); break;
+                case "--select-layers" when options.Command == "bench": options.SelectLayers = Integer(); break;
+                case "--expert-map" when cpuCommand || options.Command == "pack": options.ExpertMap = Value(); break;
                 case "--compare-maps" when options.Command == "bench": options.CompareMaps = Value().Split(','); break;
                 case "--expert-sweep" when options.Command == "bench": options.ExpertSweep = Value(); break;
                 case "--save-routes" when options.Command == "bench": options.SaveRoutes = Value(); break;
@@ -292,15 +307,33 @@ internal sealed class Options
             }
         }
 
+        if (options.Command == "pack" && (options.ExpertMap == null || options.Output == null ||
+            !options.Output.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Use pack MODEL --expert-map MAP --output NEW.gguf.");
+        if (options.Command == "bench" && (options.Output != null || options.SelectLayers != null) &&
+            (options.ExpertSweep == null || options.CompareMaps != null || options.SelectLayers is not > 0 ||
+                options.Output == null || !options.Output.EndsWith(".json", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Use --expert-sweep TEXTS --select-layers N --output NEW.json without --compare-maps.");
+        if (options.Output != null && (File.Exists(options.Output) || options.Report != null &&
+            Path.GetFullPath(options.Output).Equals(Path.GetFullPath(options.Report), StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Choose a new output file distinct from the report.");
         var cacheOption = seen.Overlaps(["--prompt-cache", "--prompt-cache-mib", "--prompt-cache-entries"]);
         if (options.PromptCacheTokens != null && options.PromptCacheMiB != null)
             throw new ArgumentException("Choose either --prompt-cache or --prompt-cache-mib.");
         if (seen.Contains("--prompt-cache-entries") && options.PromptCacheTokens == null && options.PromptCacheMiB == null)
             throw new ArgumentException("Set a token or MiB budget with --prompt-cache-entries.");
+        if (options.MeasureCosts != null && (options.Cuda == null || !packed || positional.Count != 1 ||
+            seen.Except(["--measure-costs", "--cuda-mib", "--cuda-device", "--cuda", "--threads", "--kernel",
+                "--activations", "--kv-cache", "--batch-size", "--expert-map", "--monitor", "--port"]).Any() ||
+            File.Exists(options.MeasureCosts)))
+            throw new ArgumentException("Use bench MODEL --cuda-mib N --measure-costs NEWFILE with packed CPU options.");
+        if ((options.Cuda?.Placement == CudaPlacement.Cost) != (options.CudaCosts != null) ||
+            options.CudaCosts != null && (options.CudaRoutes == null || !packed))
+            throw new ArgumentException("Use --cuda-placement cost with --cuda-costs FILE, --cuda-routes FILE and packed weights.");
         if (options.Cuda?.Placement is (CudaPlacement.Frequency or CudaPlacement.Balanced) && options.CudaRoutes == null)
             throw new ArgumentException("Frequency and balanced placement require --cuda-routes FILE.");
         if (options.CudaRoutes != null && options.Cuda?.Placement is (CudaPlacement.RoundRobin or CudaPlacement.Contiguous))
-            throw new ArgumentException("Use --cuda-routes with frequency, balanced, adaptive or rolling placement.");
+            throw new ArgumentException("Use --cuda-routes with frequency, balanced, adaptive, rolling or cost placement.");
         if (options.EvalRoutes != null && options.Cuda?.WeightLimit == null)
             throw new ArgumentException("Use --eval-routes with an explicit --cuda-mib budget.");
         if (options.SaveRoutes != null && options.DraftModel != null)
@@ -319,7 +352,7 @@ internal sealed class Options
         if (options.CompareMaps != null && (options.ExpertSweep == null || options.CompareMaps.Any(string.IsNullOrWhiteSpace)))
             throw new ArgumentException("Use --compare-maps MAP1,MAP2 with --expert-sweep and a held-out corpus.");
         if (options.ExpertSweep != null && (options.ExpertMap == null || positional.Count != 1 ||
-            seen.Except(["--expert-sweep", "--compare-maps", "--expert-map", "--report", "--threads", "--kernel",
+            seen.Except(["--expert-sweep", "--select-layers", "--output", "--compare-maps", "--expert-map", "--report", "--threads", "--kernel",
                 "--activations", "--kv-cache", "--batch-size", "--monitor", "--port"]).Any()))
             throw new ArgumentException("Use bench MODEL --expert-map MAP --expert-sweep CORPUS with CPU options and optional --report.");
         if (options.Remote != null && (options.Cuda != null || options.ExpertMap != null || cacheOption ||
@@ -351,7 +384,7 @@ internal sealed class Options
         var valid = options.Command switch
         {
             "run" or "bench" => positional.Count <= 2,
-            "inspect" or "serve" or "plan" => positional.Count == 1,
+            "inspect" or "serve" or "plan" or "pack" => positional.Count == 1,
             _ => positional.Count == 0
         };
         if (!valid)

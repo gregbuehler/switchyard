@@ -1,6 +1,6 @@
 namespace Switchyard;
 
-internal enum CudaPlacement { RoundRobin, Contiguous, Frequency, Balanced, Adaptive, Rolling }
+internal enum CudaPlacement { RoundRobin, Contiguous, Frequency, Balanced, Adaptive, Rolling, Cost }
 
 internal static class CudaPlacementPlanner
 {
@@ -12,7 +12,8 @@ internal static class CudaPlacementPlanner
         "balanced" => CudaPlacement.Balanced,
         "adaptive" => CudaPlacement.Adaptive,
         "rolling" => CudaPlacement.Rolling,
-        _ => throw new ArgumentException("Use --cuda-placement round-robin, contiguous, frequency, balanced, adaptive or rolling.")
+        "cost" => CudaPlacement.Cost,
+        _ => throw new ArgumentException("Use --cuda-placement round-robin, contiguous, frequency, balanced, adaptive, rolling or cost.")
     };
 
     public static string Name(CudaPlacement policy) => policy == CudaPlacement.RoundRobin
@@ -40,11 +41,28 @@ internal static class CudaPlacementPlanner
             return layers.SelectMany(i => experts.Select(id => (i, id))).ToArray();
         if (policy == CudaPlacement.RoundRobin)
             return experts.SelectMany(id => layers.Select(i => (i, id))).ToArray();
-        if (policy is not (CudaPlacement.Frequency or CudaPlacement.Balanced))
+        if (policy is not (CudaPlacement.Frequency or CudaPlacement.Balanced or CudaPlacement.Cost))
             throw new ArgumentException("Unsupported CUDA placement policy.");
 
         var trace = options.Calibration ?? throw new ArgumentException("Calibration is required for this placement.");
         trace.CheckLayout(layerIds, expertCount);
+
+        if (policy == CudaPlacement.Cost)
+        {
+            var savings = options.SavingsUs;
+            if (savings == null || savings.Length != layerIds.Length || expertBytes == null ||
+                savings.Any(x => x < 0 || !double.IsFinite(x)) || expertBytes.Any(n => n <= 0))
+                throw new ArgumentException("Cost placement needs measured times and sizes for each layer.");
+            // Seed up to top-k slots per layer for rolling exchanges. Then
+            // prefer estimated microseconds saved per resident byte. Balance
+            // unobserved / tied experts across layers to avoid dead slots.
+            return layers.SelectMany(i => experts.OrderByDescending(id => trace.Counts[i][id])
+                    .Select((id, rank) => (Layer: i, Id: id, Rank: rank,
+                        Benefit: trace.Counts[i][id] * savings[i] / expertBytes[i])))
+                .OrderBy(e => Math.Min(trace.TopK, e.Rank))
+                .ThenByDescending(e => e.Benefit).ThenBy(e => e.Rank).ThenBy(e => e.Layer)
+                .Select(e => (e.Layer, e.Id)).ToArray();
+        }
 
         // Frequency maximizes observed selections per resident byte greedily.
         // Balanced first takes one hot expert per layer, then a second, etc.

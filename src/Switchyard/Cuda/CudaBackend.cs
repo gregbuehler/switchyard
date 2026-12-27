@@ -4,7 +4,8 @@ using static Switchyard.CudaDriver;
 namespace Switchyard;
 
 internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
-    CudaPlacement Placement = CudaPlacement.RoundRobin, RoutingTrace? Calibration = null, bool Graphs = false)
+    CudaPlacement Placement = CudaPlacement.RoundRobin, RoutingTrace? Calibration = null, bool Graphs = false,
+    double[]? SavingsUs = null, string? MeasuredDevice = null)
 {
     public void CheckPlatform()
     {
@@ -69,6 +70,8 @@ internal sealed unsafe partial class CudaBackend : IDisposable
             var name = stackalloc byte[256];
             Check(cuDeviceGetName(name, 256, device));
             Name = Marshal.PtrToStringUTF8((nint)name) ?? $"Device {options.Device}";
+            if (options.MeasuredDevice != null && Name != options.MeasuredDevice)
+                throw new InvalidDataException("The expert cost profile names a different GPU.");
             Check(cuDevicePrimaryCtxRetain(out context, device));
             using var scope = Enter();
             using var source = typeof(CudaBackend).Assembly.GetManifestResourceStream("Switchyard.Projection.ptx")

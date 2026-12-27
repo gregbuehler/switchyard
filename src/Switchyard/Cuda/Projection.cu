@@ -35,19 +35,19 @@ __device__ __forceinline__ float read_weight(const byte *p, int i, int type) {
 }
 
 // Single-token fast paths keep the original accumulation and shuffle order.
-// A Q4_K superblock has eight groups of 32 weights. Unroll them together so
+// Q4_K and Q6_K superblocks have eight groups of 32 weights. Unroll them so
 // the compiler can share scales and split each packed byte just once.
 template<int Type>
 __device__ __forceinline__ float decode_dot(const byte *row, const float *x, int width) {
     int lane = threadIdx.x & 31;
     float s = 0;
-    if (Type == 12) {
+    if (Type == 12 || Type == 14) {
         for (int b = 0; b < width; b += 256) {
-            const byte *p = row + (b >> 8) * 144;
+            const byte *p = row + (b >> 8) * (Type == 14 ? 210 : 144);
             #pragma unroll
             for (int g = 0; g < 8; g++) {
                 int i = g * 32 + lane;
-                s += read_weight(p, i, 12) * x[b + i];
+                s += read_weight(p, i, Type) * x[b + i];
             }
         }
     } else {
@@ -173,6 +173,13 @@ __device__ __forceinline__ void gate_rows(const Tile &tile, const float *x, cons
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
+    if (N == 1 && tile.gate.type == 14 && tile.up.type == 14) {
+        int offset = tile.token[0] * width;
+        float a = decode_dot<14>(tile.gate.row(row), x + offset, width);
+        float b = decode_dot<14>(tile.up.row(row), y + offset, width);
+        if (!lane) hidden[tile.slot[0] * rows + row] = a / (1 + expf(-a)) * b;
+        return;
+    }
     if (N == 1 && tile.gate.type == 12 && tile.up.type == 12) {
         int offset = tile.token[0] * width;
         float a = decode_dot<12>(tile.gate.row(row), x + offset, width);
@@ -206,6 +213,12 @@ __device__ __forceinline__ void down_rows(const Tile &tile, const float *hidden,
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
+    if (N == 1 && tile.down.type == 14) {
+        int offset = tile.slot[0];
+        float s = decode_dot<14>(tile.down.row(row), hidden + offset * width, width);
+        if (!lane) output[offset * rows + row] = s;
+        return;
+    }
     if (N == 1 && tile.down.type == 12) {
         int offset = tile.slot[0];
         float s = decode_dot<12>(tile.down.row(row), hidden + offset * width, width);

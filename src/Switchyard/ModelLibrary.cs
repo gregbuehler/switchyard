@@ -62,6 +62,8 @@ internal static class ModelLibrary
         try
         {
             var config = new DenseConfig(file);
+            if (file.Map is { } map)
+                Console.WriteLine($"Packed map    {map.Id} · donor layers {string.Join(", ", map.DonorLayers)}");
             if (config.ExpertCount > 0)
                 Console.WriteLine($"Experts       {config.ExpertsUsed} of {config.ExpertCount} per token per layer · {config.Hidden} hidden");
             Console.WriteLine($"Attention     {config.Heads} query / {config.KvHeads} KV heads × {config.HeadWidth}");

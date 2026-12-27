@@ -109,7 +109,8 @@ internal static class MoeFixture
         writer.Write("GGUF"u8);
         writer.Write(3);
         writer.Write((long)tensors.Count);
-        writer.Write(22L);
+        writer.Write(layers == null ? 22L : 23L);
+        if (layers != null) UInt("general.file_type", 15);
         Field("general.architecture", 8); Text("qwen3moe");
         UInt("qwen3moe.context_length", generated == null ? 256 : 4096);
         UInt("qwen3moe.block_count", layers?.Types.Length ?? 1);

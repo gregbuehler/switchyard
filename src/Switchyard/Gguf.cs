@@ -11,6 +11,7 @@ internal sealed partial class Gguf : IDisposable
     private readonly Dictionary<string, object> metadata = new();
     private readonly Dictionary<string, Tensor> tensors = new();
     private readonly long tensorData;
+    private long directoryStart, fileTypeStart, fileTypeEnd;
 
     public Gguf(string path, string? expertMap = null)
     {
@@ -24,7 +25,13 @@ internal sealed partial class Gguf : IDisposable
 
             var position = reader.BaseStream.Position;
             tensorData = (position + alignment - 1) & -(long)alignment;
-            if (expertMap != null)
+            if (metadata.ContainsKey(PackedMapKey))
+            {
+                if (expertMap != null)
+                    throw new ArgumentException("Cannot apply another expert map to a packed model.");
+                Map = ExpertMap.ReadEmbedded(Get<string>(PackedMapKey), new DenseConfig(this).Depth);
+            }
+            else if (expertMap != null)
                 ConfigureExperts(expertMap);
         }
         catch
@@ -41,6 +48,7 @@ internal sealed partial class Gguf : IDisposable
 
     public T Get<T>(string key, T fallback) => metadata.ContainsKey(key) ? Get<T>(key) : fallback;
 
+    public uint TensorType(string name) => tensors[name].Type;
     public bool HasTensor(string name) => tensors.ContainsKey(name);
 
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
@@ -163,11 +171,15 @@ internal sealed partial class Gguf : IDisposable
         var metadataCount = ReadCount();
         for (var i = 0; i < metadataCount; i++)
         {
+            var start = reader.BaseStream.Position;
             var key = ReadString();
             if (!metadata.TryAdd(key, ReadValue(reader.ReadUInt32())))
                 throw new InvalidDataException($"Duplicate GGUF metadata: {key}.");
+            if (key == "general.file_type")
+                (fileTypeStart, fileTypeEnd) = (start, reader.BaseStream.Position);
         }
 
+        directoryStart = reader.BaseStream.Position;
         for (var i = 0; i < tensorCount; i++)
         {
             var name = ReadString();

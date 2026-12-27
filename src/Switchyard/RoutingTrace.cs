@@ -124,6 +124,11 @@ internal sealed record RoutingTrace(int Version, string RouterDigest, int[] Laye
         var identity = Create(file, config, plan);
         if (options.CudaRoutes != null)
             cuda = cuda! with { Calibration = identity.Load(options.CudaRoutes) };
+        if (options.CudaCosts != null)
+        {
+            var costs = ExpertCosts.Load(options.CudaCosts);
+            cuda = cuda! with { SavingsUs = costs.Resolve(file, identity, options.Cpu, cuda!.Device), MeasuredDevice = costs.Device };
+        }
         if (options.SaveRoutes != null && File.Exists(options.SaveRoutes))
             throw new IOException("The routing output already exists. Choose a new --save-routes file.");
         return (cuda, options.SaveRoutes == null ? null : identity,

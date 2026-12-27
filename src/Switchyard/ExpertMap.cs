@@ -20,9 +20,24 @@ internal sealed record ExpertMap(int Version, string BaseSha256, string DonorSha
     public static ExpertMap Read(string path, int depth)
     {
         using var stream = File.OpenRead(path);
-        var map = JsonSerializer.Deserialize<ExpertMap>(stream, Json)
-            ?? throw new InvalidDataException("Expected a versioned expert map.");
-        if (map.Version != 1 || string.IsNullOrWhiteSpace(map.Donor))
+        return Validate(JsonSerializer.Deserialize<ExpertMap>(stream, Json), depth, Path.GetDirectoryName(Path.GetFullPath(path)));
+    }
+
+    internal static ExpertMap ReadEmbedded(string json, int depth) =>
+        Validate(JsonSerializer.Deserialize<ExpertMap>(json, Json), depth, null);
+
+    internal string Embedded() => JsonSerializer.Serialize(this with { Donor = "" }, Json);
+
+    internal void Save(string path)
+    {
+        var relative = Path.GetRelativePath(Path.GetDirectoryName(Path.GetFullPath(path))!, Donor);
+        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+        JsonSerializer.Serialize(output, this with { Donor = relative.Replace(Path.DirectorySeparatorChar, '/') }, Json);
+    }
+
+    private static ExpertMap Validate(ExpertMap? map, int depth, string? directory)
+    {
+        if (map == null || map.Version != 1 || (directory == null ? map.Donor != "" : string.IsNullOrWhiteSpace(map.Donor)))
             throw new InvalidDataException("Expected a version 1 expert map with a donor GGUF.");
         if (!IsDigest(map.BaseSha256) || !IsDigest(map.DonorSha256))
             throw new InvalidDataException("Pin both GGUFs with 64-digit SHA-256 digests.");
@@ -35,7 +50,7 @@ internal sealed record ExpertMap(int Version, string BaseSha256, string DonorSha
             DonorLayers = layers,
             BaseSha256 = map.BaseSha256.ToLowerInvariant(),
             DonorSha256 = map.DonorSha256.ToLowerInvariant(),
-            Donor = Path.GetFullPath(map.Donor, Path.GetDirectoryName(Path.GetFullPath(path))!)
+            Donor = directory == null ? "" : Path.GetFullPath(map.Donor, directory)
         };
 
         static bool IsDigest(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigit);
@@ -54,7 +69,7 @@ internal sealed partial class Gguf
     // One binding per original GGUF layer. Planning, CUDA preview and
     // execution all use this lookup for gate, up and down together.
     public Gguf ExpertSource(int layer) =>
-        Map != null && Map.DonorLayers.BinarySearch(layer) >= 0 ? donor! : this;
+        donor != null && Map != null && Map.DonorLayers.BinarySearch(layer) >= 0 ? donor : this;
 
     private void ConfigureExperts(string path)
     {
@@ -63,7 +78,7 @@ internal sealed partial class Gguf
             throw new InvalidDataException("Expert maps require a Qwen3MoE base.");
         var map = ExpertMap.Read(path, config.Depth);
         donor = new Gguf(map.Donor);
-        if (config != new DenseConfig(donor) || TensorCount != donor.TensorCount)
+        if (donor.Map != null || config != new DenseConfig(donor) || TensorCount != donor.TensorCount)
             throw new InvalidDataException("Incompatible expert donor architecture or dimensions.");
 
         // Compare the inputs actually used by QwenTokenizer. In particular,

@@ -1,0 +1,246 @@
+[
+  {
+    "category": "reasoning",
+    "prompt": "A process starts at 14:48 and lasts 97 minutes. Reply with the end time in HH:MM only.",
+    "expected": "16:25"
+  },
+  {
+    "category": "reasoning",
+    "prompt": "A service handles 18 jobs every 6 seconds. At a constant rate, how many jobs finish in 90 seconds? Reply with one integer.",
+    "expected": "270"
+  },
+  {
+    "category": "reasoning",
+    "prompt": "After a 25% discount the price is $45. What was the original dollar price? Reply with just the integer.",
+    "expected": "60"
+  },
+  {
+    "category": "reasoning",
+    "prompt": "Rae finished before Lin. Jules finished after Lin. Who finished second? Reply with the name only.",
+    "expected": "Lin"
+  },
+  {
+    "category": "reasoning",
+    "prompt": "Which decimal is greater, 9.11 or 9.8? Reply with just the larger number.",
+    "expected": "9.8"
+  },
+  {
+    "category": "reasoning",
+    "prompt": "What is 47 times 13 minus 18? Reply with one integer.",
+    "expected": "593"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Return only the last two letters of each word in order, separated by a slash. Words are planet, river, stone.",
+    "expected": "et/er/ne"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Sort these unique strings alphabetically and join with commas and no spaces. zebra, apple, mint",
+    "expected": "apple,mint,zebra"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Convert user_profile_id to lower camel case. Reply with only the converted identifier.",
+    "expected": "userProfileId"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Extract the error code from 'INFO 303, WARN 401, ERROR 503, TRACE 77'. Return exactly three digits.",
+    "expected": "503"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Given three names Aki, Abe and Mei, return the ones beginning with A as a compact JSON array in input order. No spaces or explanation.",
+    "expected": "[\"Aki\",\"Abe\"]"
+  },
+  {
+    "category": "instruction",
+    "prompt": "Return the string AB followed by the string CD exactly once. Do not include a separator or punctuation.",
+    "expected": "ABCD"
+  },
+  {
+    "category": "code-reading",
+    "prompt": "What does Python print? Reply with only the output.\nprint('abcdef'[::-2])",
+    "expected": "fdb"
+  },
+  {
+    "category": "code-reading",
+    "prompt": "What is the resulting C# integer? Reply with just its value.\nint n = 9; n = (n / 2) * 2;",
+    "expected": "8"
+  },
+  {
+    "category": "code-reading",
+    "prompt": "Return only the output of this JavaScript expression.\n[3, 5, 7].reduce((sum, n) => sum + n, 2)",
+    "expected": "17"
+  },
+  {
+    "category": "code-reading",
+    "prompt": "What does Python print? Give only the number.\nprint(len(set([1,2,2,3,1,1])))",
+    "expected": "3"
+  },
+  {
+    "category": "integer-code",
+    "prompt": "Write an integer expression for the sum of the squares of x and y. Use only x, y, digits, parentheses and the operators + - * / %. Division truncates toward zero. Output the expression alone.",
+    "integerTests": [
+      [
+        1,
+        2,
+        5
+      ],
+      [
+        0,
+        0,
+        0
+      ],
+      [
+        -4,
+        3,
+        25
+      ],
+      [
+        2,
+        -5,
+        29
+      ]
+    ]
+  },
+  {
+    "category": "integer-code",
+    "prompt": "Write an integer expression for the ceiling of x divided by y for positive x and y. Use only x, y, digits, parentheses and the operators + - * / %. Division truncates toward zero. Output the expression alone.",
+    "integerTests": [
+      [
+        4,
+        2,
+        2
+      ],
+      [
+        1,
+        10,
+        1
+      ],
+      [
+        7,
+        3,
+        3
+      ],
+      [
+        9,
+        9,
+        1
+      ],
+      [
+        81,
+        8,
+        11
+      ]
+    ]
+  },
+  {
+    "category": "integer-code",
+    "prompt": "Write an integer expression for the last decimal digit of x plus twice y, for nonnegative x. Use only x, y, digits, parentheses and the operators + - * / %. Division truncates toward zero. Output the expression alone.",
+    "integerTests": [
+      [
+        0,
+        1,
+        2
+      ],
+      [
+        30,
+        4,
+        8
+      ],
+      [
+        123,
+        10,
+        23
+      ],
+      [
+        99,
+        -3,
+        3
+      ]
+    ]
+  },
+  {
+    "category": "integer-code",
+    "prompt": "Write an integer expression for the perimeter of a rectangle with side lengths x and y. Use only x, y, digits, parentheses and the operators + - * / %. Division truncates toward zero. Output the expression alone.",
+    "integerTests": [
+      [
+        1,
+        1,
+        4
+      ],
+      [
+        20,
+        10,
+        60
+      ],
+      [
+        4,
+        3,
+        14
+      ],
+      [
+        1,
+        10,
+        22
+      ]
+    ]
+  },
+  {
+    "category": "regex-code",
+    "prompt": "Return only a .NET regex matching exactly three uppercase ASCII letters, a hyphen, and two digits. Anchor the entire string.",
+    "matches": [
+      "ABC-12",
+      "XYZ-00"
+    ],
+    "rejects": [
+      "aBC-12",
+      "AB-12",
+      "ABC-123",
+      "KABC-12",
+      "ABC12",
+      "ABC-xy"
+    ]
+  },
+  {
+    "category": "regex-code",
+    "prompt": "Return only a .NET regex matching a full string of one or more lowercase ASCII letters followed by one or more digits.",
+    "matches": [
+      "foo12",
+      "a0",
+      "test321"
+    ],
+    "rejects": [
+      "A1",
+      "22",
+      "word",
+      "a1z",
+      "-abc1",
+      ""
+    ]
+  },
+  {
+    "category": "multi-turn",
+    "prompt": "Remember code R42. Reply only OK.",
+    "expected": "OK",
+    "followUps": [
+      {
+        "prompt": "Which code did I ask you to remember? Reply with the code only.",
+        "expected": "R42"
+      }
+    ]
+  },
+  {
+    "category": "multi-turn",
+    "prompt": "Start with 15 and subtract 4. Reply with just the integer.",
+    "expected": "11",
+    "followUps": [
+      {
+        "prompt": "Double your previous result. Return only the integer.",
+        "expected": "22"
+      }
+    ]
+  }
+]

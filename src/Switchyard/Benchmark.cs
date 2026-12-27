@@ -27,7 +27,7 @@ internal static class Benchmark
         Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · {mode}");
         if (file.Map is { } map)
         {
-            Console.WriteLine($"Expert map    donor layers {string.Join(", ", map.DonorLayers)} · {verification.Elapsed.TotalSeconds:F2} s open and verify");
+            Console.WriteLine($"Expert map    donor layers {string.Join(", ", map.DonorLayers)} · {verification.Elapsed.TotalSeconds:F2} s {(options.ExpertMap == null ? "open packed GGUF" : "open and verify")}");
             Console.WriteLine($"Source hashes base {map.BaseSha256} · donor {map.DonorSha256}");
         }
         Console.WriteLine($"Layers        {string.Join(", ", plan.Layers)}");
@@ -63,6 +63,8 @@ internal static class Benchmark
         if (options.Command == "plan")
             return;
 
+        if (options.MeasureCosts != null && config.ExpertCount == 0)
+            throw new ArgumentException("Expert timing requires an MoE model.");
         if (options.ExpertSweep != null)
         {
             DenseModel.SweepExperts(file, options, monitor);
@@ -80,6 +82,11 @@ internal static class Benchmark
         {
             model.Cuda.Profiling = options.Profile;
             Console.WriteLine(model.Cuda);
+        }
+        if (options.MeasureCosts != null)
+        {
+            model.MeasureExpertCosts(RoutingTrace.Create(file, config, plan), cuda!.Device, options.MeasureCosts, monitor);
+            return;
         }
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");

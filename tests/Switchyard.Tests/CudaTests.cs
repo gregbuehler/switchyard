@@ -137,12 +137,17 @@ public class CudaTests
     }
 
     [CudaFact]
-    public void SingleTokenQ4ExpertsMatchBatchedTiles()
+    public void SingleTokenQ4ExpertsMatchBatchedTiles() => CheckSingleExpert(12);
+
+    [CudaFact]
+    public void SingleTokenQ6ExpertsMatchBatchedTiles() => CheckSingleExpert(14);
+
+    private static void CheckSingleExpert(uint type)
     {
         const int width = 512;
-        var gate = CudaProbe.Matrix(12, width, width, 1);
-        var up = CudaProbe.Matrix(12, width, width, 2);
-        var down = CudaProbe.Matrix(12, width, width, 3);
+        var gate = CudaProbe.Matrix(type, width, width, 1);
+        var up = CudaProbe.Matrix(type, width, width, 2);
+        var down = CudaProbe.Matrix(type, width, width, 3);
         using var gpu = new CudaBackend(new(), 6 * width + CudaBackend.TileFloats);
         gpu.Reserve(true, gate, up, down);
         gpu.Upload();
@@ -168,6 +173,31 @@ public class CudaTests
             gpu.Finish();
             return gpu.Host(result, width).ToArray();
         }
+    }
+
+    [CudaFact]
+    public void MeasureCostsOnPartiallyResidentExpertGroups()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(dir.FullName, "pair.gguf");
+            var output = Path.Combine(dir.FullName, "timings.json");
+            MoeFixture.Write(path, active: 1, layers: new([12, 14]));
+            using var file = new Gguf(path);
+            var cpu = new CpuOptions(threads: 1, quantize: true);
+            var config = new DenseConfig(file);
+            var plan = LayerPlan.Create(config.Depth);
+            var preview = CudaPlacementPreview.Create(file, config, plan, cpu, new(WeightLimit: long.MaxValue));
+            var cap = preview.SharedBytes + preview.ExpertBytes / 3;
+            using var model = new DenseModel(file, cpu: cpu, cuda: new(WeightLimit: cap));
+            var trace = RoutingTrace.Create(file, config, plan);
+            model.MeasureExpertCosts(trace, 0, output, null);
+            var profile = ExpertCosts.Load(output);
+            Assert.Equal(2, profile.Formats.Length);
+            Assert.Equal(2, profile.Resolve(file, trace, cpu, 0).Length);
+        }
+        finally { dir.Delete(true); }
     }
 
     [CudaFact]

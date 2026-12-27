@@ -51,12 +51,19 @@ internal sealed partial class DenseModel
         var corpus = texts.Select(s => tokenizer.Encode(s).ToArray()).ToArray();
         if (corpus.Any(ids => ids.Length < 2 || ids.Length > config.Context))
             throw new InvalidDataException("Each calibration text must have at least two tokens and fit the context.");
+        if (options.SelectLayers > map.DonorLayers.Length)
+            throw new ArgumentException("The layer limit exceeds the candidate count.");
         using var report = options.Report == null ? null : File.Open(options.Report, FileMode.CreateNew, FileAccess.Write);
-        using var model = new DenseModel(file, cpu: options.Cpu);
+        using var model = new DenseModel(file, null, options.Cpu, false, null, options.SelectLayers != null);
         monitor?.Attach(model);
-        monitor?.Step("scoring the reference");
+        monitor?.Step(options.SelectLayers == null ? "scoring the reference" : "scoring the all-base model");
 
         int count = corpus.Sum(ids => ids.Length - 1);
+        if (options.SelectLayers is int limit)
+        {
+            model.SelectExperts(file, map, corpus, bytes, count, limit, options.Output!, report, monitor);
+            return;
+        }
         var reference = new Reference(new float[count][], candidates == null ? new Observation[count, model.layers.Length] : null);
         var baseline = model.ScorePrefixes(corpus, reference, -1, 0, 0).Loss;
         Console.WriteLine(FormattableString.Invariant($"Reference     {count} next-token predictions · {baseline:F6} nats/token"));
@@ -126,12 +133,12 @@ internal sealed partial class DenseModel
                 scores,
                 comparisons
             }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
-
-        static long Storage(Expert[] experts) => experts.Sum(e =>
-            (long)e.Gate.RawBytes.Length + e.Up.RawBytes.Length + e.Down.RawBytes.Length);
     }
 
-    private LayerScore ScorePrefixes(int[][] corpus, Reference reference, int changedLayer, double baseline, long saved, bool compare = false)
+    private static long Storage(Expert[] experts) => experts.Sum(e =>
+        (long)e.Gate.RawBytes.Length + e.Up.RawBytes.Length + e.Down.RawBytes.Length);
+
+    private LayerScore ScorePrefixes(int[][] corpus, Reference? reference, int changedLayer, double baseline, long saved, bool compare = false)
     {
         int offset = 0, topK = 0, argmax = 0;
         var selections = new int[expertCount];
@@ -139,7 +146,7 @@ internal sealed partial class DenseModel
         double loss = 0, kl = 0, squared = 0;
         foreach (var ids in corpus)
         {
-            var state = new State(this, ids.Length - 1) { ObserveExperts = reference.Observations == null ? null : Observe };
+            var state = new State(this, ids.Length - 1) { ObserveExperts = reference?.Observations == null ? null : Observe };
             for (var start = 0; start < ids.Length - 1; start += Cpu.BatchSize)
             {
                 var n = Math.Min(Cpu.BatchSize, ids.Length - start - 1);
@@ -148,6 +155,11 @@ internal sealed partial class DenseModel
                 {
                     var index = offset + start + t;
                     var logits = block[t];
+                    if (reference == null)
+                    {
+                        loss += NextTokenLoss(logits, ids[start + t + 1]);
+                        continue;
+                    }
                     if (changedLayer < 0 && !compare)
                         reference.Logits[index] = logits.ToArray();
                     var scores = CompareLogits(reference.Logits[index], logits, ids[start + t + 1]);
@@ -165,7 +177,7 @@ internal sealed partial class DenseModel
 
         void Observe(int layer, int position, Lane lane)
         {
-            ref var old = ref reference.Observations![offset + position, layer];
+            ref var old = ref reference!.Observations![offset + position, layer];
             if (changedLayer < 0)
                 old = new Observation(lane.Choices.Select(c => c.Id).ToArray(), lane.Projected.ToArray());
             else if (layer == changedLayer)
@@ -192,6 +204,19 @@ internal sealed partial class DenseModel
                     }
             }
         }
+    }
+
+    // Forward selection needs no reference logits or KL accumulation.
+    internal static double NextTokenLoss(ReadOnlySpan<float> logits, int next)
+    {
+        double max = float.NegativeInfinity;
+        foreach (var value in logits)
+            max = Math.Max(max, value);
+        double sum = 0;
+        foreach (var value in logits)
+            sum += Math.Exp(value - max);
+        var loss = Math.Log(sum) + max - logits[next];
+        return double.IsFinite(loss) ? loss : throw new InvalidDataException("Non-finite calibration loss.");
     }
 
     // KL(reference || trial), using shifted logits to avoid overflow.

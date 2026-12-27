@@ -4,7 +4,7 @@ namespace Switchyard;
 
 // Per-session decode observations. Each refresh sees full layers and the same
 // number of tokens per layer. Slots are exchanged only within their own layer.
-internal sealed class RollingRouting(int layers, int experts)
+internal sealed class RollingRouting(int layers, int experts, double[]? benefitPerByte = null)
 {
     public const int Interval = 16;
     public const int MaxSwaps = 8;
@@ -17,6 +17,7 @@ internal sealed class RollingRouting(int layers, int experts)
     private readonly (int Score, int Id)[] order = new (int, int)[experts];
     private readonly List<Swap> candidates = [];
     private int steps, next;
+    private double Benefit(Swap swap) => swap.Gain * (benefitPerByte?[swap.Layer] ?? 1);
 
     public void Observe(int layer, ReadOnlySpan<ExpertChoice> choices)
     {
@@ -53,9 +54,9 @@ internal sealed class RollingRouting(int layers, int experts)
                     candidates.Add(new Swap(layer, order[low++].Id, order[high--].Id, gain));
                 }
             }
-            candidates.Sort(static (a, b) =>
+            candidates.Sort((a, b) =>
             {
-                var score = b.Gain.CompareTo(a.Gain);
+                var score = Benefit(b).CompareTo(Benefit(a));
                 if (score != 0) return score;
                 var layer = a.Layer.CompareTo(b.Layer);
                 return layer != 0 ? layer : a.Incoming.CompareTo(b.Incoming);
@@ -81,6 +82,7 @@ internal sealed class RollingRouting(int layers, int experts)
 internal sealed partial class DenseModel
 {
     private long[]? rollingCosts;
+    private double[]? rollingBenefit;
     private Func<int, int, bool>? isResident;
     private sealed partial class State
     {
