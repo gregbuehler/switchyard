@@ -6,7 +6,7 @@ namespace Switchyard.Tests;
 // Attention contributes zero. A, B and C select experts 0, 1 and 2 respectively.
 internal static class MoeFixture
 {
-    internal sealed record KLayers(uint[] Types, float Router = 0.25f, int Eos = 258, float Head = 1);
+    internal sealed record KLayers(uint[] Types, float Router = 0.25f, int Eos = 258, float Head = 1, int Padding = 256);
 
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
         string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null)
@@ -109,7 +109,7 @@ internal static class MoeFixture
         writer.Write("GGUF"u8);
         writer.Write(3);
         writer.Write((long)tensors.Count);
-        writer.Write(layers == null ? 22L : 23L);
+        writer.Write(layers == null ? 22L : 24L);
         if (layers != null) UInt("general.file_type", 15);
         Field("general.architecture", 8); Text("qwen3moe");
         UInt("qwen3moe.context_length", generated == null ? 256 : 4096);
@@ -127,6 +127,7 @@ internal static class MoeFixture
         Field("tokenizer.ggml.pre", 8); Text("qwen2");
         UInt("tokenizer.ggml.bos_token_id", 256);
         UInt("tokenizer.ggml.eos_token_id", layers?.Eos ?? 258);
+        if (layers != null) UInt("tokenizer.ggml.padding_token_id", layers.Padding);
         Field("tokenizer.ggml.add_bos_token", 7); writer.Write(false);
         Field("tokenizer.ggml.tokens", 9); writer.Write(8); writer.Write((long)vocab);
         var extra = 256;

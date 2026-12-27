@@ -174,6 +174,21 @@ public sealed class ExpertMapTests : IDisposable
     }
 
     [Fact]
+    public void UnusedDonorPaddingIdDoesNotReplaceBaseMetadata()
+    {
+        MoeFixture.Write(Base, layers: new([11, 11], Padding: 257));
+        MoeFixture.Write(Donor, layers: new([14, 14], Padding: 256));
+        var path = Path.Combine(dir.FullName, "packed.gguf");
+        using var mixed = new Gguf(Base, WriteMap([1]));
+        Assert.Equal(257u, mixed.Get<uint>("tokenizer.ggml.padding_token_id"));
+        mixed.Pack(path);
+        using var packed = new Gguf(path);
+        Assert.Equal(257u, packed.Get<uint>("tokenizer.ggml.padding_token_id"));
+        Assert.Equal(11u, packed.TensorType("blk.0.ffn_gate_exps.weight"));
+        Assert.Equal(14u, packed.TensorType("blk.1.ffn_gate_exps.weight"));
+    }
+
+    [Fact]
     public void MatchingDigestsDoNotExcuseIncompatibleSources()
     {
         WritePair();

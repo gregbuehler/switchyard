@@ -81,9 +81,9 @@ internal sealed partial class Gguf
         if (donor.Map != null || config != new DenseConfig(donor) || TensorCount != donor.TensorCount)
             throw new InvalidDataException("Incompatible expert donor architecture or dimensions.");
 
-        // Compare the inputs actually used by QwenTokenizer. In particular,
-        // a BOS ID can be absent when the tokenizer never inserts a BOS.
-        foreach (var key in new[] { "tokens", "token_type", "merges", "eos_token_id", "padding_token_id" })
+        // Compare active tokenizer inputs. Switchyard runs unpadded sequences,
+        // and the base supplies all metadata, including any padding token ID.
+        foreach (var key in new[] { "tokens", "token_type", "merges", "eos_token_id" })
             CheckTokenizer(key);
         foreach (var key in new[] { "add_bos_token", "add_eos_token" })
             if (Get("tokenizer.ggml." + key, false) != donor.Get("tokenizer.ggml." + key, false))
