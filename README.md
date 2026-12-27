@@ -143,7 +143,7 @@ switchyard bench "$model" "Write a C# binary search." --activations q8 --cuda-mi
   --cuda-placement balanced --cuda-routes train.json --profile
 ```
 
-For mixed expert formats, [measure CPU and CUDA costs](docs/placement.md#measured-costs) with `bench --measure-costs FILE` and try `--cuda-placement cost` with a routing trace. For longer responses, try `--cuda-placement rolling` with or without a trace. Switchyard can move frequently selected experts into existing GPU slots during generation. Use `--profile` to compare transfer costs, latency and the fraction of expert selections handled by the GPU [over time](docs/sustained-moe.md).
+For mixed expert formats, [measure CPU and CUDA costs](docs/placement.md#measured-costs) with `bench --measure-costs FILE` and try `--cuda-placement cost` with a routing trace. For longer responses, try `--cuda-placement rolling` with or without a trace. Switchyard can move frequently selected experts into existing GPU slots during generation. Experimental [`--cuda-placement prefetch`](docs/placement.md#predictive-prefetch) predicts next-token demand and uploads experts on a separate stream. Use `--profile` to compare transfer costs, latency and the fraction of expert selections handled by the GPU [over time](docs/sustained-moe.md).
 
 ### Prompt caching
 
@@ -211,4 +211,4 @@ python3 tests/smoke.py
 
 The .NET tests use a tiny generated GGUF. When the downloaded fixtures are present they also check TinyStories continuations and Qwen3 tokenization, greedy tokens, and selected logits. The Python 3.9+ smoke test uses the standard library, the Release build, and TinyStories. It starts its own server on an ephemeral port and checks streaming, busy responses, cancellation, and recovery.
 
-The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 Llama (SentencePiece), Qwen3 and Qwen3MoE (byte-level BPE) models with F32, Q8_0 and [Q4_K, Q5_K and Q6_K](docs/k-quants.md) tensors.
+The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 Llama (SentencePiece), Qwen3 and Qwen3MoE (byte-level BPE) models with F32, Q8_0 and [Q3_K, Q4_K, Q5_K and Q6_K](docs/k-quants.md) tensors.

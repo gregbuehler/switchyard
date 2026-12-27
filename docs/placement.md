@@ -55,6 +55,8 @@ Use `--cuda-placement MODE` with local `run`, `serve`, `bench` or `plan`. This f
 | `balanced` | Required | The most selected expert from each layer, then the second most selected, and so on. Within a round, higher selections per aligned byte go first. |
 | `adaptive` | Optional | Start with frequency when seeded, otherwise round-robin. Update between requests. |
 | `rolling` | Optional | Start with balanced when seeded, otherwise round-robin. Update during decode. |
+| `prefetch` | Optional | Same seed as rolling. Predict next-token demand and copy asynchronously. |
+| `cost` | Required | Use the trace with [measured costs](#measured-costs) for each layer. |
 
 The calibrated policies break ties by expert ID, then layer order. Frequency uses a greedy ordering. Different matrix sizes can leave unused space. Balanced spreads slots across layers but may put work on both devices in more layers. Contiguous can reduce mixed layers even with lower assignment coverage.
 
@@ -71,6 +73,16 @@ Adaptive placement keeps a per-layer distribution of observed selections. A comp
 Scores expire with the request. Replacements already made persist for the loaded model, including after cancellation. A later request may inherit the previous client's placement. A plan shows only the initial allocation. Use a fresh process and `--runs 1` to measure the first response. Multiple runs in one process also measure the effect of reuse.
 
 Transfers can cost more than they save when demand shifts quickly. Compare [sustained decode](sustained-moe.md) against a static policy on representative prompts.
+
+## Predictive prefetch
+
+Use `--cuda-placement prefetch` to try [next-token prediction](../src/Switchyard/Cuda/PredictiveRouting.cs). It uses the same start and stop limits as rolling. During decode, each expert has a 32-bit selection history. Repeated passes through a looped layer count once, using the first pass. The actual router still selects every expert. The CPU handles selections outside GPU memory.
+
+A forecast requires a selection on the current step and at least two of the preceding three steps. The candidate must have at least four more selections in the last 32 steps than a resident with no selections in the last four. Each layer offers its best pair. The highest gains get priority, with a hard limit of eight uploads and 24 MiB total per token. Oversized experts stay on their current device.
+
+[Transfers](cuda.md#small-inputs-and-expert-uploads) start after a token finishes. They reuse slots within the same layer and overlap with work on the next token. Predictions expire at the request boundary. Completed exchanges persist, even after cancellation. A busy copy stream skips the batch. No speculative transfer is required for correctness.
+
+The `Prefetch` line in `bench` and `top` reports the number of uploaded experts selected on the next decode step out of the predictions evaluated. A cancelled request can leave uploads without a next step. The byte counter includes alignment padding and excludes activation transfers. Compare [wall time and output quality](sustained-moe.md#predictive-prefetch-and-q3_k) as well as prediction accuracy.
 
 ## Validate on the target device
 

@@ -4,9 +4,12 @@ A GGUF can mix encodings. For example, a file labeled `Q4_K_M` can include Q6_K 
 
 | GGML type | ID | Weights per block | Bytes per block | Bits per weight including scales |
 | --- | ---: | ---: | ---: | ---: |
+| Q3_K | 11 | 256 | 110 | 3.4375 |
 | Q4_K | 12 | 256 | 144 | 4.5 |
 | Q5_K | 13 | 256 | 176 | 5.5 |
 | Q6_K | 14 | 256 | 210 | 6.5625 |
+
+Q3_K stores 32 high-bit masks, 64 bytes of two-bit codes, 12 bytes of packed scale codes and one FP16 multiplier. A clear mask bit subtracts four from the low code. Each group of 16 weights has a six-bit scale biased by 32. The [GGML reference](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c#L1175) defines the packing order.
 
 The [loader](../src/Switchyard/Gguf.cs) validates the entire extent of each selected expert tensor in 64-bit arithmetic. It reads one matrix per expert from the third axis. This avoids a single managed allocation for the whole stack of experts. Individual matrices must still fit in managed arrays.
 
@@ -25,7 +28,7 @@ switchyard bench "$model" "Once upon a time" --threads 4 --max-tokens 16 --activ
 
 ### AVX2 projection measurements
 
-The [AVX2 path](../src/Switchyard/KQuantAvx.cs) processes all eight 32-value groups of one 256-weight block together. Q4_K and Q5_K reuse the sum of each activation group's signed codes for every row and every projection sharing that input. Q6_K removes its code bias before reducing the two halves with separate scales. The largest possible pair magnitude is 2 × 63 × 128 = 16,128, which fits in the signed 16-bit intermediate. Final additions preserve the scalar order, including in the four-position kernel.
+The [AVX2 path](../src/Switchyard/KQuantAvx.cs) processes all eight 32-value groups of one 256-weight block together. Q4_K and Q5_K reuse the sum of each activation group's signed codes for every row and every projection sharing that input. Q3_K and Q6_K remove their code biases before reducing the two halves with separate scales. The largest possible pair magnitude is 2 × 63 × 128 = 16,128, which fits in the signed 16-bit intermediate. Final additions preserve the scalar order, including in the four-position kernel.
 
 On a Ryzen 7 5800X3D running Windows, one thread multiplied a synthetic 768-row, 2,048-column matrix using Q8 activations. Times are median microseconds per call across seven windows of ten calls after 16 warm-ups, with input quantization and packing outside the timer. The baseline is [`10c9788`](https://github.com/gregbuehler/switchyard/tree/10c9788). The four-position column measures all four positions together. These timings isolate matrix multiplication and exclude model loading, routing, attention and sampling.
 

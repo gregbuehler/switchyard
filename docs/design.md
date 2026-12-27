@@ -112,7 +112,7 @@ One expert's three packed matrices occupy 2.53 MiB (`3 × 2,048 × 768 × 144 by
 
 The [mixed-precision loader](mixed-precision.md) fixes the encoding of each layer's experts before assigning them to devices. Its selection changes model identity and the size of each expert slot.
 
-The [implemented policies](placement.md) keep KV and attention over the cache on CPU. The [first measurements](moe-performance.md) compare round-robin, contiguous expert groups, frequency, balanced and adaptive placement. The [sustained decode study](sustained-moe.md) measures rolling placement within a response. Extending offload to KV would enable a further comparison under the same VRAM cap.
+The [implemented policies](placement.md) keep KV and attention over the cache on CPU. The [first measurements](moe-performance.md) compare round-robin, contiguous expert groups, frequency, balanced and adaptive placement. The [sustained decode study](sustained-moe.md) measures rolling placement within a response. Experimental [predictive prefetch](placement.md#predictive-prefetch) uses recent selections to move experts before their next use. Extending offload to KV would enable a further comparison under the same VRAM cap.
 
 1. **Contiguous layers.** Split the stack once. Keep each layer's attention, KV, and experts together. This provides a baseline with few device crossings.
 2. **GPU attention and fixed experts.** Reserve GPU space for attention and KV. Fill the remaining budget with frequently selected experts from a calibration trace. Run other experts from host RAM on the CPU. For a mixed layer, send one activation and routing data to the CPU, compute both groups concurrently where possible, and return one weighted partial sum. Measure wait time at the join.

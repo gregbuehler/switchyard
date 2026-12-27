@@ -1,6 +1,6 @@
 # Switchyard implementation plan
 
-The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed, adaptive and [rolling expert placement](placement.md) during [sustained decode](sustained-moe.md). Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
+The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed, adaptive, rolling and [predictive expert placement](placement.md#predictive-prefetch) during [sustained decode](sustained-moe.md). Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
@@ -46,7 +46,7 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 ## 3. Prove sparse execution on CPU
 
-The [packed loader](k-quants.md) supports Q8_0, Q4_K, Q5_K and Q6_K with malformed file and numerical checks. [Grouped Qwen3MoE execution](moe.md) has a generated GGUF, an independent first-layer numerical check and a test of mixed CPU/GPU expert placement. Extend routing and logit comparisons across the full schedule and [replay routing traces](moe-survey.md#first-measurements) under several budgets.
+The [packed loader](k-quants.md) supports Q8_0, Q3_K, Q4_K, Q5_K and Q6_K with malformed file and numerical checks. [Grouped Qwen3MoE execution](moe.md) has a generated GGUF, an independent first-layer numerical check and a test of mixed CPU/GPU expert placement. Extend routing and logit comparisons across the full schedule and [replay routing traces](moe-survey.md#first-measurements) under several budgets.
 
 **Pass when** the packed MoE model produces reference-checked logits and expert selections for fixed prefixes without expanding the model to FP32. Run the API checks again with its own chat and tool format.
 
@@ -103,6 +103,7 @@ Use these published SHA-256 values to identify the exact GGUF files. Keep weight
 | --- | --- |
 | [TinyStories 15M Q8_0](https://huggingface.co/ggml-org/tiny-llamas/blob/main/stories15M-q8_0.gguf) | `2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6` |
 | [Qwen3-0.6B Q8_0](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf) | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` |
+| [Qwen3-Coder-30B-A3B-Instruct Q3_K_S](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf) | `17d51f5310e9a598e5ac914d30f401fb2d1bc3b6a06a846919099eac09364ae1` |
 | [Qwen3-Coder-30B-A3B-Instruct Q4_K_M](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf) | `f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335` |
 
 [Qwen3-Coder-Next Q4_K_M](https://huggingface.co/Qwen/Qwen3-Coder-Next-GGUF) is a later 48 GB stress test. It requires a separate model implementation.

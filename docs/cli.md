@@ -111,7 +111,7 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--threads N` | Up to 4 | Limit the workers for matrix products and attention to 1 through the logical processor count visible to .NET. Small workloads use fewer workers. |
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
 | `--expert-map FILE` | Off | Read the [selected MoE layers](mixed-precision.md) from a second pinned GGUF. Even `plan` hashes both files. |
-| `--weights packed` | Packed | Keep Q8_0, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
+| `--weights packed` | Packed | Keep Q8_0, Q3_K, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
 | `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
 | `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
@@ -119,7 +119,7 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 
 [CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
 
-For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive`, `rolling` and [`cost`](placement.md#measured-costs). `adaptive` updates placement between requests. `rolling` can move experts during a long response. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
+For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive`, `rolling`, [`prefetch`](placement.md#predictive-prefetch) and [`cost`](placement.md#measured-costs). `adaptive` updates placement between requests. `rolling` can move experts during a long response. `prefetch` predicts near-term demand during decode and reports next-token hits in `bench`, `top` and `status --json`. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 

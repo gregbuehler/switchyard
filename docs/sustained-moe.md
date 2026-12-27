@@ -42,6 +42,21 @@ In the final unseeded window, attention projections still cost 12.74 ms per step
 
 A second prompt, `1, 2, 3, 4, 5, 6, 7,`, ran for 512 decode steps at 26.74 tokens/s with unseeded rolling. GPU share reached 94.7% in the last 64 steps, with 9.98 ms per step spent waiting for GPU experts. Attention rose from 1.96 to 5.56 ms per step. This repetitive workload diverged from the peer's text around 100. Use it to stress reuse and KV growth. The C# comparison above controls for output.
 
+## Predictive prefetch and Q3_K
+
+On [build 42c56a4](https://github.com/gregbuehler/switchyard/tree/42c56a4) we repeated the C# test below with the same Windows host, 6,144 MiB GPU weight cap, eight CPU threads, Q8 activations and saved iterator trace. Each row summarizes three fresh process launches in varying order. Each process used `--runs 1 --profile --monitor` and one warm-up with exchanges disabled. Times are medians, including the median of each run's p95 gap. The quoted upload total sums the four measured windows and includes activations.
+
+| [Export](plan.md#reference-artifacts) | Policy | GPU experts | Decode tokens/s | Range | p95 gap ms | Placement ms/step | Upload MiB | GPU share |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | rolling | 1,940 | 41.47 | 38.86–42.15 | 29.8 | 1.51 | 2,935 | 70.5% |
+| Q4_K_M | prefetch | 1,940 | 42.53 | 41.34–42.81 | 28.9 | 1.08 | 2,976 | 70.6% |
+| Q3_K_S | rolling | 2,859 | 44.71 | 43.93–45.01 | 26.9 | 0.84 | 1,736 | 80.0% |
+| Q3_K_S | prefetch | 2,859 | 45.08 | 44.59–46.13 | 26.1 | 0.59 | 1,726 | 79.9% |
+
+[Prefetch](placement.md#predictive-prefetch) moved 1,021 Q4 experts (2,584 MiB) per run. The next token used 327 of them. On Q3 it used 228 of 690 (1,334 MiB uploaded). No batches were skipped. Later reuse can still help. Placement time measures host work on the decode path, including staging. Overlapped transfers and any waits in subsequent layers also affect end-to-end speed. The policy changes both prediction and upload scheduling. The ranges overlap for each export, so this experiment does not establish a consistent throughput win.
+
+All warm-ups generated the same trimmed text. Both Q4 policies and Q3 prefetch matched their own warm-up for all 257 IDs. Q3 rolling diverged at token 246 in each trial. Separate Q3 `run` commands showed `int pi = Partition(...)` for rolling and `int pivotIndex = Partition(...)` for prefetch. CPU and CUDA arithmetic can round differently. Compare [time per correct answer](mixed-precision.md#q3_k-on-a-smaller-memory-budget) before choosing an export for deployment.
+
 ## Reproduce
 
 Run each command in a fresh process. The training command needs an unused output filename. For the baseline, omit `--cuda-placement` and `--cuda-routes`. To test static balanced placement, supply the trace and use `--cuda-placement balanced`.
@@ -59,7 +74,10 @@ switchyard bench "$model" "$training" --threads 8 --activations q8 --cuda-mib 61
 switchyard bench "$model" "$prompt" --threads 8 --activations q8 --cuda-mib 6144 \
   --runs 1 --max-tokens 257 --profile --cuda-placement rolling
 switchyard bench "$model" "$prompt" --threads 8 --activations q8 --cuda-mib 6144 \
-  --runs 1 --max-tokens 257 --profile --cuda-placement rolling --cuda-routes train.json
+  --runs 1 --max-tokens 257 --profile --monitor --cuda-placement rolling --cuda-routes train.json
+# For Q3, set model to the Q3_K_S path and repeat both seeded commands.
+switchyard bench "$model" "$prompt" --threads 8 --activations q8 --cuda-mib 6144 \
+  --runs 1 --max-tokens 257 --profile --monitor --cuda-placement prefetch --cuda-routes train.json
 llama-completion -m "$model" --offline -c 1024 --no-conversation --no-display-prompt \
   --temp 0 -ctk f32 -ctv f32 --fit off -ngl 99 -ncmoe 33 -t 8 -tb 8 -n 257 -p "$prompt"
 ```

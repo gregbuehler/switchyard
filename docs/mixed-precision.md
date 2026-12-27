@@ -16,7 +16,7 @@ switchyard serve "$model" --model-id coder --expert-map "$t/four.json" --monitor
 
 The [loader](../src/Switchyard/ExpertMap.cs) reads a version 1 JSON object. The required fields are `version`, `baseSha256`, `donorSha256`, `donor` (relative paths resolve beside the map) and `donorLayers` (unique original layer IDs). An empty list keeps every base expert. Selecting every layer still retains the base's shared weights. The CLI appends a stable `-mix-…` suffix to the model ID, including a custom `--model-id`. Both digests and the sorted selection contribute to that suffix. Discover the served ID with `/v1/models`. Each service instance owns its own prompt cache. Skip, loop and draft modes cannot be combined with a map.
 
-Opening a map checks the normalized configuration, tensor names, shapes and bounds, supported encodings, tokenizer inputs and router digest. It streams both entire files to verify SHA-256 before allocating model weights, even for `plan`. This costs tens of seconds on the test host. After verification, [loading](../src/Switchyard/DenseModel.cs), host memory estimates and [CUDA placement](../src/Switchyard/Cuda/CudaPlacementPreview.cs) use the same per-layer sources. Only the selected weights need to stay resident in normal inference.
+Opening a map checks the normalized configuration, tensor names, shapes and bounds, supported encodings, active tokenizer inputs and router digest. The runner uses unpadded sequences. A different donor padding ID is allowed. The base retains its ID in the packed file. It streams both entire files to verify SHA-256 before allocating model weights, even for `plan`. This costs tens of seconds on the test host. After verification, [loading](../src/Switchyard/DenseModel.cs), host memory estimates and [CUDA placement](../src/Switchyard/Cuda/CudaPlacementPreview.cs) use the same per-layer sources. Only the selected weights need to stay resident in normal inference.
 
 **Source caveat.** Both releases name Qwen3-Coder-30B-A3B-Instruct. Their chat templates and legacy feed-forward sizes differ. Both describe 768-wide routed experts. All 579 tensor names and shapes, active tokenizer settings and 48 routers matched. In a separate check, we decoded four 256-weight blocks per expert matrix (indices 1031, 2442, 3853 and 5264). Across 18,432 pairs, the minimum cosine similarity was 0.9943 and the mean was 0.9972. Shifting the donor expert index by one modulo 128 gave a mean of 0.0019. This supports aligned expert IDs. The exact upstream revision and conversion history remain unverified. Use known compatible exports. Matching routers and file hashes alone cannot establish equivalent expert order.
 
@@ -138,6 +138,38 @@ For the [same 257-token C# run](sustained-moe.md#reproduce) we kept the 6,144 Mi
 
 An isolated GPU check used eight Q6_K experts, 2,048 input channels, 768 hidden channels, a single Q8-rounded input and synchronized output. We swapped only the embedded PTX between builds. Median time per group fell from 232.07 to 102.94 µs. Each build ran three times, each time taking the median of 31 batches of 100 groups after four warm-up batches. Output bytes matched. Only two layers use that path in the full model. The end-to-end ranges overlap. Measured placement reduced traffic by about 1.1% versus rolling here. Both mixed precision and measured placement remain opt-in.
 
+## Q3_K on a smaller memory budget
+
+The [Unsloth Q3_K_S export](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf) has 337 Q3_K tensors including all 144 routed tensors, 241 F32 tensors and one Q6_K tensor. The [pinned files](plan.md#reference-artifacts) come from different publishers and also differ in shared weights. Comparing them measures the complete exports. It cannot isolate the effect of expert precision.
+
+We ran the [24 tasks](../tests/qwen-quality.json) once per export on the same Windows CPU as above, with eight threads, Q8 activations, FP32 KV, greedy direct answers and a 64-token limit. Peak process memory includes runtime overhead. Total answer time includes failures and excludes warm-up and loading. File cache state was uncontrolled.
+
+| Model | Correct | Truncated | Generated | Seconds per success | Tokens per success | Peak working set, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | 17/24 | 2 | 284 | 2.338 | 16.7 | 17,606 |
+| Q3_K_S | 15/24 | 1 | 230 | 2.549 | 15.3 | 13,140 |
+| Q3_K_S with two Q6_K layers | 15/24 | 1 | 227 | 2.594 | 15.1 | 13,617 |
+
+Q3_K_S used 25% less peak memory and produced fewer tokens. It missed an instruction task and a code-reading task that Q4_K_M solved. On this small suite, Q4_K_M had the better time per correct answer. [Sustained GPU decode](sustained-moe.md#predictive-prefetch-and-q3_k) measures a different workload.
+
+```sh
+model=models/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf
+switchyard bench "$model" --threads 8 --activations q8 --tasks tests/qwen-quality.json \
+  --temperature 0 --effort none --max-tokens 64 --monitor --port 18086 --report q3-quality.json
+```
+
+### Two Q6_K layers on the Q3_K base
+
+The [two-layer Q3 map](../tests/mixed-precision/q3-two.json) uses the same Q6_K donor and layer IDs 2 and 46 chosen in the Q4 experiment. These choices have yet to be calibrated for Q3. They add 450 MiB of host weights. The Q3 base sets the unused padding ID to 151654 and the donor sets it to 151643. The active tokenizer inputs and all router weights matched. Sampling the same four blocks as above in all 768 expert matrices in those two layers gave a minimum cosine similarity of 0.9850 and mean of 0.9887. The mean for shifted expert IDs was 0.000003.
+
+Every task had the same outcome as the Q3 base. Verifying both sources added 23.22 seconds before loading. This pair provides no evidence of a quality improvement on these tasks.
+
+```sh
+switchyard bench "$model" --expert-map tests/mixed-precision/q3-two.json \
+  --threads 8 --activations q8 --tasks tests/qwen-quality.json --temperature 0 --effort none \
+  --max-tokens 64 --monitor --port 18086 --report q3-two-quality.json
+```
+
 ## Compare equal memory budgets
 
 The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts per layer and three matrices with 2,048 × 768 weights per expert. All 144 routed tensors use Q4_K. Each layer holds 2,359,296 groups of 256 weights. These estimates use the [GGML block layouts](https://github.com/ggml-org/llama.cpp/blob/b13729/ggml/src/ggml-common.h) and exclude shared weights, KV, alignment, workspace and any device copy.
@@ -148,7 +180,7 @@ The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts
 | Q6_K | 210 | 472.5 | 22.15 |
 | Q5_K | 176 | 396 | 18.56 |
 | Q4_K | 144 | 324 | 15.19 |
-| Q3_K, proposed | 110 | 247.5 | 11.60 |
+| Q3_K | 110 | 247.5 | 11.60 |
 
 **Four promotions.** Promoting four layers from Q4_K to Q6_K costs 594 MiB in host weights. Keeping every other layer at Q4_K sets a lower bound on storage. Reducing the original footprint requires a smaller encoding, such as Q3_K.
 
@@ -163,7 +195,6 @@ First compare on CPU or with a static set of GPU expert IDs feasible for every m
 ## Later experiments
 
 - Select gate, up and down precision separately. Per-expert selection within a fused tensor would also require per-slice source metadata or a new storage representation. Audit CPU batching, CUDA grouping and memory estimates first.
-- Add Q3_K decoding and numerical tests on each supported backend before evaluating that encoding.
 - Consider a versioned calibration profile containing source identities, tensor selection, calibration provenance, precision, memory assumptions and held-out results.
 
 [Mixture-Compressor](https://arxiv.org/abs/2410.06270) motivates combining reconstruction error with routing statistics. [MxMoE](https://proceedings.mlr.press/v267/duanmu25a.html) studies sensitivity and hardware cost together. The proposed comparisons use Switchyard's workloads and execution paths.
