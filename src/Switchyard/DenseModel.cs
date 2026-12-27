@@ -201,7 +201,8 @@ internal sealed partial class DenseModel : IDisposable
             {
                 state.MatVec.Multiply(state.Normalized, layer.Router, state.RouterScores);
                 state.EvaluateExperts(layer, [state], position, cancellation);
-                state.Rolling?.Observe(i, state.Choices);
+                if (!replay || state.Rolling is RollingRouting)
+                    state.Rolling?.Observe(i, state.Choices);
             }
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();

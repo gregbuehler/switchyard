@@ -2,9 +2,15 @@ using System.Runtime.InteropServices;
 
 namespace Switchyard;
 
+internal interface IPlacementTracker
+{
+    void Observe(int layer, ReadOnlySpan<ExpertChoice> choices);
+    ReadOnlySpan<RollingRouting.Swap> Advance(Func<int, int, bool> resident, ReadOnlySpan<long> sizes);
+}
+
 // Per-session decode observations. Each refresh sees full layers and the same
 // number of tokens per layer. Slots are exchanged only within their own layer.
-internal sealed class RollingRouting(int layers, int experts, double[]? benefitPerByte = null)
+internal sealed class RollingRouting(int layers, int experts, double[]? benefitPerByte = null) : IPlacementTracker
 {
     public const int Interval = 16;
     public const int MaxSwaps = 8;
@@ -86,24 +92,29 @@ internal sealed partial class DenseModel
     private Func<int, int, bool>? isResident;
     private sealed partial class State
     {
-        public RollingRouting? Rolling { get; set; }
+        public IPlacementTracker? Rolling { get; set; }
     }
 
-    private void RefreshExperts(RollingRouting routing, CancellationToken cancellation)
+    private void RefreshExperts(IPlacementTracker routing, CancellationToken cancellation)
     {
         var gpu = Cuda!;
         var moves = routing.Advance(isResident ??= (i, id) => layers[i].Experts[id].Resident, rollingCosts!);
         if (moves.IsEmpty)
             return;
         using var scope = gpu.Enter();
+        if (routing is PredictiveRouting && !gpu.BeginPrefetch(moves.Length))
+            return;
         foreach (var move in moves)
         {
             cancellation.ThrowIfCancellationRequested();
             var layer = layers[move.Layer];
             var old = layer.Experts[move.Outgoing];
             var next = layer.Experts[move.Incoming];
-            if (old.Resident && !next.Resident)
-                gpu.Replace([old.Gate, old.Up, old.Down], [next.Gate, next.Up, next.Down]);
+            if (!old.Resident || next.Resident)
+                continue;
+            gpu.Replace([old.Gate, old.Up, old.Down], [next.Gate, next.Up, next.Down]);
+            if (routing is PredictiveRouting forecast)
+                forecast.Uploaded(move);
         }
     }
 }

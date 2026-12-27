@@ -77,20 +77,29 @@ internal sealed unsafe partial class CudaBackend
         // neither expert can dispatch against partially replaced weights.
         foreach (var m in old)
             m.Device = null;
-        foreach (var m in next)
+        if (transfers != null)
         {
-            var data = m.RawBytes;
-            fixed (byte* ptr = data)
-                Check(cuMemcpyHtoD_v2(address, ptr, (nuint)data.Length));
-            Interlocked.Add(ref uploads, data.Length);
-            m.Address = address;
-            address += (ulong)AlignedBytes(m);
+            var bytes = transfers.Upload(address, next);
+            Interlocked.Add(ref uploads, bytes);
+            Interlocked.Add(ref prefetchBytes, bytes);
         }
-        // A pageable upload can return while DMA is still in flight on
-        // the default stream. Order the next inference behind these copies
-        // without stalling the host or synchronizing unrelated streams.
-        Check(cuEventRecord(uploaded, 0));
-        Check(cuStreamWaitEvent(stream, uploaded, 0));
+        else
+        {
+            foreach (var m in next)
+            {
+                var data = m.RawBytes;
+                fixed (byte* ptr = data)
+                    Check(cuMemcpyHtoD_v2(address, ptr, (nuint)data.Length));
+                Interlocked.Add(ref uploads, data.Length);
+                m.Address = address;
+                address += (ulong)AlignedBytes(m);
+            }
+            // A pageable upload can return while DMA is still in flight on
+            // the default stream. Order the next inference behind these copies
+            // without stalling the host or synchronizing unrelated streams.
+            Check(cuEventRecord(uploaded, 0));
+            Check(cuStreamWaitEvent(stream, uploaded, 0));
+        }
         var first = matrices.IndexOf(old[0]);
         for (var i = 0; i < next.Length; i++)
         {

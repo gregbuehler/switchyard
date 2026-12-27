@@ -17,7 +17,8 @@ internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
 }
 internal sealed record CudaStats(string Device, long WeightBytes, long WorkspaceBytes, int Projections,
     int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments,
-    long GraphReplays, long ExpertReplacements, string? Placement = null, long? Budget = null);
+    long GraphReplays, long ExpertReplacements, string? Placement = null, long? Budget = null,
+    long PrefetchBytes = 0, long PrefetchHits = 0, long PrefetchEvaluated = 0, long PrefetchSkipped = 0);
 
 internal sealed partial class WeightMatrix
 {
@@ -46,7 +47,9 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     public CudaStats Stats => new(Name, WeightBytes, WorkspaceBytes, projections, experts,
         Interlocked.Read(ref launches), Interlocked.Read(ref uploads), Interlocked.Read(ref downloads),
         Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments),
-        Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements), placement, Budget);
+        Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements), placement, Budget,
+        Interlocked.Read(ref prefetchBytes), Interlocked.Read(ref hits), Interlocked.Read(ref predictions),
+        Interlocked.Read(ref skipped));
 
     public void Routed(int onDevice, int total)
     {
@@ -61,6 +64,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     {
         options.CheckPlatform();
         placement = CudaPlacementPlanner.Name(options.Placement);
+        PrefetchEnabled = options.Placement == CudaPlacement.Prefetch;
         capacity = elements;
         WorkspaceBytes = checked(elements * sizeof(float));
         try
@@ -268,6 +272,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
         {
             if (stream != 0)
                 cuStreamSynchronize(stream);
+            transfers?.Release();
             ReleaseGrouped();
             if (arena != 0)
                 cuMemFree_v2(arena);

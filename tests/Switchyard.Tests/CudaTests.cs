@@ -287,7 +287,7 @@ public class CudaTests
     }
 
     [CudaFact]
-    public void RollingUsesOnlyRealDecodeStepsAndKeepsTheWeightCap()
+    public void CancelAfterPrefetchAndRevisitTheSlotOnAnotherRequest()
     {
         var path = Path.GetTempFileName();
         try
@@ -295,7 +295,53 @@ public class CudaTests
             MoeFixture.Write(path, active: 1);
             using var file = new Gguf(path);
             using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
-                Placement: CudaPlacement.Rolling, Graphs: true));
+                Placement: CudaPlacement.Prefetch, Graphs: true));
+            using var reference = new DenseModel(file);
+            var gpu = model.Cuda!;
+            var swaps = 0;
+            foreach (var prompt in new[] { "CC", "BB", "AA", "CC" })
+            {
+                var session = model.CreateSession(prompt, 48);
+                session.Prefill(default);
+                for (var i = 0; i <= 4; i++)
+                    session.Decode(default);
+                Assert.Equal(++swaps, gpu.Stats.ExpertReplacements);
+                Assert.Throws<OperationCanceledException>(() => session.Decode(new CancellationToken(true)));
+
+                // An abandoned prediction still owns its GPU slot. The
+                // next request must see complete weights, even in prefill.
+                var next = model.CreateSession(prompt, 1);
+                var expected = reference.CreateSession(prompt, 1);
+                var assigned = gpu.Stats.DeviceAssignments;
+                next.Prefill(default);
+                expected.Prefill(default);
+                Assert.Equal(expected.Decode(default), next.Decode(default));
+                Assert.Equal(assigned + 2, gpu.Stats.DeviceAssignments);
+                for (var i = 0; i < expected.LastLogits.Length; i++)
+                    Assert.InRange(Math.Abs(expected.LastLogits[i] - next.LastLogits[i]), 0, 0.0001f);
+            }
+            Assert.Equal(0, gpu.Stats.PrefetchEvaluated);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [CudaFact]
+    public void RollingUsesOnlyRealDecodeStepsAndKeepsTheWeightCap() =>
+        CheckPlacement(CudaPlacement.Rolling, RollingRouting.Interval);
+
+    [CudaFact]
+    public void PrefetchPreservesGreedyTokensAndRecordsNextTokenHits() =>
+        CheckPlacement(CudaPlacement.Prefetch, 4);
+
+    private static void CheckPlacement(CudaPlacement placement, int firstSwap)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path, active: 1);
+            using var file = new Gguf(path);
+            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+                Placement: placement, Graphs: true));
             var gpu = model.Cuda!;
             Assert.Equal(1, gpu.Stats.Experts);
             var bytes = gpu.WeightBytes;
@@ -316,10 +362,18 @@ public class CudaTests
             for (var i = 0; i < expected.Count; i++)
             {
                 Assert.Equal(expected[i], session.Decode(default).Id);
-                Assert.Equal(i < RollingRouting.Interval ? 0L : 1L, gpu.Stats.ExpertReplacements);
+                Assert.Equal(i < firstSwap ? 0L : 1L, gpu.Stats.ExpertReplacements);
                 Assert.Equal(bytes, gpu.WeightBytes);
             }
             Assert.True(gpu.Stats.DeviceAssignments > prior);
+            if (placement == CudaPlacement.Prefetch)
+            {
+                Assert.Equal(1, gpu.Stats.PrefetchEvaluated);
+                Assert.Equal(1, gpu.Stats.PrefetchHits);
+                Assert.Equal(3 * 1280, gpu.Stats.PrefetchBytes);
+            }
+            else
+                Assert.Equal(0, gpu.Stats.PrefetchBytes);
         }
         finally { File.Delete(path); }
     }

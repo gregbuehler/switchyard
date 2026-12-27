@@ -232,6 +232,8 @@ internal static class Benchmark
             Console.WriteLine($"CUDA work     {stats.Launches} launches · {stats.UploadedBytes / 1048576.0:F2} MiB sent · {stats.DownloadedBytes / 1048576.0:F2} MiB received including warm-up");
             if (stats.DeviceAssignments + stats.HostAssignments > 0)
                 Console.WriteLine($"Expert work   {stats.DeviceAssignments} GPU · {stats.HostAssignments} CPU token/expert pairs including warm-up");
+            if (stats.Placement == "prefetch")
+                Console.WriteLine($"Prefetch      {stats.ExpertReplacements} uploads · {stats.PrefetchBytes / 1048576.0:F2} MiB · {stats.PrefetchHits}/{stats.PrefetchEvaluated} next-token hits · {stats.PrefetchSkipped} skipped while busy");
         }
         if (timedSteps > 0)
             Console.WriteLine($"CUDA decode   {(double)timedKernels / timedSteps:F1} kernel launches per step over {timedSteps} measured steps");

@@ -173,6 +173,8 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                         var total = gpu.DeviceAssignments + gpu.HostAssignments;
                         var share = total > 0 ? $" · {100.0 * gpu.DeviceAssignments / total:F1}% of assignments on GPU" : "";
                         Console.WriteLine($"GPU   {gpu.Experts} resident experts · {gpu.Launches} launches{share}");
+                        if (gpu.Placement == "prefetch")
+                            Console.WriteLine($"Prefetch  {gpu.PrefetchHits}/{gpu.PrefetchEvaluated} next-token hits · {gpu.PrefetchBytes / 1048576.0:F1} MiB uploaded · {gpu.PrefetchSkipped} skipped");
                     }
                     if (status.Phase != "benchmark")
                         Console.WriteLine($"{label}   {status.PromptTokens} prompt ({status.CachedTokens} cached) · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");

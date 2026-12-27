@@ -119,7 +119,9 @@ internal sealed partial class DenseModel
             {
                 if (CompletionTokens == 1 && LearnDuringDecode && model.rollingCosts != null &&
                     Remaining >= 2 * RollingRouting.Interval)
-                    state.Rolling = new RollingRouting(model.layers.Length, model.expertCount, model.rollingBenefit);
+                    state.Rolling = model.Cuda!.PrefetchEnabled
+                        ? new PredictiveRouting(model.layers.Length, model.expertCount, model.Cuda.RecordPrediction)
+                        : new RollingRouting(model.layers.Length, model.expertCount, model.rollingBenefit);
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }

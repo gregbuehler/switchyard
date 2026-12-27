@@ -121,6 +121,7 @@ internal sealed unsafe partial class CudaBackend
     {
         if (gate.Device != this || up.Device != this || down.Device != this)
             throw new InvalidOperationException("Expert is not resident.");
+        transfers?.WaitFor(gate, stream);
         ref var tile = ref MemoryMarshal.Cast<float, ExpertTile>(Host(index * TileFloats, TileFloats))[0];
         tile.Gate = new(gate);
         tile.Up = new(up);

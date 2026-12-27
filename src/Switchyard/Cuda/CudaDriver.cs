@@ -44,6 +44,7 @@ internal static unsafe class CudaDriver
     [DllImport(Library)] internal static extern int cuMemcpyDtoHAsync_v2(nint dst, ulong src, nuint bytes, nint stream);
     [DllImport(Library)] internal static extern int cuStreamCreate(out nint stream, uint flags);
     [DllImport(Library)] internal static extern int cuStreamDestroy_v2(nint stream);
+    [DllImport(Library)] internal static extern int cuStreamQuery(nint stream);
     [DllImport(Library)] internal static extern int cuStreamWaitEvent(nint stream, nint handle, uint flags);
     [DllImport(Library)] internal static extern int cuStreamSynchronize(nint stream);
     [DllImport(Library)]
