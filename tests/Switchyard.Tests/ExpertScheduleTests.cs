@@ -19,9 +19,9 @@ public sealed class ExpertScheduleTests : IDisposable
         MoeFixture.Write(path, active: active, width: width, expertWidth: width, floatProjection: fp32);
         using var file = new Gguf(path);
         var kernel = scalar ? CpuKernel.Scalar : CpuKernel.Auto;
-        using var reference = new DenseModel(file,
+        using var reference = new TransformerModel(file,
             cpu: new CpuOptions(kernel, threads: 1, quantize: quantize, batchSize: 1));
-        using var parallel = new DenseModel(file,
+        using var parallel = new TransformerModel(file,
             cpu: new CpuOptions(kernel, Math.Min(4, Environment.ProcessorCount), quantize: quantize, batchSize: batch));
         // Cover singleton routing, SIMD quartets and tails, changes in group
         // size between adjacent blocks, and transition to single-token decode.
@@ -46,7 +46,7 @@ public sealed class ExpertScheduleTests : IDisposable
     {
         MoeFixture.Write(path, width: 128, expertWidth: 128);
         using var file = new Gguf(path);
-        using var model = new DenseModel(file);
+        using var model = new TransformerModel(file);
         using var stop = new CancellationTokenSource();
         var prompt = new string('B', 32);
         var canceled = model.CreateSession(prompt, 1);

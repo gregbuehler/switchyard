@@ -79,10 +79,10 @@ public class KvCacheTests
                 var expected = new float[2 * width];
                 var tile = new float[4 * width];
                 var head = pos % heads;
-                DenseModel.AttendGroup(cache, head, pos, pair, currentKey, currentValue, actual,
+                TransformerModel.AttendGroup(cache, head, pos, pair, currentKey, currentValue, actual,
                     new float[2 * (pos + 1)], tile);
                 foreach (var start in new[] { 0, width })
-                    DenseModel.AttendGroup(cache, head, pos, pair.AsSpan(start, width), currentKey, currentValue,
+                    TransformerModel.AttendGroup(cache, head, pos, pair.AsSpan(start, width), currentKey, currentValue,
                         expected.AsSpan(start, width), new float[pos + 1], tile);
                 Assert.Equal(expected, actual);
             }

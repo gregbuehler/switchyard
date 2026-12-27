@@ -10,13 +10,13 @@ public class SamplerTests
     {
         var defaults = new SamplingOptions();
         Assert.Equal(Sampling.Greedy, defaults.Resolve());
-        Assert.Equal(new Sampling(0.6, 20, 0.95, 0, 1, null), defaults.Resolve(true));
-        Assert.Equal(new Sampling(0.7, 20, 0.8, 0, 1, null), defaults.Resolve(false));
+        Assert.Equal(new Sampling(0.6, 20, 0.95, 0, 1, null), defaults.Resolve(QwenChat.Thinking));
+        Assert.Equal(new Sampling(0.7, 20, 0.8, 0, 1, null), defaults.Resolve(QwenChat.Direct));
         var options = Options.Parse(["run", "--temperature", ".5", "--top-k", "0", "--top-p", "1",
             "--min-p", ".1", "--repeat-penalty", "1.2", "--seed", "-2"]);
-        Assert.Equal(new Sampling(0.5, 0, 1, 0.1, 1.2, -2), options.Sampling.Resolve(true));
+        Assert.Equal(new Sampling(0.5, 0, 1, 0.1, 1.2, -2), options.Sampling.Resolve(QwenChat.Thinking));
         Assert.Equal(1, new SamplingOptions(TopP: 0.8).Resolve().Temperature);
-        Assert.Equal(0, new SamplingOptions(Temperature: 0).Resolve(true).Temperature);
+        Assert.Equal(0, new SamplingOptions(Temperature: 0).Resolve(QwenChat.Thinking).Temperature);
     }
 
     [Fact]

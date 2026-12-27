@@ -6,7 +6,7 @@ namespace Switchyard.Tests;
 // Write GGUF so the tests cover loading, tokenization and the real CPU path offline.
 internal static class TestModel
 {
-    public static DenseModel Load(bool truncate = false, CpuOptions? cpu = null, int? mismatch = null)
+    public static TransformerModel Load(bool truncate = false, CpuOptions? cpu = null, int? mismatch = null)
     {
         var path = Path.GetTempFileName();
         try
@@ -18,7 +18,7 @@ internal static class TestModel
                     output.SetLength(output.Length - 1);
             }
             using var file = new Gguf(path);
-            return new DenseModel(file, cpu: cpu);
+            return new TransformerModel(file, cpu: cpu);
         }
         finally
         {
@@ -26,7 +26,7 @@ internal static class TestModel
         }
     }
 
-    private static void Write(Stream output, int? mismatch)
+    internal static void Write(Stream output, int? mismatch = null, string architecture = "llama", string query = "attn_q")
     {
         using var writer = new BinaryWriter(output, Encoding.UTF8, leaveOpen: true);
         void Text(string value)
@@ -54,7 +54,7 @@ internal static class TestModel
             ["blk.0.attn_norm.weight"] = norm,
             ["blk.0.ffn_norm.weight"] = norm
         };
-        foreach (var name in new[] { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" })
+        foreach (var name in new[] { query, "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" })
             tensors[$"blk.0.{name}.weight"] = new float[width * width];
 
         writer.Write("GGUF"u8);
@@ -62,13 +62,13 @@ internal static class TestModel
         writer.Write((long)tensors.Count);
         writer.Write(15L);
         UInt("general.alignment", 16);
-        Field("general.architecture", 8); Text("llama");
-        UInt("llama.context_length", 128);
-        UInt("llama.block_count", 1);
-        UInt("llama.embedding_length", width);
-        UInt("llama.feed_forward_length", width);
-        UInt("llama.attention.head_count", 1);
-        Field("llama.attention.layer_norm_rms_epsilon", 6); writer.Write(1e-5f);
+        Field("general.architecture", 8); Text(architecture);
+        UInt($"{architecture}.context_length", 128);
+        UInt($"{architecture}.block_count", 1);
+        UInt($"{architecture}.embedding_length", width);
+        UInt($"{architecture}.feed_forward_length", width);
+        UInt($"{architecture}.attention.head_count", 1);
+        Field($"{architecture}.attention.layer_norm_rms_epsilon", 6); writer.Write(1e-5f);
         Field("tokenizer.ggml.model", 8); Text("llama");
         UInt("tokenizer.ggml.bos_token_id", 1);
         UInt("tokenizer.ggml.eos_token_id", 2);
@@ -96,7 +96,7 @@ internal static class TestModel
             writer.Write(offset);
             offset += data.Length * sizeof(float);
         }
-        while (output.Position % 32 != 0)
+        while (output.Position % 16 != 0)
             writer.Write((byte)0);
         foreach (var data in tensors.Values)
             foreach (var value in data)

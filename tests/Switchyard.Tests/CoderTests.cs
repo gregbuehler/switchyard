@@ -32,7 +32,7 @@ public class CoderTests
         var reference = System.Text.Json.JsonSerializer.Deserialize<Reference>(source,
             System.Text.Json.JsonSerializerOptions.Web)!;
         using var file = new Gguf(ModelPath);
-        using var model = new DenseModel(file, cpu: new CpuOptions(threads: Math.Min(8, Environment.ProcessorCount), quantize: true), cuda: cuda);
+        using var model = new TransformerModel(file, cpu: new CpuOptions(threads: Math.Min(8, Environment.ProcessorCount), quantize: true), cuda: cuda);
         var session = model.CreateChat([new("user", "What is 47 times 13 minus 18? Reply with one integer.")],
             new Reasoning(false), new SamplingOptions(Temperature: 0), reference.Steps.Length);
         Assert.Equal(reference.Prompt, session.PromptIds);
@@ -52,7 +52,7 @@ public class CoderTests
             // After any disagreement evaluate the peer prefix. Never compare
             // distributions or expert IDs conditioned on different text.
             if (matched < i)
-                session = new DenseModel.Session(model, prefix.ToArray(), 1, [], Sampling.Greedy, null, null);
+                session = new TransformerModel.Session(model, prefix.ToArray(), 1, [], Sampling.Greedy, null, null);
             if (session.CompletionTokens == 0)
                 session.Prefill(default);
             if (session.Decode(default).Id == step.Ids[0])
@@ -89,18 +89,18 @@ public class CoderTests
     public void FirstLayerMatchesIndependentFp32RoutesAndVocabularyRows()
     {
         using var file = new Gguf(ModelPath);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         var all = LayerPlan.Create(config.Depth);
         var cpu = new CpuOptions();
         Assert.Equal(17982447616L, config.WeightBytes(file, all, cpu));
         Assert.Equal(16307453952L, config.ExpertBytes(file, all, cpu));
-        using var model = new DenseModel(file, new LayerPlan([0], null), cpu);
+        using var model = new TransformerModel(file, new LayerPlan([0], null), cpu);
         Assert.True(model.SupportsChat);
         Assert.False(model.SupportsThinking);
         Assert.Equal([32, 0], model.Tokenizer.Encode("A!"));
 
         // Reference computed independently using NumPy and the GGUF rows
-        // listed in docs/moe.md. The output head is applied after layer 0.
+        // listed in docs/architecture/moe.md. The output head is applied after layer 0.
         int[][] ids = [[106, 50, 48, 49, 47, 58, 4, 22], [45, 22, 114, 47, 65, 98, 102, 108]];
         float[][] weights = [
             [0.25196809f, 0.15658715f, 0.11598285f, 0.10894212f, 0.10061684f, 0.09491153f, 0.08623035f, 0.08476102f],

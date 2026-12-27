@@ -14,7 +14,7 @@ public sealed class PlacementTests : IDisposable
     {
         MoeFixture.Write(Model, layers: new([12, 14]));
         using var file = new Gguf(Model);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         var trace = RoutingTrace.Create(file, config, LayerPlan.Create(2));
         var cpu = new CpuOptions();
         var profile = new ExpertCosts(1, trace.RouterDigest, trace.TopK, cpu.ToString(), "test", 0,
@@ -56,7 +56,7 @@ public sealed class PlacementTests : IDisposable
         Assert.Null(options.Cuda);
         Benchmark.Run(Model, options);
         using var file = new Gguf(Model);
-        var identity = RoutingTrace.Create(file, new DenseConfig(file), LayerPlan.Create(1));
+        var identity = RoutingTrace.Create(file, new ModelConfig(file), LayerPlan.Create(1));
         var trace = identity.Load(Routes);
         Assert.Equal([12L, 8, 4], trace.Counts.Single());
         Assert.Equal(24, trace.Selections);
@@ -82,7 +82,7 @@ public sealed class PlacementTests : IDisposable
             "--save-routes", Routes, "--max-tokens", "3", "--runs", "1"]);
         Benchmark.Run(Model, decode);
         using var file = new Gguf(Model);
-        var trace = RoutingTrace.Create(file, new DenseConfig(file), LayerPlan.Create(1)).Load(Routes);
+        var trace = RoutingTrace.Create(file, new ModelConfig(file), LayerPlan.Create(1)).Load(Routes);
         Assert.Equal(4, trace.Selections);
     }
 
@@ -96,7 +96,7 @@ public sealed class PlacementTests : IDisposable
         Benchmark.Run(Model, Options.Parse(["bench", Model, "--save-routes", Routes, "--tasks", tasks,
             "--effort", "none", "--report", report, "--max-tokens", "1"]));
         using var file = new Gguf(Model);
-        var trace = RoutingTrace.Create(file, new DenseConfig(file), LayerPlan.Create(1)).Load(Routes);
+        var trace = RoutingTrace.Create(file, new ModelConfig(file), LayerPlan.Create(1)).Load(Routes);
         using var json = JsonDocument.Parse(File.ReadAllText(report));
         var attempt = json.RootElement.GetProperty("modes")[0].GetProperty("attempts")[0];
         Assert.Equal(2 * attempt.GetProperty("prompt").GetInt32(), trace.Selections);
@@ -108,7 +108,7 @@ public sealed class PlacementTests : IDisposable
     {
         MoeFixture.Write(Model);
         using var file = new Gguf(Model);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         var identity = RoutingTrace.Create(file, config, LayerPlan.Create(1));
         var trace = identity with { Counts = [[2, 2, 0]] };
         foreach (var bad in new[]
@@ -158,7 +158,7 @@ public sealed class PlacementTests : IDisposable
     {
         MoeFixture.Write(Model);
         using var file = new Gguf(Model);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         var plan = LayerPlan.Create(1);
         var trace = RoutingTrace.Create(file, config, plan) with { Counts = [[2, 1, 3]] };
         var test = trace with { Counts = [[3, 3, 0]] };

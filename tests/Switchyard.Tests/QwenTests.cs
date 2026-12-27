@@ -22,7 +22,7 @@ public class QwenTests
     public void WorkflowScoresBothTurnsAndChargesRepeatedPromptWork()
     {
         using var file = new Gguf(ModelPath);
-        using var model = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        using var model = new TransformerModel(file, cpu: new CpuOptions(quantize: true));
         var task = new AnswerBenchmark.Case("Reply with OK.", "OK.",
             FollowUps: [new("Reply with OK.", "OK.")]);
         var result = AnswerBenchmark.Measure(model, task, new Reasoning(false), 16,
@@ -40,8 +40,8 @@ public class QwenTests
         using var file = new Gguf(ModelPath);
         foreach (var half in new[] { false, true })
         {
-            using var serial = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 1));
-            using var batched = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 5));
+            using var serial = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 1));
+            using var batched = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 5));
             var cache = batched.CreatePromptCache(32);
             const string initial = "Once upon a time in a quiet village";
             Compare(initial, 0);
@@ -72,7 +72,7 @@ public class QwenTests
     public void RejectedSpeculationCannotLeakTentativeKvIntoLaterTokens()
     {
         using var file = new Gguf(ModelPath);
-        using var model = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: true));
+        using var model = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: true));
         var baseline = model.CreateSession("Once upon a time", 16);
         var target = model.CreateSession("Once upon a time", 16);
         baseline.Prefill(default);
@@ -99,7 +99,7 @@ public class QwenTests
     public void ByteLevelBpeMatchesPublishedTokenizer()
     {
         using var file = new Gguf(ModelPath);
-        QwenTurn.RequireTemplate(file);
+        file.Text.RequireChat();
         var tokenizer = new QwenTokenizer(file);
         // IDs from the official tokenizer.json with Hugging Face tokenizers.
         Check("Once upon a time", [12522, 5193, 264, 882]);
@@ -113,8 +113,8 @@ public class QwenTests
         Check("<think>\n</think>", [151667, 198, 151668]);
         // Input contains the user turn terminator. Output decoding suppresses it.
         int[] prefix = [151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198];
-        Assert.Equal(prefix, tokenizer.Encode(QwenTurn.Render("Hello", true)));
-        Assert.Equal([.. prefix, 151667, 271, 151668, 271], tokenizer.Encode(QwenTurn.Render("Hello", false)));
+        Assert.Equal(prefix, tokenizer.Encode(QwenChat.Render("Hello", true)));
+        Assert.Equal([.. prefix, 151667, 271, 151668, 271], tokenizer.Encode(QwenChat.Render("Hello", false)));
         Assert.Empty(tokenizer.CreateDecoder().Append(151645, true));
         Assert.True(tokenizer.IsEnd(151645));
         Assert.True(tokenizer.IsEnd(151643));
@@ -134,7 +134,7 @@ public class QwenTests
     public async Task ChatHistoryAndSamplingMatchAcrossLocalJsonAndSse()
     {
         using var file = new Gguf(ModelPath);
-        using var model = new DenseModel(file);
+        using var model = new TransformerModel(file);
         await using var app = Service.Create(model, "chat", 0, monitor: false, promptCacheTokens: 256);
         await app.StartAsync();
         var uri = new Uri(app.Urls.Single());
@@ -211,7 +211,7 @@ public class QwenTests
     public void StopsInsideThinkingDoNotLeakOrEndTheTurn()
     {
         using var file = new Gguf(ModelPath);
-        using var model = new DenseModel(file);
+        using var model = new TransformerModel(file);
         var session = model.CreateChat([new("user", "What is 17 times 23?")], new Reasoning(true),
             new SamplingOptions(Temperature: 0), 4, ["<think>", "\n"]);
         session.Prefill(default);
@@ -226,7 +226,7 @@ public class QwenTests
     public void GreedyTokensAndReferenceLogits()
     {
         using var file = new Gguf(ModelPath);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         Assert.Equal((28, 1024, 2048, 1024, 128),
             (config.Depth, config.Width, config.QueryWidth, config.KvWidth, config.HeadWidth));
         Assert.False(file.HasTensor("output.weight"));
@@ -235,7 +235,7 @@ public class QwenTests
         Assert.Equal(2384199680L, config.WeightBytes(file, plan, new CpuOptions(packed: false)));
         Assert.Equal(633495552L, config.WeightBytes(file, LayerPlan.Create(config.Depth, loop: "1-2"), new CpuOptions()));
         Assert.True(config.WeightBytes(file, LayerPlan.Create(config.Depth, skip: "1"), new CpuOptions()) < 633495552L);
-        using var model = new DenseModel(file);
+        using var model = new TransformerModel(file);
 
         // Greedy continuation cross-checked with llama.cpp a730967. The selected logits
         // are from an independent full-prefix NumPy forward pass on the same GGUF.
@@ -267,8 +267,8 @@ public class QwenTests
     public void QuantizedActivationAccuracyOnFixedPrefixes()
     {
         using var file = new Gguf(ModelPath);
-        using var reference = new DenseModel(file);
-        using var quantized = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        using var reference = new TransformerModel(file);
+        using var quantized = new TransformerModel(file, cpu: new CpuOptions(quantize: true));
         string[] prompts = ["Once upon a time", "Hello 🌍\n你好", "The capital of France is",
             "def fib(n):\n    return", "What is 2 + 2?", "Once upon a time, there were"];
         foreach (var text in prompts)
@@ -284,7 +284,7 @@ public class QwenTests
             Assert.InRange(distance / 2, 0, 0.10);
         }
 
-        static double[] Probabilities(DenseModel model, string prompt, out int winner)
+        static double[] Probabilities(TransformerModel model, string prompt, out int winner)
         {
             var session = model.CreateSession(prompt, 1);
             session.Prefill(default);
@@ -304,9 +304,9 @@ public class QwenTests
     public void HalfCachePreservesFixedPrefixesAndParallelHeadOrder()
     {
         using var file = new Gguf(ModelPath);
-        using var reference = new DenseModel(file);
-        using var half = new DenseModel(file, cpu: new CpuOptions(halfCache: true));
-        using var serial = new DenseModel(file, cpu: new CpuOptions(threads: 1, halfCache: true));
+        using var reference = new TransformerModel(file);
+        using var half = new TransformerModel(file, cpu: new CpuOptions(halfCache: true));
+        using var serial = new TransformerModel(file, cpu: new CpuOptions(threads: 1, halfCache: true));
         foreach (var text in new[] { "Once upon a time", "Hello 🌍\n你好",
             "The capital of France is", "def fib(n):\n    return", "What is 2 + 2?" })
         {
@@ -339,8 +339,8 @@ public class QwenTests
         {
             using var file = new Gguf(ModelPath);
             var options = new CpuOptions(quantize: quantized, halfCache: true);
-            using var cpu = new DenseModel(file, cpu: options);
-            using var gpu = new DenseModel(file, cpu: options, metalOutput: true);
+            using var cpu = new TransformerModel(file, cpu: options);
+            using var gpu = new TransformerModel(file, cpu: options, metalOutput: true);
             var a = cpu.CreateSession("Once upon a time", 8);
             var b = gpu.CreateSession("Once upon a time", 8);
             a.Prefill(default);

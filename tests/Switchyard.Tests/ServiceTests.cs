@@ -9,7 +9,7 @@ namespace Switchyard.Tests;
 public sealed class ServiceTests : IAsyncLifetime
 {
     private const string Endpoint = "v1/chat/completions";
-    private readonly DenseModel model = TestModel.Load();
+    private readonly TransformerModel model = TestModel.Load();
     private readonly WebApplication app;
     private readonly HttpClient client = new();
 

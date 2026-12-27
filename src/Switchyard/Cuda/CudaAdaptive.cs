@@ -2,7 +2,7 @@ using static Switchyard.CudaDriver;
 
 namespace Switchyard;
 
-internal sealed partial class DenseModel
+internal sealed partial class TransformerModel
 {
     private AdaptivePlacement? adaptive;
     private static long ExpertSize(Expert e) => CudaBackend.AlignedBytes(e.Gate) +
@@ -19,7 +19,7 @@ internal sealed partial class DenseModel
         private RoutingTrace? history = options.Calibration;
         public AdaptiveRouting Begin() => new(layerIds, expertCount, history);
 
-        public void Update(DenseModel model, RoutingTrace trace)
+        public void Update(TransformerModel model, RoutingTrace trace)
         {
             var gpu = model.Cuda!;
             using var scope = gpu.Enter();

@@ -4,7 +4,7 @@ namespace Switchyard;
 // Actual device availability and workspace reservation can lower that cap.
 internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, (int LayerIndex, int ExpertId)[] Resident)
 {
-    public static CudaPlacementPreview Create(Gguf file, DenseConfig config, LayerPlan plan, CpuOptions cpu,
+    public static CudaPlacementPreview Create(Gguf file, ModelConfig config, LayerPlan plan, CpuOptions cpu,
         CudaOptions options)
     {
         var cap = options.WeightLimit ?? throw new ArgumentException("Set --cuda-mib to simulate CUDA residency.");
@@ -19,40 +19,36 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
         }
 
         static long Align(long size) => checked(size + 255) & ~255L;
-        long Matrix(string name, int width, int height) => Align(file.StorageBytes(name, cpu.Packed, width, height));
-        long Expert(Gguf source, string name, int width, int height) =>
-            Align(source.StorageBytes(name, cpu.Packed, width, height, config.ExpertCount) / config.ExpertCount);
+        long Matrix(MatrixSpec spec) => Align(spec.Bytes(file, cpu.Packed));
 
         var hasAttention = false;
         var expertBytes = new long[plan.Layers.Length];
         checked
         {
-            var output = file.HasTensor("output.weight") ? "output.weight" : "token_embd.weight";
-            Reserve(Matrix(output, config.Width, file.Get<string[]>("tokenizer.ggml.tokens").Length));
+            Reserve(Matrix(config.Output));
             for (var i = 0; i < plan.Layers.Length; i++)
             {
-                var prefix = $"blk.{plan.Layers[i]}.";
-                var qkv = Reserve(Matrix(prefix + "attn_q.weight", config.Width, config.QueryWidth) +
-                    Matrix(prefix + "attn_k.weight", config.Width, config.KvWidth) +
-                    Matrix(prefix + "attn_v.weight", config.Width, config.KvWidth));
-                var projection = Reserve(Matrix(prefix + "attn_output.weight", config.QueryWidth, config.Width));
+                var id = plan.Layers[i];
+                var layer = config.Layer(id);
+                var qkv = Reserve(Matrix(layer.Query) + Matrix(layer.Key) + Matrix(layer.Value));
+                var projection = Reserve(Matrix(layer.Output));
                 if (options.KvTokens > 0 && qkv && projection)
                 {
-                    bool Packed(string name) => cpu.Packed && file.TensorType(prefix + name + ".weight") != 0;
-                    hasAttention |= !cpu.Quantize || Packed("attn_q") == Packed("attn_k") && Packed("attn_q") == Packed("attn_v");
+                    var packed = layer.Query.IsPacked(file, cpu);
+                    hasAttention |= !cpu.Quantize || packed == layer.Key.IsPacked(file, cpu) &&
+                        packed == layer.Value.IsPacked(file, cpu);
                 }
-                if (config.ExpertCount == 0)
+                var ff = layer.FeedForward;
+                if (layer.Router == null)
                 {
-                    Reserve(Matrix(prefix + "ffn_gate.weight", config.Width, config.Hidden) +
-                        Matrix(prefix + "ffn_up.weight", config.Width, config.Hidden));
-                    Reserve(Matrix(prefix + "ffn_down.weight", config.Hidden, config.Width));
+                    Reserve(Matrix(ff.Gate) + Matrix(ff.Up));
+                    Reserve(Matrix(ff.Down));
                 }
                 else
                 {
-                    var source = file.ExpertSource(plan.Layers[i]);
-                    expertBytes[i] = Expert(source, prefix + "ffn_gate_exps.weight", config.Width, config.Hidden) +
-                        Expert(source, prefix + "ffn_up_exps.weight", config.Width, config.Hidden) +
-                        Expert(source, prefix + "ffn_down_exps.weight", config.Hidden, config.Width);
+                    var source = file.ExpertSource(id);
+                    long Expert(MatrixSpec spec) => Align(spec.Bytes(source, cpu.Packed) / spec.Experts);
+                    expertBytes[i] = Expert(ff.Gate) + Expert(ff.Up) + Expert(ff.Down);
                 }
             }
         }
@@ -70,7 +66,7 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
 
     public long Covered(RoutingTrace trace) => Resident.Sum(pair => trace.Counts[pair.LayerIndex][pair.ExpertId]);
 
-    public void Print(DenseConfig config, LayerPlan plan, RoutingTrace? calibration, RoutingTrace? evaluation)
+    public void Print(ModelConfig config, LayerPlan plan, RoutingTrace? calibration, RoutingTrace? evaluation)
     {
         Console.WriteLine($"At cap        {SharedBytes / 1048576.0:F2} MiB shared · {ExpertBytes / 1048576.0:F2} MiB experts · before available-memory limits");
         if (SharedBytes + ExpertBytes == 0)

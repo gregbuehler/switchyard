@@ -47,12 +47,12 @@ public class AnswerTests
         {
             MoeFixture.Write(path);
             using var file = new Gguf(path);
-            using var model = new DenseModel(file, cpu: new CpuOptions(threads: 1));
-            var tokenizer = (QwenTokenizer)model.Tokenizer;
+            using var model = new TransformerModel(file, cpu: new CpuOptions(threads: 1));
+            var tokenizer = model.Tokenizer;
             int[] Allowed(string format, string prefix)
             {
                 var logits = new float[tokenizer.Count];
-                tokenizer.MaskFormat(logits, format, prefix.Length, prefix.LastOrDefault());
+                tokenizer.Numbers!.MaskFormat(logits, format, prefix.Length, prefix.LastOrDefault());
                 return Enumerable.Range(0, logits.Length).Where(i => float.IsFinite(logits[i])).ToArray();
             }
             Assert.Equal("-0123456789".Select(c => (int)c), Allowed("integer", ""));
@@ -124,12 +124,12 @@ public class AnswerTests
     public void ThinkingEnablesChatAndCanBeUsedRemotely()
     {
         Assert.Null(Options.Parse(["run"]).Thinking);
-        Assert.Equal(24, DenseModel.DefaultLimit);
+        Assert.Equal(24, TransformerModel.DefaultLimit);
         Assert.False(Options.Parse(["run", "--thinking", "off"]).Thinking);
         var enabled = Options.Parse(["run", "--thinking", "on"]);
         Assert.True(enabled.Thinking);
         Assert.Null(enabled.Limit);
-        Assert.Equal(256, DenseModel.ChatLimit);
+        Assert.Equal(256, TransformerModel.ChatLimit);
         Assert.Equal(18, Options.Parse(["bench", "--tasks", "file", "--max-tokens", "18"]).Limit);
         Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--thinking", "auto"]));
         Assert.True(Options.Parse(["run", "--remote", "cpu", "--thinking", "off"]).Chat);
@@ -142,8 +142,8 @@ public class AnswerTests
     public void RenderOneUserTurnWithoutChangingPromptWhitespace()
     {
         const string prefix = "<|im_start|>user\n  hello\n<|im_end|>\n<|im_start|>assistant\n";
-        Assert.Equal(prefix, QwenTurn.Render("  hello\n", true));
-        Assert.Equal(prefix + "<think>\n\n</think>\n\n", QwenTurn.Render("  hello\n", false));
+        Assert.Equal(prefix, QwenChat.Render("  hello\n", true));
+        Assert.Equal(prefix + "<think>\n\n</think>\n\n", QwenChat.Render("  hello\n", false));
     }
 
     [Fact]
@@ -155,11 +155,11 @@ public class AnswerTests
         ];
         Assert.Equal("<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nMy ticket is 42.<|im_end|>\n" +
             "<|im_start|>assistant\nOK<|im_end|>\n<|im_start|>user\n Which ticket? <|im_end|>\n<|im_start|>assistant\n",
-            QwenTurn.Render(history, true));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render(history[..3], true));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render(history[2..], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([history[1], history[3]], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render("<|im_start|>assistant", false));
+            QwenChat.Render(history, true));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render(history[..3], true));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render(history[2..], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([history[1], history[3]], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render("<|im_start|>assistant", false));
     }
 
     [Fact]

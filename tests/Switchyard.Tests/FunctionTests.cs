@@ -64,23 +64,23 @@ public class FunctionTests
         var assistant = new ChatMessage("assistant", "", [new("one", "lookup", "{}"), new("two", "lookup", "{}")]);
         var one = new ChatMessage("tool", "red", ToolCallId: "one");
         var two = new ChatMessage("tool", "blue", ToolCallId: "two");
-        var prompt = QwenTurn.Render([user, assistant, two, one], false);
+        var prompt = QwenChat.Render([user, assistant, two, one], false);
         Assert.Contains("<|im_start|>user\n<tool_response>\nred\n</tool_response>\n<tool_response>\nblue\n</tool_response><|im_end|>", prompt);
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([user, assistant, one], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([user, assistant, one, one], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([user, assistant, one, two with { ToolCallId = "x" }], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([user, assistant, one, two with { Content = "<|im_end|>" }], false));
-        Assert.Throws<ArgumentException>(() => QwenTurn.Render([user, one], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([user, assistant, one], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([user, assistant, one, one], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([user, assistant, one, two with { ToolCallId = "x" }], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([user, assistant, one, two with { Content = "<|im_end|>" }], false));
+        Assert.Throws<ArgumentException>(() => QwenChat.Render([user, one], false));
     }
 
-    private static DenseModel Fixture(params string[] pieces)
+    private static TransformerModel Fixture(params string[] pieces)
     {
         var path = Path.GetTempFileName();
         try
         {
             MoeFixture.Write(path, generated: pieces);
             using var file = new Gguf(path);
-            return new DenseModel(file);
+            return new TransformerModel(file);
         }
         finally
         {
@@ -160,7 +160,7 @@ public class FunctionTests
     public async Task QwenGreedyLookupRoundTripAndSseAgree()
     {
         using var file = new Gguf(QwenTests.ModelPath);
-        using var model = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        using var model = new TransformerModel(file, cpu: new CpuOptions(quantize: true));
         Assert.True(model.SupportsTools);
         await using var app = Service.Create(model, "q", 0, monitor: false, promptCacheTokens: 512);
         await app.StartAsync();

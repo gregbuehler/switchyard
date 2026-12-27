@@ -48,14 +48,15 @@ internal sealed record ExpertCosts(int Version, string RouterDigest, int TopK, s
         return trace.Layers.Select(id =>
         {
             var source = file.ExpertSource(id);
-            uint Type(string part) => source.TensorType($"blk.{id}.ffn_{part}_exps.weight");
-            return savings.TryGetValue((Type("gate"), Type("up"), Type("down")), out var value)
+            var ff = source.Config.Layer(id).FeedForward;
+            uint Type(MatrixSpec spec) => source.TensorType(spec.Name);
+            return savings.TryGetValue((Type(ff.Gate), Type(ff.Up), Type(ff.Down)), out var value)
                 ? value : throw new InvalidDataException($"Missing measured format for layer {id}.");
         }).ToArray();
     }
 }
 
-internal sealed partial class DenseModel
+internal sealed partial class TransformerModel
 {
     public void MeasureExpertCosts(RoutingTrace trace, int ordinal, string path, BenchmarkMonitor? monitor)
     {

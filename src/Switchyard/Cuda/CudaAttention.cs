@@ -2,7 +2,7 @@ using static Switchyard.CudaDriver;
 
 namespace Switchyard;
 
-internal sealed partial class DenseModel
+internal sealed partial class TransformerModel
 {
     private bool CanOffload(Layer layer) =>
         layer.Query.Device != null && layer.Key.Device != null && layer.Value.Device != null &&
@@ -65,13 +65,14 @@ internal sealed unsafe partial class CudaBackend
     public int KvTokens { get; private set; }
     public long KvBytes { get; private set; }
 
-    public static long KvReservation(CudaOptions options, DenseConfig config, LayerPlan plan, CpuOptions cpu)
+    public static long KvReservation(CudaOptions options, ModelConfig config, LayerPlan plan, CpuOptions cpu)
     {
         if (options.KvTokens == 0)
             return 0;
-        if (options.KvTokens < 0 || options.KvTokens > config.Context || !config.IsQwen3 ||
+        if (options.KvTokens < 0 || options.KvTokens > config.Context || config.Architecture.Attention is not
+            { Rotary: RotaryLayout.SplitHalf, NormalizeHeads: true } ||
             config.HeadWidth > 256 || cpu.HalfCache || plan.Repeat != null)
-            throw new ArgumentException("CUDA KV needs Qwen FP32 KV, head width up to 256, no loops and a window within context.");
+            throw new ArgumentException("CUDA KV needs split-half RoPE, normalized query/key heads, FP32 KV, head width up to 256, no loops and a window within context.");
         var bytes = checked(KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, false) * options.KvTokens);
         if (options.WeightLimit is long cap && bytes >= cap)
             throw new ArgumentException("CUDA KV leaves no budget for weights.");

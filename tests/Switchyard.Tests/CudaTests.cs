@@ -19,7 +19,7 @@ public class CudaTests
         {
             MoeFixture.Write(path);
             using var file = new Gguf(path);
-            var config = new DenseConfig(file);
+            var config = new ModelConfig(file);
             var plan = LayerPlan.Create(config.Depth);
             var cpu = new CpuOptions();
             long Reserve(int tokens, long cap) => CudaBackend.KvReservation(new(WeightLimit: cap, KvTokens: tokens), config, plan, cpu);
@@ -48,8 +48,8 @@ public class CudaTests
                 MoeFixture.Write(path, width: d, expertWidth: d, attention: true);
                 using var file = new Gguf(path);
                 var options = new CpuOptions(threads: 1, quantize: false);
-                using var host = new DenseModel(file, cpu: options, cuda: new CudaOptions());
-                using var gpu = new DenseModel(file, cpu: options, cuda: new CudaOptions(KvTokens: 135));
+                using var host = new TransformerModel(file, cpu: options, cuda: new CudaOptions());
+                using var gpu = new TransformerModel(file, cpu: options, cuda: new CudaOptions(KvTokens: 135));
                 var cache = gpu.CreatePromptCache(256);
                 Assert.Equal(135 * gpu.KvBytesPerToken, gpu.Cuda!.Stats.KvBytes);
                 var prefix = string.Concat(Enumerable.Repeat("ABC", 44));
@@ -63,7 +63,7 @@ public class CudaTests
                 }
                 Assert.Equal(138, gpu.Cuda.Stats.AttentionTokens);
 
-                (DenseModel.Session Host, DenseModel.Session Device) Start(string input)
+                (TransformerModel.Session Host, TransformerModel.Session Device) Start(string input)
                 {
                     var x = host.CreateSession(input, 7);
                     var y = gpu.CreateSession(input, 7);
@@ -71,7 +71,7 @@ public class CudaTests
                     y.Prefill(default, cache);
                     return (x, y);
                 }
-                static void Step(DenseModel.Session x, DenseModel.Session y)
+                static void Step(TransformerModel.Session x, TransformerModel.Session y)
                 {
                     Assert.Equal(x.Decode(default), y.Decode(default));
                     for (var j = 0; j < y.LastLogits.Length; j++)
@@ -104,8 +104,8 @@ public class CudaTests
                 MoeFixture.Write(path, floatProjection: mixed);
                 using var file = new Gguf(path);
                 var options = new CpuOptions(threads: 1, quantize: true);
-                using var cpu = new DenseModel(file, cpu: options);
-                using var gpu = new DenseModel(file, cpu: options, cuda: new CudaOptions(Graphs: true));
+                using var cpu = new TransformerModel(file, cpu: options);
+                using var gpu = new TransformerModel(file, cpu: options, cuda: new CudaOptions(Graphs: true));
                 gpu.Cuda!.Profiling = true;
                 foreach (var input in new[] { "ABACABCCCABAA", "CABCBA" })
                 {
@@ -260,11 +260,11 @@ public class CudaTests
             MoeFixture.Write(path, active: 1, layers: new([12, 14]));
             using var file = new Gguf(path);
             var cpu = new CpuOptions(threads: 1, quantize: true);
-            var config = new DenseConfig(file);
+            var config = new ModelConfig(file);
             var plan = LayerPlan.Create(config.Depth);
             var preview = CudaPlacementPreview.Create(file, config, plan, cpu, new(WeightLimit: long.MaxValue));
             var cap = preview.SharedBytes + preview.ExpertBytes / 3;
-            using var model = new DenseModel(file, cpu: cpu, cuda: new(WeightLimit: cap));
+            using var model = new TransformerModel(file, cpu: cpu, cuda: new(WeightLimit: cap));
             var trace = RoutingTrace.Create(file, config, plan);
             model.MeasureExpertCosts(trace, 0, output, null);
             var profile = ExpertCosts.Load(output);
@@ -301,13 +301,13 @@ public class CudaTests
             using var mixed = new Gguf(basePath, map);
             using var file = new Gguf(control);
             var cpu = new CpuOptions(threads: 1, quantize: true);
-            var config = new DenseConfig(mixed);
+            var config = new ModelConfig(mixed);
             var plan = LayerPlan.Create(config.Depth);
             var all = CudaPlacementPreview.Create(mixed, config, plan, cpu, new(WeightLimit: long.MaxValue));
             var cap = new CudaOptions(WeightLimit: all.SharedBytes + 300 * 1024, Graphs: true);
             var preview = CudaPlacementPreview.Create(mixed, config, plan, cpu, cap);
-            using var expected = new DenseModel(file, cpu: cpu, cuda: cap);
-            using var actual = new DenseModel(mixed, cpu: cpu, cuda: cap);
+            using var expected = new TransformerModel(file, cpu: cpu, cuda: cap);
+            using var actual = new TransformerModel(mixed, cpu: cpu, cuda: cap);
             Assert.Equal(2, actual.Cuda!.Stats.Experts);
             Assert.Equal(preview.SharedBytes + preview.ExpertBytes, actual.Cuda.WeightBytes);
             var a = expected.CreateSession("ABCAA", 5);
@@ -332,7 +332,7 @@ public class CudaTests
         {
             MoeFixture.Write(path, active: 1);
             using var file = new Gguf(path);
-            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+            using var model = new TransformerModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
                 Placement: CudaPlacement.Adaptive, Graphs: true));
             var gpu = model.Cuda!;
             var bytes = gpu.WeightBytes;
@@ -365,9 +365,9 @@ public class CudaTests
         {
             MoeFixture.Write(path, active: 1);
             using var file = new Gguf(path);
-            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+            using var model = new TransformerModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
                 Placement: CudaPlacement.Prefetch, Graphs: true));
-            using var reference = new DenseModel(file);
+            using var reference = new TransformerModel(file);
             var gpu = model.Cuda!;
             var swaps = 0;
             foreach (var prompt in new[] { "CC", "BB", "AA", "CC" })
@@ -411,7 +411,7 @@ public class CudaTests
         {
             MoeFixture.Write(path, active: 1);
             using var file = new Gguf(path);
-            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+            using var model = new TransformerModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
                 Placement: placement, Graphs: true));
             var gpu = model.Cuda!;
             Assert.Equal(1, gpu.Stats.Experts);

@@ -1,10 +1,10 @@
 namespace Switchyard;
 
-internal sealed partial class DenseModel
+internal sealed partial class TransformerModel
 {
     public CudaBackend? Cuda { get; }
 
-    private CudaBackend LoadCuda(CudaOptions options, DenseConfig config, LayerPlan plan)
+    private CudaBackend LoadCuda(CudaOptions options, ModelConfig config, LayerPlan plan)
     {
         // Sparse batches use one tile per four assignments to the same
         // expert, at worst one per assignment. Allow distinct float and

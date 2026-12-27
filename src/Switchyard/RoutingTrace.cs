@@ -30,7 +30,7 @@ internal sealed record RoutingTrace(int Version, string RouterDigest, int[] Laye
             checked { row[choice.Id]++; }
     }
 
-    public static RoutingTrace Create(Gguf file, DenseConfig config, LayerPlan plan)
+    public static RoutingTrace Create(Gguf file, ModelConfig config, LayerPlan plan)
     {
         if (config.ExpertCount == 0)
             throw new ArgumentException("Routing traces require an MoE model.");
@@ -42,7 +42,7 @@ internal sealed record RoutingTrace(int Version, string RouterDigest, int[] Laye
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         digest.AppendData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            architecture = file.Get<string>("general.architecture"),
+            architecture = config.Architecture.Id,
             config.Depth,
             config.Width,
             config.Hidden,
@@ -52,7 +52,8 @@ internal sealed record RoutingTrace(int Version, string RouterDigest, int[] Laye
         }));
         foreach (var id in plan.Layers)
         {
-            var router = file.ReadTensor($"blk.{id}.ffn_gate_inp.weight", config.Width, config.ExpertCount);
+            var spec = config.Layer(id).Router!.Value;
+            var router = file.ReadTensor(spec.Name, spec.Columns, spec.Rows);
             digest.AppendData(MemoryMarshal.AsBytes(router.AsSpan()));
         }
         return new RoutingTrace(1, Convert.ToHexString(digest.GetHashAndReset()), plan.Layers,
@@ -113,7 +114,7 @@ internal sealed record RoutingTrace(int Version, string RouterDigest, int[] Laye
 
     // Resolve against the actual model before loading all weights or touching CUDA.
     public static (CudaOptions? Cuda, RoutingTrace? Capture, RoutingTrace? Evaluation) Configure(
-        Options options, Gguf file, DenseConfig config, LayerPlan plan)
+        Options options, Gguf file, ModelConfig config, LayerPlan plan)
     {
         var cuda = options.Cuda;
         if (config.ExpertCount == 0 && cuda != null && cuda.Placement != CudaPlacement.RoundRobin)

@@ -31,7 +31,7 @@ public sealed class MoeTests : IDisposable
         MoeFixture.Write(path, active: active, expertWidth: width);
         using var file = new Gguf(path);
         Assert.Throws<InvalidDataException>(() =>
-            new DenseConfig(file).WeightBytes(file, LayerPlan.Create(1), new CpuOptions()));
+            new ModelConfig(file).WeightBytes(file, LayerPlan.Create(1), new CpuOptions()));
     }
 
     [Theory]
@@ -43,13 +43,13 @@ public sealed class MoeTests : IDisposable
     {
         MoeFixture.Write(path, packed);
         using var file = new Gguf(path);
-        var config = new DenseConfig(file);
+        var config = new ModelConfig(file);
         Assert.Equal((3, 2, 32), (config.ExpertCount, config.ExpertsUsed, config.Hidden));
         var cpu = new CpuOptions(packed: keepPacked, quantize: quantize, batchSize: 7);
         var plan = LayerPlan.Create(1);
         Assert.Equal(9L * 32 * (keepPacked ? 34 : 128), config.ExpertBytes(file, plan, cpu));
-        using var model = new DenseModel(file, cpu: cpu);
-        using var serial = new DenseModel(file, cpu: new CpuOptions(packed: keepPacked, quantize: quantize, batchSize: 1));
+        using var model = new TransformerModel(file, cpu: cpu);
+        using var serial = new TransformerModel(file, cpu: new CpuOptions(packed: keepPacked, quantize: quantize, batchSize: 1));
         var routes = new List<ExpertChoice[]>();
         model.OnRoute = (layer, position, choices) =>
         {
@@ -107,8 +107,8 @@ public sealed class MoeTests : IDisposable
     {
         MoeFixture.Write(path);
         using var file = new Gguf(path);
-        QwenTurn.RequireTemplate(file);
-        using var model = new DenseModel(file);
+        file.Text.RequireChat();
+        using var model = new TransformerModel(file);
         Assert.True(model.SupportsChat);
         Assert.False(model.SupportsThinking);
         ChatMessage[] messages = [new("user", "A")];

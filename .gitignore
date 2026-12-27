@@ -1,4 +1,18 @@
+# .NET builds and editor state
 bin/
 obj/
-models/
+.vs/
+*.user
+*.suo
+TestResults/
 .DS_Store
+
+# Local models, downloads, profiles and credentials
+/models/
+*.gguf
+*.gguf.part
+*.safetensors
+*.routes.json
+.env
+.env.*
+!.env.example

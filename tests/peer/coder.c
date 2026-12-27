@@ -1,5 +1,5 @@
 // Offline reference generator for Qwen3-Coder Q4_K_M, linked only by hand
-// against llama.cpp b13729 (CPU). See docs/correctness.md for reproduction.
+// against llama.cpp b13729 (CPU). See docs/benchmarks/correctness.md for reproduction.
 #include "llama.h"
 #include <stdio.h>
 #include <stdlib.h>

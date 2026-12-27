@@ -68,10 +68,10 @@ static async Task<int> MainAsync(string[] args)
         return 0;
     }
 
-    var name = options.Model ?? ModelLibrary.Choose(remote == null
-        ? ModelLibrary.Names()
-        : await remote.Models());
-    DenseModel? model = null;
+    var name = options.Model ?? (options.Command == "bench"
+        ? ModelLibrary.ChooseBenchmark(ModelLibrary.Names())
+        : ModelLibrary.Choose(remote == null ? ModelLibrary.Names() : await remote.Models()));
+    TransformerModel? model = null;
     if (remote == null)
     {
         var path = ModelLibrary.Resolve(name);
@@ -101,16 +101,16 @@ static async Task<int> MainAsync(string[] args)
                 Console.Error.WriteLine($"Expert map    {name} · donor layers {string.Join(", ", map.DonorLayers)}");
         }
         if (options.Chat)
-            QwenTurn.RequireTemplate(file);
+            file.Text.RequireChat();
         var cuda = options.Cuda;
         if (cuda != null && cuda.Placement != CudaPlacement.RoundRobin)
         {
-            var config = new DenseConfig(file);
+            var config = file.Config;
             cuda = RoutingTrace.Configure(options, file, config, LayerPlan.Create(config.Depth)).Cuda;
             if (showLoad)
                 Console.Error.WriteLine($"Expert placement · {CudaPlacementPlanner.Name(cuda!.Placement)}");
         }
-        model = new DenseModel(file, cpu: options.Cpu, cuda: cuda);
+        model = new TransformerModel(file, cpu: options.Cpu, cuda: cuda);
         if (showLoad && model.Cuda != null)
             Console.Error.WriteLine(model.Cuda);
         if (showLoad)

@@ -85,7 +85,7 @@ internal sealed class RollingRouting(int layers, int experts, double[]? benefitP
     }
 }
 
-internal sealed partial class DenseModel
+internal sealed partial class TransformerModel
 {
     private long[]? rollingCosts;
     private double[]? rollingBenefit;

@@ -10,10 +10,10 @@ public class PromptCacheTests
         {
             MoeFixture.Write(path, generated: ["hello", "world"], direct: true, attention: true);
             using var file = new Gguf(path);
-            using var model = new DenseModel(file, cpu: new CpuOptions(threads: 1));
+            using var model = new TransformerModel(file, cpu: new CpuOptions(threads: 1));
             var cache = model.CreatePromptCache(256, continuations: true)!;
             ChatMessage user = new("user", "A");
-            DenseModel.Session Start(int limit) => model.CreateChat([user], default, new(Temperature: 0), limit);
+            TransformerModel.Session Start(int limit) => model.CreateChat([user], default, new(Temperature: 0), limit);
             var shortTurn = Start(2);
             shortTurn.Prefill(default, cache, "a");
             shortTurn.Decode(default);

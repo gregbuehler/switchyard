@@ -72,9 +72,9 @@ internal static class CudaProbe
     {
         MoeFixture.Write(path);
         using var file = new Gguf(path);
-        using var cpu = new DenseModel(file);
+        using var cpu = new TransformerModel(file);
         const int budget = 18 * 1024;
-        using var hybrid = new DenseModel(file, cuda: new CudaOptions(WeightLimit: budget));
+        using var hybrid = new TransformerModel(file, cuda: new CudaOptions(WeightLimit: budget));
         if (hybrid.Cuda!.Stats is not { Experts: 1, WeightBytes: <= budget })
             throw new InvalidDataException("Expected one resident expert within the configured budget.");
         var a = cpu.CreateSession("ABCABC", 5);

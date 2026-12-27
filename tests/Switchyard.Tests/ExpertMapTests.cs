@@ -49,7 +49,7 @@ public sealed class ExpertMapTests : IDisposable
         using var original = new Gguf(Base);
         using var mixed = new Gguf(Base, WriteMap(ids));
         using var assembled = new Gguf(control);
-        var config = new DenseConfig(mixed);
+        var config = new ModelConfig(mixed);
         var plan = LayerPlan.Create(2);
         var cpu = new CpuOptions(threads: 1, quantize: quantize);
         var before = config.ExpertBytes(original, plan, cpu);
@@ -64,8 +64,8 @@ public sealed class ExpertMapTests : IDisposable
         Assert.Equal(CudaPlacementPreview.Create(assembled, config, plan, cpu, partial).Resident,
             CudaPlacementPreview.Create(mixed, config, plan, cpu, partial).Resident);
 
-        using var expected = new DenseModel(assembled, cpu: cpu);
-        using var actual = new DenseModel(mixed, cpu: cpu);
+        using var expected = new TransformerModel(assembled, cpu: cpu);
+        using var actual = new TransformerModel(mixed, cpu: cpu);
         var a = expected.CreateSession("ABCCBAC", 5);
         var b = actual.CreateSession("ABCCBAC", 5);
         a.Prefill(default);
@@ -107,7 +107,7 @@ public sealed class ExpertMapTests : IDisposable
 
         static float[] Evaluate(Gguf file)
         {
-            using var model = new DenseModel(file);
+            using var model = new TransformerModel(file);
             var session = model.CreateSession("ABC", 3);
             session.Prefill(default);
             session.Decode(default);
@@ -145,9 +145,9 @@ public sealed class ExpertMapTests : IDisposable
     [Fact]
     public void SelectionRequiresPositiveMarginalGainAndRanksByByte()
     {
-        DenseModel.Promotion[] trials = [new(0, 100, 0.8, 0.2), new(1, 10, 0.9, 0.1), new(2, 1, 1.5, -0.5)];
-        Assert.Equal(1, DenseModel.BestPromotion(trials)!.Layer);
-        Assert.Null(DenseModel.BestPromotion(trials[2..]));
+        TransformerModel.Promotion[] trials = [new(0, 100, 0.8, 0.2), new(1, 10, 0.9, 0.1), new(2, 1, 1.5, -0.5)];
+        Assert.Equal(1, TransformerModel.BestPromotion(trials)!.Layer);
+        Assert.Null(TransformerModel.BestPromotion(trials[2..]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["pack", "m", "--output", "file.gguf"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "m", "--select-layers", "1"]));
     }
@@ -281,16 +281,16 @@ public sealed class ExpertMapTests : IDisposable
     [Fact]
     public void StableLossAndDivergenceUseTheGivenNextToken()
     {
-        var same = DenseModel.CompareLogits([1024, 1024], [-1024, -1024], 1);
+        var same = TransformerModel.CompareLogits([1024, 1024], [-1024, -1024], 1);
         Assert.Equal(Math.Log(2), same.Loss, 10);
         Assert.Equal(0, same.Kl);
         Assert.False(same.Changed);
-        var different = DenseModel.CompareLogits([0, 0], [0, MathF.Log(3)], 0);
+        var different = TransformerModel.CompareLogits([0, 0], [0, MathF.Log(3)], 0);
         Assert.Equal(Math.Log(4), different.Loss, 6);
         Assert.Equal(0.5 * Math.Log(4.0 / 3), different.Kl, 6);
         Assert.True(different.Changed);
-        Assert.Equal(different.Loss, DenseModel.NextTokenLoss([0, MathF.Log(3)], 0), 10);
-        Assert.Throws<InvalidDataException>(() => DenseModel.NextTokenLoss([float.NaN, 1], 1));
+        Assert.Equal(different.Loss, TransformerModel.NextTokenLoss([0, MathF.Log(3)], 0), 10);
+        Assert.Throws<InvalidDataException>(() => TransformerModel.NextTokenLoss([float.NaN, 1], 1));
     }
 
     [Fact]
