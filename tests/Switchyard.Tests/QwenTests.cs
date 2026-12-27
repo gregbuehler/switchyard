@@ -1,0 +1,86 @@
+using System.Text;
+
+namespace Switchyard.Tests;
+
+public class QwenTests
+{
+    private static readonly string ModelPath = Path.GetFullPath(
+        "../../../../../models/Qwen3-0.6B-Q8_0.gguf", AppContext.BaseDirectory);
+
+    private sealed class QwenFactAttribute : FactAttribute
+    {
+        public QwenFactAttribute()
+        {
+            if (!File.Exists(ModelPath))
+                Skip = "Download the Qwen3-0.6B benchmark fixture from the README.";
+        }
+    }
+
+    [QwenFact]
+    public void ByteLevelBpeMatchesPublishedTokenizer()
+    {
+        using var file = new Gguf(ModelPath);
+        var tokenizer = new QwenTokenizer(file);
+        // IDs from the official tokenizer.json with Hugging Face tokenizers.
+        Check("Once upon a time", [12522, 5193, 264, 882]);
+        Check("Hello 🌍\n你好", [9707, 11162, 234, 235, 198, 108386]);
+        Check("I'M a test. 42\n\n", [40, 27603, 264, 1273, 13, 220, 19, 17, 271]);
+        Check("  École\t猫🐦", [220, 28024, 55645, 197, 100472, 146978]);
+        Check("def fib(n):\n    return", [750, 15801, 1445, 982, 262, 470]);
+        Check(" Say 'yes'.\n  Next  ", [24917, 364, 9693, 23569, 220, 9295, 256]);
+        Check("A𐐀b 𝟜𝟝!", [32, 123934, 238, 222, 65, 220, 56252, 253, 250, 56252, 253, 251, 0]);
+        Check("e\u0301", [963]);
+        Check("<think>\n</think>", [151667, 198, 151668]);
+        Assert.True(tokenizer.IsEnd(151645));
+        Assert.True(tokenizer.IsEnd(151643));
+
+        void Check(string text, int[] expected)
+        {
+            Assert.Equal(expected, tokenizer.Encode(text));
+            var decoder = tokenizer.CreateDecoder();
+            var result = new StringBuilder();
+            for (var i = 0; i < expected.Length; i++)
+                result.Append(decoder.Append(expected[i], i == expected.Length - 1));
+            Assert.Equal(text.Normalize(), result.ToString());
+        }
+    }
+
+    [QwenFact]
+    public void GreedyTokensAndReferenceLogits()
+    {
+        using var file = new Gguf(ModelPath);
+        var config = new DenseConfig(file);
+        Assert.Equal((28, 1024, 2048, 1024, 128),
+            (config.Depth, config.Width, config.QueryWidth, config.KvWidth, config.HeadWidth));
+        Assert.False(file.HasTensor("output.weight"));
+        var model = new DenseModel(file);
+
+        // Greedy continuation cross-checked with llama.cpp a730967. The selected logits
+        // are from an independent full-prefix NumPy forward pass on the same GGUF.
+        int[] expected = [11, 1052, 1033, 220, 18, 15, 15, 15, 1251, 304, 264, 6290,
+            13, 576, 1372, 315, 1251, 879, 525, 304, 279, 6290, 374, 220];
+        var session = model.CreateSession("Once upon a time", expected.Length);
+        session.Prefill(default);
+        foreach (var id in expected)
+        {
+            Assert.Equal(id, session.Decode(default).Id);
+            if (session.CompletionTokens == 1)
+            {
+                AssertClose(19.07898f, session.LastLogits[11]);
+                AssertClose(16.05087f, session.LastLogits[1052]);
+            }
+            if (session.CompletionTokens == 4)
+                AssertClose(18.62973f, session.LastLogits[220]);
+        }
+        Assert.Equal("length", session.FinishReason);
+
+        session = model.CreateSession("Hello 🌍\n你好", 1);
+        session.Prefill(default);
+        Assert.Equal(6313, session.Decode(default).Id);
+        AssertClose(16.24158f, session.LastLogits[6313]);
+        AssertClose(16.14677f, session.LastLogits[3837]);
+    }
+
+    private static void AssertClose(float expected, float actual) =>
+        Assert.InRange(MathF.Abs(expected - actual), 0f, 0.005f);
+}

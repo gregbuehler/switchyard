@@ -64,7 +64,7 @@ static async Task<int> MainAsync(string[] args)
     var name = options.Model ?? ModelLibrary.Choose(remote == null
         ? ModelLibrary.Names()
         : await remote.Models());
-    LlamaModel? model = null;
+    DenseModel? model = null;
     if (remote == null)
     {
         var path = ModelLibrary.Resolve(name);
@@ -80,7 +80,7 @@ static async Task<int> MainAsync(string[] args)
             Console.Error.WriteLine($"Loading {name} on CPU...");
         var timer = Stopwatch.StartNew();
         using var file = new Gguf(path);
-        model = new LlamaModel(file);
+        model = new DenseModel(file);
         if (showLoad)
             Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
     }

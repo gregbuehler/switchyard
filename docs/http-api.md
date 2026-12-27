@@ -1,6 +1,6 @@
 # HTTP API proposal
 
-**Status** — The [TinyStories host](../README.md#serve-and-observe) implements discovery and one user message as a string or text parts. It supports greedy decoding (temperature omitted or zero), both token-limit names, stops, JSON, SSE and usage. The default output limit is 24 tokens or the remaining context, whichever is smaller. Active tool requests return `400 unsupported_tools`. Multi-turn templates, sampling and the function exchange below are release goals.
+**Status** — The [CPU host](../README.md#serve-and-observe) implements discovery and one user message as a string or text parts. TinyStories and Qwen3-0.6B both use the message text as a raw prompt. The host supports greedy decoding (temperature omitted or zero), both token-limit names, stops, JSON, SSE and usage. The default output limit is 24 tokens or the remaining context, whichever is smaller. Active tool requests return `400 unsupported_tools`. Multi-turn templates, sampling and the function exchange below are release goals.
 
 An application should be able to point an OpenAI client at a Switchyard base URL ending in `/v1`, discover a served model, and chat using JSON or streaming. A model with a verified function-calling adapter can also request tools. The client owns conversation history and tool execution. Each request stands alone, including a follow-up after a tool call.
 

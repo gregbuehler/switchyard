@@ -8,7 +8,7 @@ internal sealed class Options
           switchyard inspect <model>
           switchyard run [model] [prompt] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
-          switchyard bench <model> [prompt] [--max-tokens N] [layer options]
+          switchyard bench [model] [prompt] [--max-tokens N] [layer options]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
@@ -17,6 +17,7 @@ internal sealed class Options
 
         Use a GGUF path or a name from ./models. Run without a prompt to type
         independent prompts or read stdin. Greedy decoding defaults to 24 tokens.
+        Bench defaults to Qwen3-0.6B-Q8_0 in ./models. See README for the download.
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
         Experimental layer options for plan and bench only, numbered from zero
           --skip-layers 1,3    or    --loop-layers 1-3 [--iterations 2]
@@ -50,7 +51,7 @@ internal sealed class Options
                 Command = "legacy",
                 Model = args[0],
                 Prompt = args[1],
-                Limit = args.Length == 3 ? LimitOf(args[2]) : LlamaModel.DefaultLimit
+                Limit = args.Length == 3 ? LimitOf(args[2]) : DenseModel.DefaultLimit
             };
         }
 
@@ -103,14 +104,15 @@ internal sealed class Options
             options.Remote ??= "http://127.0.0.1:8080/";
         var valid = options.Command switch
         {
-            "run" => positional.Count <= 2,
-            "bench" => positional.Count is 1 or 2,
+            "run" or "bench" => positional.Count <= 2,
             "inspect" or "serve" or "plan" => positional.Count == 1,
             _ => positional.Count == 0
         };
         if (!valid)
             throw new ArgumentException($"Unexpected number of arguments for {options.Command}.");
         options.Model = positional.ElementAtOrDefault(0);
+        if (options.Command == "bench")
+            options.Model ??= "Qwen3-0.6B-Q8_0";
         options.Prompt = positional.ElementAtOrDefault(1);
         return options;
     }

@@ -35,7 +35,7 @@ public sealed class SmokeTests
     private static void Check(string prompt, string expected, string? skip = null, string? loop = null)
     {
         using var file = new Gguf(ModelPath);
-        var model = new LlamaModel(file, LlamaModel.Plan(file, skip, loop));
+        var model = new DenseModel(file, LayerPlan.Create(new DenseConfig(file).Depth, skip, loop));
         var session = model.CreateSession(prompt);
         session.Prefill(default);
         var text = new System.Text.StringBuilder();

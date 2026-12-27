@@ -36,7 +36,9 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 ## 2. Release general chat and model-dependent functions
 
-**Chat.** Implement the [Qwen3 dimensions and tokenizer](design.md#model-support) on CPU. Use Qwen3-0.6B with `enable_thinking=false` as the first chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history, whitespace, Unicode, and special tokens. Add sampling controls and stop handling to the shared generation path. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
+**Implemented for benchmarking.** The [Qwen3 dimensions and tokenizer](design.md#model-support) run on CPU. [Reference tests](../tests/Switchyard.Tests/QwenTests.cs) cover byte-level BPE, Unicode, whitespace, special tokens, greedy generation, and selected raw logits.
+
+**Chat.** Use Qwen3-0.6B with `enable_thinking=false` as the first chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history. Add sampling controls and check the model's turn boundaries against the existing stop handling. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
 
 **Functions.** Implement tool definitions, assistant calls, and result history at the API boundary. Test each model adapter against its own template and recorded token fragments. Check split delimiters, multiline and typed arguments, malformed output, and unknown call IDs. Use a controlled generator to force error paths. Verify at least one real function-capable model end to end. The 0.6B model's template is a starting point for that check. [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)
 
@@ -115,6 +117,8 @@ Compare implementations at identical token prefixes. Feed the same next token in
 3. For a different expert or greedy token, inspect the score gap at the selection boundary and find the first divergent layer. Require exact selections on unambiguous fixtures. Investigate near ties separately.
 
 ## Benchmark protocol
+
+For the current [dense CPU baseline](qwen3-cpu.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs, using the same CPU kernels for the original, skipped, and repeated layer schedules. The longer workloads below target the later MoE implementation.
 
 Use one active sequence, the same GGUF, matching prompt token IDs, and the same context and VRAM budget. Compare CPU-only, both static splits, and a tuned [llama.cpp hybrid run](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md). Add adaptive placement only after measuring reuse on a separate calibration workload.
 

@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Switchyard;
 
-internal sealed class LlamaTokenizer
+internal sealed class LlamaTokenizer : ITokenizer
 {
     private const char Space = '▁';
     private const int NormalToken = 1;
@@ -105,7 +105,10 @@ internal sealed class LlamaTokenizer
     public bool CanFit(string text, int context) =>
         text.Length <= (long)context * Math.Max(1, longestPiece);
 
-    public sealed class TextDecoder(LlamaTokenizer tokenizer)
+    public bool IsEnd(int token) => token == Eos;
+    public ITokenDecoder CreateDecoder() => new TextDecoder(this);
+
+    private sealed class TextDecoder(LlamaTokenizer tokenizer) : ITokenDecoder
     {
         private readonly Decoder utf8 = Encoding.UTF8.GetDecoder();
 

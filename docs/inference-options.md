@@ -1,6 +1,6 @@
 # Optional inference controls
 
-**Status.** With no options, Switchyard visits every layer and decodes one token at a time. [CPU benchmarks](../README.md#try-a-layer-experiment) support `--skip-layers`, `--loop-layers` and `--iterations` on dense Llama. Expert routing, layer collapse, and speculative decoding remain proposals.
+**Status.** With no options, Switchyard visits every layer and decodes one token at a time. [CPU benchmarks](../README.md#benchmark-qwen3-06b) default to Qwen3-0.6B and support `--skip-layers`, `--loop-layers` and `--iterations` on dense Qwen3 and Llama models. Expert routing, layer collapse, and speculative decoding remain proposals.
 
 The **target** is the model whose answers the caller wants. A **draft** is a cheaper way to guess upcoming tokens. The target checks those guesses before they can affect output. Placement decides where each operation runs. Keep these three decisions independent.
 

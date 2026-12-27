@@ -2,11 +2,12 @@ using System.Numerics;
 
 namespace Switchyard;
 
-internal sealed partial class LlamaModel
+internal sealed partial class DenseModel
 {
     private sealed record Layer(
         float[] AttentionNorm, float[] Query, float[] Key, float[] Value, float[] AttentionOutput,
-        float[] FeedForwardNorm, float[] Gate, float[] Up, float[] Down);
+        float[] FeedForwardNorm, float[] Gate, float[] Up, float[] Down,
+        float[]? QueryNorm, float[]? KeyNorm);
 
     private readonly int width;
     private readonly int hiddenWidth;
@@ -14,6 +15,8 @@ internal sealed partial class LlamaModel
     private readonly int kvHeads;
     private readonly int headWidth;
     private readonly int kvWidth;
+    private readonly int queryWidth;
+    private readonly bool splitHalf;
     private readonly float epsilon;
     private readonly float[] ropeFrequencies;
     private readonly float[] embeddings;
@@ -22,41 +25,26 @@ internal sealed partial class LlamaModel
     private readonly Layer[] layers;
     private readonly LayerPlan.Loop? loop;
 
-    public static LayerPlan Plan(Gguf file, string? skip = null, string? loop = null, int? iterations = null)
+    public DenseModel(Gguf file, LayerPlan? plan = null)
     {
-        if (file.Get<string>("general.architecture") != "llama" || file.Get("llama.expert_count", 0u) != 0)
-            throw new NotSupportedException("This runner supports dense Llama models.");
-        if (file.TensorTypes.Any(t => t is not (0 or 8)))
-            throw new NotSupportedException("This runner supports F32 and Q8_0 tensors.");
-        var depth = Dimension(file, "llama.block_count");
-        if (depth > file.TensorCount)
-            throw new InvalidDataException("Layer count exceeds the GGUF tensor count.");
-        return LayerPlan.Create(depth, skip, loop, iterations);
-    }
-
-    public LlamaModel(Gguf file, LayerPlan? plan = null)
-    {
-        plan ??= Plan(file);
+        var config = new DenseConfig(file);
+        plan ??= LayerPlan.Create(config.Depth);
         loop = plan.Repeat;
-        Tokenizer = new LlamaTokenizer(file);
-        ContextLength = Dimension(file, "llama.context_length");
-        width = Dimension(file, "llama.embedding_length");
-        hiddenWidth = Dimension(file, "llama.feed_forward_length");
-        heads = Dimension(file, "llama.attention.head_count");
-        kvHeads = checked((int)file.Get("llama.attention.head_count_kv", (uint)heads));
-        headWidth = width / heads;
-        kvWidth = checked(kvHeads * headWidth);
-        epsilon = file.Get<float>("llama.attention.layer_norm_rms_epsilon");
-        var ropeBase = file.Get("llama.rope.freq_base", 10000f);
-        if (width % heads != 0 || kvHeads == 0 || heads % kvHeads != 0 ||
-            headWidth % 2 != 0 || file.Get("llama.rope.dimension_count", (uint)headWidth) != headWidth ||
-            file.Get("llama.rope.scaling.type", "none") != "none" ||
-            !float.IsFinite(epsilon) || epsilon <= 0 || !float.IsFinite(ropeBase) || ropeBase <= 0)
-            throw new NotSupportedException("Unsupported Llama attention or RoPE configuration.");
+        Tokenizer = config.IsQwen3 ? new QwenTokenizer(file) : new LlamaTokenizer(file);
+        ContextLength = config.Context;
+        width = config.Width;
+        hiddenWidth = config.Hidden;
+        heads = config.Heads;
+        kvHeads = config.KvHeads;
+        headWidth = config.HeadWidth;
+        kvWidth = config.KvWidth;
+        queryWidth = config.QueryWidth;
+        splitHalf = config.IsQwen3;
+        epsilon = config.Epsilon;
 
         ropeFrequencies = new float[headWidth / 2];
         for (var pair = 0; pair < ropeFrequencies.Length; pair++)
-            ropeFrequencies[pair] = MathF.Pow(ropeBase, -2f * pair / headWidth);
+            ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / headWidth);
 
         embeddings = file.ReadTensor("token_embd.weight", width, Tokenizer.Count);
         outputNorm = file.ReadTensor("output_norm.weight", width);
@@ -70,18 +58,20 @@ internal sealed partial class LlamaModel
             var prefix = $"blk.{plan.Layers[i]}.";
             layers[i] = new Layer(
                 file.ReadTensor(prefix + "attn_norm.weight", width),
-                file.ReadTensor(prefix + "attn_q.weight", width, width),
+                file.ReadTensor(prefix + "attn_q.weight", width, queryWidth),
                 file.ReadTensor(prefix + "attn_k.weight", width, kvWidth),
                 file.ReadTensor(prefix + "attn_v.weight", width, kvWidth),
-                file.ReadTensor(prefix + "attn_output.weight", width, width),
+                file.ReadTensor(prefix + "attn_output.weight", queryWidth, width),
                 file.ReadTensor(prefix + "ffn_norm.weight", width),
                 file.ReadTensor(prefix + "ffn_gate.weight", width, hiddenWidth),
                 file.ReadTensor(prefix + "ffn_up.weight", width, hiddenWidth),
-                file.ReadTensor(prefix + "ffn_down.weight", hiddenWidth, width));
+                file.ReadTensor(prefix + "ffn_down.weight", hiddenWidth, width),
+                config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
+                config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }
     }
 
-    public LlamaTokenizer Tokenizer { get; }
+    public ITokenizer Tokenizer { get; }
     public int ContextLength { get; }
 
     private void Forward(State state, int token, int position, CancellationToken cancellation)
@@ -117,6 +107,11 @@ internal sealed partial class LlamaModel
             Multiply(state.Normalized, layer.Query, state.Query);
             Multiply(state.Normalized, layer.Key, key);
             Multiply(state.Normalized, layer.Value, value);
+            if (layer.QueryNorm != null && layer.KeyNorm != null)
+            {
+                NormalizeHeads(state.Query, layer.QueryNorm);
+                NormalizeHeads(key, layer.KeyNorm);
+            }
             Rotate(state.Query, position);
             Rotate(key, position);
             Attend(state, i, position, key, value);
@@ -177,17 +172,29 @@ internal sealed partial class LlamaModel
         }
     }
 
+    private void NormalizeHeads(Span<float> vector, ReadOnlySpan<float> weights)
+    {
+        for (var offset = 0; offset < vector.Length; offset += headWidth)
+        {
+            var head = vector.Slice(offset, headWidth);
+            Normalize(head, weights, head);
+        }
+    }
+
     private void Rotate(Span<float> vector, int position)
     {
         for (var pair = 0; pair < ropeFrequencies.Length; pair++)
         {
             var (sin, cos) = MathF.SinCos(position * ropeFrequencies[pair]);
-            for (var offset = 2 * pair; offset < vector.Length; offset += headWidth)
+            // Qwen3 pairs corresponding entries of each half. Llama GGUF pairs neighbors.
+            var start = splitHalf ? pair : 2 * pair;
+            var stride = splitHalf ? headWidth / 2 : 1;
+            for (var offset = start; offset < vector.Length; offset += headWidth)
             {
                 var first = vector[offset];
-                var second = vector[offset + 1];
+                var second = vector[offset + stride];
                 vector[offset] = first * cos - second * sin;
-                vector[offset + 1] = first * sin + second * cos;
+                vector[offset + stride] = first * sin + second * cos;
             }
         }
     }
@@ -224,18 +231,12 @@ internal sealed partial class LlamaModel
             target[i] += residual[i];
     }
 
-    private static int Dimension(Gguf file, string key)
-    {
-        var value = checked((int)file.Get<uint>(key));
-        return value > 0 ? value : throw new InvalidDataException($"Invalid model dimension: {key}.");
-    }
-
-    private sealed class State(LlamaModel model, int positions)
+    private sealed class State(DenseModel model, int positions)
     {
         public float[] X { get; } = new float[model.width];
         public float[] Normalized { get; } = new float[model.width];
-        public float[] Query { get; } = new float[model.width];
-        public float[] Attention { get; } = new float[model.width];
+        public float[] Query { get; } = new float[model.queryWidth];
+        public float[] Attention { get; } = new float[model.queryWidth];
         public float[] Projected { get; } = new float[model.width];
         public float[] Gate { get; } = new float[model.hiddenWidth];
         public float[] Up { get; } = new float[model.hiddenWidth];
@@ -246,7 +247,7 @@ internal sealed partial class LlamaModel
         public float[][] Keys { get; } = CreateCache(model, positions);
         public float[][] Values { get; } = CreateCache(model, positions);
 
-        private static float[][] CreateCache(LlamaModel model, int positions)
+        private static float[][] CreateCache(DenseModel model, int positions)
         {
             var cache = new float[model.layers.Length][];
             for (var i = 0; i < cache.Length; i++)

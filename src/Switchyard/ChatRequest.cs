@@ -32,7 +32,7 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
         await JsonSerializer.DeserializeAsync<ChatRequest>(body, Json, cancellation)
         ?? throw new RequestError("Expected a JSON object.");
 
-    public LlamaModel.Session Prepare(string servedId, LlamaModel model, CancellationToken cancellation)
+    public DenseModel.Session Prepare(string servedId, DenseModel model, CancellationToken cancellation)
     {
         if (string.IsNullOrWhiteSpace(Model))
             throw new RequestError("Specify a model ID.", param: "model");

@@ -1,6 +1,6 @@
 namespace Switchyard;
 
-internal sealed partial class LlamaModel
+internal sealed partial class DenseModel
 {
     public const int DefaultLimit = 24;
 
@@ -24,29 +24,30 @@ internal sealed partial class LlamaModel
 
     public sealed class Session
     {
-        private readonly LlamaModel model;
+        private readonly DenseModel model;
         private readonly IReadOnlyList<int> prompt;
         private readonly int limit;
         private readonly State state;
-        private readonly LlamaTokenizer.TextDecoder decoder;
+        private readonly ITokenDecoder decoder;
         private readonly string[] stops;
         private string pending = "";
         private int position;
         private int nextInput;
 
-        internal Session(LlamaModel model, IReadOnlyList<int> prompt, int limit, string[] stops)
+        internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops)
         {
             this.model = model;
             this.prompt = prompt;
             this.limit = limit;
             this.stops = stops;
             state = new State(model, prompt.Count + limit - 1);
-            decoder = new LlamaTokenizer.TextDecoder(model.Tokenizer);
+            decoder = model.Tokenizer.CreateDecoder();
         }
 
         public int PromptTokens => prompt.Count;
         public int CompletionTokens { get; private set; }
         public string? FinishReason { get; private set; }
+        internal ReadOnlySpan<float> LastLogits => state.Logits;
 
         public void Prefill(CancellationToken cancellation)
         {
@@ -79,7 +80,7 @@ internal sealed partial class LlamaModel
 
             nextInput = token;
             CompletionTokens++;
-            if (token == model.Tokenizer.Eos)
+            if (model.Tokenizer.IsEnd(token))
                 FinishReason = "stop";
             else if (CompletionTokens == limit)
                 FinishReason = "length";

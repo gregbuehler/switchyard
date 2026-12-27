@@ -12,7 +12,7 @@ namespace Switchyard;
 
 internal static class Service
 {
-    public static async Task Run(LlamaModel model, string id, int port, bool monitor)
+    public static async Task Run(DenseModel model, string id, int port, bool monitor)
     {
         // Exercise the loaded weights before publishing the endpoint.
         var warmup = model.CreateSession("a", 1);
@@ -25,7 +25,7 @@ internal static class Service
         await app.WaitForShutdownAsync();
     }
 
-    public static WebApplication Create(LlamaModel model, string id, int port, bool monitor)
+    public static WebApplication Create(DenseModel model, string id, int port, bool monitor)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
@@ -106,7 +106,7 @@ internal static class Service
         return app;
     }
 
-    private static async Task Complete(HttpResponse response, string model, LlamaModel.Session session,
+    private static async Task Complete(HttpResponse response, string model, DenseModel.Session session,
         ChatRequest request, ActivitySnapshot activity, CancellationToken cancellation)
     {
         var id = $"chatcmpl-{Guid.NewGuid():N}";

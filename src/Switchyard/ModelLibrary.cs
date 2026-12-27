@@ -43,7 +43,7 @@ internal static class ModelLibrary
     {
         var paths = Paths();
         if (paths.Length == 0)
-            Console.WriteLine("No GGUF files in ./models. See the README to download TinyStories.");
+            Console.WriteLine("No GGUF files in ./models. See the README for Qwen3-0.6B and TinyStories downloads.");
         foreach (var path in paths)
             Console.WriteLine($"{Path.GetFileNameWithoutExtension(path),-32} {new FileInfo(path).Length / 1048576.0,9:F1} MiB");
     }
@@ -59,8 +59,14 @@ internal static class ModelLibrary
         Console.WriteLine($"Context       {file.Get(arch + ".context_length", 0u)} tokens");
         Console.WriteLine($"Tokenizer     {file.Get("tokenizer.ggml.model", "unknown")}");
         Console.WriteLine($"Weights       {string.Join(", ", types)}");
-        if (arch != "llama" || file.Get("llama.expert_count", 0u) != 0 ||
-            file.Get("tokenizer.ggml.model", "") != "llama" || file.TensorTypes.Any(t => t is not (0 or 8)))
-            Console.WriteLine("Unsupported by the dense Llama CPU runner.");
+        try
+        {
+            var config = new DenseConfig(file);
+            Console.WriteLine($"Attention     {config.Heads} query / {config.KvHeads} KV heads × {config.HeadWidth}");
+        }
+        catch (NotSupportedException error)
+        {
+            Console.WriteLine($"Unsupported   {error.Message}");
+        }
     }
 }

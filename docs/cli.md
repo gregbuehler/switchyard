@@ -26,7 +26,7 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 
 ## Inference controls
 
-Today `plan` and `bench` accept layer skipping and damped repetition on dense Llama. The expert-count and speculative flags below are proposals.
+Today `plan` and `bench` accept layer skipping and damped repetition on dense Qwen3 and Llama. [`bench` defaults to Qwen3-0.6B Q8_0](../README.md#benchmark-qwen3-06b) when the model name is omitted. The expert-count and speculative flags below are proposals.
 
 Use `plan` to preview an experiment, then compare it against an unmodified `bench` run. These examples assume a model that normally selects eight experts.
 

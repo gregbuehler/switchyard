@@ -2,7 +2,7 @@ namespace Switchyard.Tests;
 
 public class SessionTests
 {
-    private readonly LlamaModel model = TestModel.Load();
+    private readonly DenseModel model = TestModel.Load();
 
     [Fact]
     public void TokensAndEos()
@@ -20,7 +20,7 @@ public class SessionTests
     [Fact]
     public void Utf8FallbackEmitsCompleteRunes()
     {
-        var decoder = new LlamaTokenizer.TextDecoder(model.Tokenizer);
+        var decoder = model.Tokenizer.CreateDecoder();
         var ids = model.Tokenizer.Encode("🐦").Skip(1).ToArray();
         Assert.Equal(4, ids.Length);
         foreach (var id in ids[..^1])

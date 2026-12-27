@@ -3,6 +3,15 @@ namespace Switchyard.Tests;
 public class PlanTests
 {
     [Fact]
+    public void BenchmarkDefaultsToQwenWithoutChangingRunOrExplicitModels()
+    {
+        Assert.Equal("Qwen3-0.6B-Q8_0", Options.Parse(["bench"]).Model);
+        Assert.Equal("Qwen3-0.6B-Q8_0", Options.Parse(["bench", "--skip-layers", "2"]).Model);
+        Assert.Equal("another", Options.Parse(["bench", "another"]).Model);
+        Assert.Null(Options.Parse(["run"]).Model);
+    }
+
+    [Fact]
     public void SkipRetainsOriginalLayerIds()
     {
         var plan = LayerPlan.Create(6, skip: "1,3");

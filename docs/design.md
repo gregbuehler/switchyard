@@ -2,7 +2,7 @@
 
 Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from a small dense Llama model on CPU. The host accepts one active generation. Qwen chat, tool calling, and CPU/GPU execution remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
+**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. Qwen chat templates, tool calling, and CPU/GPU execution remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
 
 ## Scope and constraints
 
@@ -43,16 +43,16 @@ The service can publish [read-only status snapshots](cli.md#status-snapshots) fo
 
 ## Model support
 
-TinyStories has a 128-token context and no chat template. Its HTTP fixture passes through the text of a single user message so the CLI and HTTP output can be compared exactly. Use Qwen3 for multi-turn chat.
+TinyStories has a 128-token context and serves as the fast smoke fixture. [Qwen3-0.6B Q8_0](../README.md#benchmark-qwen3-06b) is the default CPU benchmark. Both paths pass through the prompt text unchanged, including the single user message accepted by the HTTP host.
 
-The current [Llama forward pass](../src/Switchyard/LlamaModel.cs) derives head width from embedding width divided by query heads. Both target Qwen models would yield 64 by that rule. Their actual head width is **128**. Read key and value lengths from GGUF metadata, size query and attention buffers independently from the residual stream, and apply per-head Q/K RMS normalization before rotary position encoding. [Qwen3 configuration](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json) · [Coder configuration](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json) · [Attention implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3/modeling_qwen3.py)
+The [dense forward pass](../src/Switchyard/DenseModel.cs) reads key and value lengths from [GGUF metadata](../src/Switchyard/DenseConfig.cs). Qwen3-0.6B has 128 values per head. Its query projection and attention result each span 2,048 values while the residual stream holds 1,024. Apply per-head Q/K RMS normalization before rotating pairs from the two halves of each head. Llama GGUF uses adjacent pairs. [Qwen3 configuration](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json) · [Coder configuration](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json) · [Attention implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3/modeling_qwen3.py)
 
 | Target | Layers | Residual width | Query heads × width | KV heads × width | Feed-forward |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Qwen3-0.6B | 28 | 1,024 | 16 × 128 | 8 × 128 | Dense |
 | Qwen3-Coder-30B-A3B-Instruct | 48 | 2,048 | 32 × 128 | 4 × 128 | 8 of 128 experts per layer |
 
-Both [reference GGUFs](plan.md#reference-artifacts) use the `gpt2` tokenizer family with the `qwen2` pre-tokenizer. Implement byte-level BPE using the file's merge ranks, special tokens, and BOS/EOS settings. Select a tested chat formatter for each model and compare rendered prompts with its published template. The 0.6B model shares its embedding and output matrix. Coder supplies a separate output matrix.
+Both Qwen [reference GGUFs](plan.md#reference-artifacts) use the `gpt2` tokenizer family with the `qwen2` pre-tokenizer. The [Qwen tokenizer](../src/Switchyard/QwenTokenizer.cs) applies NFC normalization, splits text using the [published pattern](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer.json), and performs byte-level BPE using the GGUF merge ranks and special tokens. The 0.6B model shares its embedding and output matrix. Coder supplies a separate output matrix and requires MoE support.
 
 **Routing belongs to the model.** For Coder, the router scores 128 experts, selects the top eight, and renormalizes their probabilities. Each selected expert applies gate, up, and down projections. Combine the weighted outputs once before the residual addition. Placement determines where those exact experts run. A cache miss must preserve the selected experts and their weights. [Qwen3 MoE implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
 
