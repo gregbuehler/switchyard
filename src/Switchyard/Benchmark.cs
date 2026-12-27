@@ -11,7 +11,7 @@ internal static class Benchmark
         var config = new DenseConfig(file);
         var plan = LayerPlan.Create(config.Depth, options.Skip, options.Loop, options.Iterations);
         var variant = options.Skip != null || options.Loop != null ? "experimental" : "original";
-        var backend = options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
+        var backend = options.Cuda != null ? "CPU + experimental CUDA" : options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
         var sampling = options.Sampling.Resolve();
         var mode = options.Tasks == null ? sampling.ToString() : "chat";
         Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · {mode}");
@@ -23,10 +23,21 @@ internal static class Benchmark
         var bytes = config.WeightBytes(file, plan, options.Cpu);
         var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.HalfCache);
         Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
-        if (options.PromptCacheTokens is > 0)
+        if (config.ExpertCount > 0)
         {
-            var capacity = Math.Min(options.PromptCacheTokens.Value, config.Context);
-            Console.WriteLine($"Prompt cache  {capacity} tokens · up to {checked(capacity * cache) / 1048576.0:F2} MiB additional KV");
+            var routed = config.ExpertBytes(file, plan, options.Cpu);
+            Console.WriteLine($"Experts       {config.ExpertsUsed} of {config.ExpertCount} per token per layer · {config.Hidden} hidden");
+            Console.WriteLine($"Weights       {(bytes - routed) / 1048576.0:F2} MiB shared · {routed / 1048576.0:F2} MiB routed · {routed / 1048576.0 * config.ExpertsUsed / config.ExpertCount:F2} MiB routed per token");
+        }
+        if (options.Cuda is { } cuda)
+        {
+            var budget = cuda.WeightLimit is long cap ? $"{cap / 1048576} MiB weight cap" : "automatic weight budget";
+            Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · CPU retains all weights · host KV");
+        }
+        var capacity = options.CacheTokens(cache, config.Context);
+        if (capacity > 0)
+        {
+            Console.WriteLine($"Prompt cache  {options.PromptCacheEntries} entries · {capacity} tokens · up to {checked(capacity * cache) / 1048576.0:F2} MiB additional KV");
         }
         if (options.Command == "plan")
             return;
@@ -35,9 +46,11 @@ internal static class Benchmark
             QwenTurn.RequireTemplate(file);
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
-        using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput);
+        using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput, options.Cuda);
         var loadMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Load          {loadMs:F1} ms after reading metadata");
+        if (model.Cuda != null)
+            Console.WriteLine(model.Cuda);
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
         if (options.DraftModel != null)
@@ -52,7 +65,16 @@ internal static class Benchmark
         }
 
         var runs = options.Runs;
-        var promptCache = model.CreatePromptCache(options.PromptCacheTokens ?? 0);
+        var promptCache = model.CreatePromptCache(capacity, options.PromptCacheEntries);
+        var routes = new HashSet<(int Layer, int Expert)>();
+        long selections = 0;
+        if (config.ExpertCount > 0 && options.Profile)
+            model.OnRoute = (layer, _, choices) =>
+            {
+                selections += choices.Length;
+                foreach (var choice in choices)
+                    routes.Add((layer, choice.Id));
+            };
         var prefillTimes = new double[runs];
         int cached = 0, fresh = 0;
         var times = new double[runs];
@@ -115,6 +137,14 @@ internal static class Benchmark
         var ms = Median(prefillTimes);
         var rate = fresh == 0 || ms <= 0 ? "" : $" · {fresh * 1000 / ms:F1} tok/s";
         Console.WriteLine($"Prefill       {ms:F1} ms · {fresh} evaluated · {cached} cached{rate}");
+        if (model.OnRoute != null)
+            Console.WriteLine($"Routing       {selections} selections · {routes.Count} distinct layer/expert pairs including warm-up");
+        if (model.Cuda?.Stats is { } stats)
+        {
+            Console.WriteLine($"CUDA work     {stats.Launches} launches · {stats.UploadedBytes / 1048576.0:F2} MiB sent · {stats.DownloadedBytes / 1048576.0:F2} MiB received including warm-up");
+            if (stats.DeviceAssignments + stats.HostAssignments > 0)
+                Console.WriteLine($"Expert work   {stats.DeviceAssignments} GPU · {stats.HostAssignments} CPU token/expert pairs including warm-up");
+        }
         if (gaps.Count > 0)
         {
             gaps.Sort();

@@ -1,0 +1,29 @@
+[
+  {
+    "system": "You are assisting a release engineer. Answer in the exact requested format and do not explain.",
+    "prompt": "The release tag is v2.4.1. Reply with only the release tag.",
+    "expected": "v2.4.1",
+    "followUps": [
+      { "prompt": "What was the tag? Reply with the tag only.", "expected": "v2.4.1" }
+    ]
+  },
+  {
+    "system": "You are assisting a release engineer. Answer in the exact requested format and do not explain.",
+    "prompt": "The deployment ticket is SY-817. Reply with just its ID.",
+    "expected": "SY-817",
+    "followUps": [
+      { "prompt": "Which deployment ticket did I mention? Output its ID only.", "expected": "SY-817" }
+    ]
+  },
+  {
+    "prompt": "Call lookup with key \"color\". Then return only the value.",
+    "tool": {
+      "name": "lookup",
+      "description": "Look up a value for the supplied key.",
+      "parameters": { "type": "object", "properties": { "key": { "type": "string" } }, "required": ["key"] },
+      "arguments": { "key": "color" },
+      "result": "amber"
+    },
+    "expected": "amber"
+  }
+]

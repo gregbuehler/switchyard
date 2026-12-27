@@ -9,20 +9,31 @@ namespace Switchyard;
 
 internal static class AnswerBenchmark
 {
-    internal sealed record Case(string Prompt, string? Expected = null, string[]? Matches = null, string[]? Rejects = null);
+    internal sealed record ToolFixture(string Name, string? Description, JsonElement Parameters,
+        JsonElement Arguments, string Result);
+
+    internal sealed record Case(string Prompt, string? Expected = null, string[]? Matches = null,
+        string[]? Rejects = null, Case[]? FollowUps = null, ToolFixture? Tool = null, string? System = null);
     internal readonly record struct Result(string Status, int Prompt, int Generated, int Thinking,
-        double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false);
+        double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false,
+        int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0);
 
     public static void Run(DenseModel model, string name, Options options, double loadMs)
     {
         var cases = Parse(File.ReadAllText(options.Tasks!));
+        if (!model.SupportsTools && cases.Any(c => Turns(c).Any(t => t.Tool != null)))
+            throw new ArgumentException("Tool tasks require a model with a supported function template.");
         var limit = options.Limit!.Value;
         var sampling = options.Sampling with { Seed = options.Sampling.Seed ?? 42 };
-        bool[] modes = options.Thinking is bool mode ? [mode] : [false, true];
+        if (!model.SupportsThinking && options.Thinking == true)
+            throw new ArgumentException("This model does not support thinking.");
+        bool[] modes = options.Thinking is bool mode ? [mode] : model.SupportsThinking ? [false, true] : [false];
+        var cacheSize = options.CacheTokens(model.KvBytesPerToken, model.ContextLength);
+        var caches = modes.ToDictionary(enabled => enabled, _ => model.CreatePromptCache(cacheSize, options.PromptCacheEntries));
         var results = modes.ToDictionary(enabled => enabled, _ => new List<Result>());
         Reasoning Mode(bool enabled) => options.Thinking == null ? new Reasoning(enabled) : options.Reasoning;
         using var report = options.Report == null ? null : new FileStream(options.Report, FileMode.CreateNew, FileAccess.Write);
-        Console.WriteLine($"Tasks         {cases.Length} tasks · {limit} generated tokens per attempt");
+        Console.WriteLine($"Tasks         {cases.Length} tasks · {limit} generated tokens per request");
         foreach (var enabled in modes)
         {
             Console.WriteLine($"Thinking {(enabled ? "on " : "off")}  {sampling.Resolve(enabled)}");
@@ -38,12 +49,12 @@ internal static class AnswerBenchmark
             for (var pass = 0; pass < modes.Length; pass++)
             {
                 var enabled = modes[(i + pass) % modes.Length];
-                var item = Measure(model, cases[i], Mode(enabled), limit, sampling);
+                var item = Measure(model, cases[i], Mode(enabled), limit, sampling, caches[enabled]);
                 results[enabled].Add(item);
                 var first = item.FirstAnswerMs is double ms
                     ? FormattableString.Invariant($"{ms:F1} ms first answer") : "no answer text";
                 Console.WriteLine(FormattableString.Invariant(
-                    $"Task {i + 1} · thinking {(enabled ? "on" : "off")} · {item.Status} · {item.Prompt} prompt · {item.Generated} generated · {item.Thinking} thinking · {item.Answer} answer · {first} · {item.TotalMs:F1} ms total"));
+                    $"Task {i + 1} · thinking {(enabled ? "on" : "off")} · {item.Status} · {item.Requests} requests · {item.ToolCalls} tool calls · {item.Prompt} prompt ({item.Cached} cached) · {item.Generated} generated · {item.Thinking} thinking · {item.Answer} answer · {first} · {item.TotalMs:F1} ms total"));
             }
         }
         foreach (var (enabled, attempts) in results)
@@ -59,6 +70,7 @@ internal static class AnswerBenchmark
                 limit,
                 cpu = model.Cpu.ToString(),
                 metalOutput = model.Metal?.Device,
+                cuda = model.Cuda?.Stats,
                 options.Skip,
                 options.Loop,
                 options.Iterations,
@@ -70,6 +82,7 @@ internal static class AnswerBenchmark
                     effort = Mode(enabled).Effort,
                     thinkingLimit = Mode(enabled).Limit(limit),
                     sampling = sampling.Resolve(enabled),
+                    promptCache = caches[enabled]?.Stats,
                     metrics = Metrics(results[enabled]),
                     attempts = results[enabled]
                 })
@@ -102,39 +115,121 @@ internal static class AnswerBenchmark
         var cases = JsonSerializer.Deserialize<Case[]>(json, new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            AllowDuplicateProperties = false,
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
         });
         static bool Valid(string[]? inputs) => inputs is { Length: > 0 } && inputs.All(s => s != null);
-        if (cases == null || cases.Length == 0 || cases.Any(c => c == null ||
-            string.IsNullOrWhiteSpace(c.Prompt) || (c.Expected != null
-                ? string.IsNullOrWhiteSpace(c.Expected) || c.Matches != null || c.Rejects != null
-                : !Valid(c.Matches) || !Valid(c.Rejects))))
-            throw new InvalidDataException("Each task needs a prompt and either an expected answer or both matches and rejects arrays.");
+        static bool ValidTurn(Case? turn) =>
+            turn != null && !string.IsNullOrWhiteSpace(turn.Prompt) &&
+            (turn.Expected != null
+                ? !string.IsNullOrWhiteSpace(turn.Expected) && turn.Matches == null && turn.Rejects == null
+                : Valid(turn.Matches) && Valid(turn.Rejects)) &&
+            (turn.Tool is not { } tool || (QwenTools.ValidName(tool.Name) && tool.Result != null &&
+                tool.Parameters.ValueKind == JsonValueKind.Object && tool.Arguments.ValueKind == JsonValueKind.Object));
+        if (cases == null || cases.Length == 0 || cases.Any(c => !ValidTurn(c) ||
+            c.FollowUps?.Any(t => !ValidTurn(t) || t.FollowUps != null || t.System != null) == true))
+            throw new InvalidDataException("Each turn needs a prompt and either an expected answer or matches and rejects. Tool fixtures require object parameters, arguments and a string result.");
         return cases;
     }
 
-    private static Result Measure(DenseModel model, Case task, Reasoning reasoning, int limit, SamplingOptions sampling)
+    private static IEnumerable<Case> Turns(Case task)
+    {
+        yield return task;
+        foreach (var next in task.FollowUps ?? [])
+            yield return next;
+    }
+
+    // Each tool fixture supplies a fixed client-side response. Model text can
+    // never trigger shell commands, network access or code execution.
+    internal static Result Measure(DenseModel model, Case task, Reasoning reasoning, int limit,
+        SamplingOptions sampling, DenseModel.PromptCache? cache = null)
     {
         var timer = Stopwatch.StartNew();
-        var session = model.CreateChat([new ChatMessage("user", task.Prompt)], reasoning, sampling, limit);
-        var turn = session.Turn!;
-        var answer = new StringBuilder();
+        var history = new List<ChatMessage>();
+        if (task.System != null)
+            history.Add(new("system", task.System));
         double? first = null;
         double firstToken = 0;
-        session.Prefill(default);
-        while (session.FinishReason == null)
+        int prompt = 0, cached = 0, generated = 0, thinking = 0, visible = 0;
+        int requests = 0, calls = 0, completed = 0;
+        bool capped = false;
+
+        Result Finish(string status) => new(status, prompt, generated, thinking, first,
+            timer.Elapsed.TotalMilliseconds, visible, firstToken, capped, cached, requests, calls, completed);
+
+        foreach (var step in Turns(task))
         {
-            var text = session.Decode(default).Text;
-            if (session.CompletionTokens == 1)
-                firstToken = timer.Elapsed.TotalMilliseconds;
-            if (text.Length == 0)
-                continue;
-            first ??= timer.Elapsed.TotalMilliseconds;
-            answer.Append(text);
+            history.Add(new("user", step.Prompt));
+            var tool = step.Tool;
+            ToolDefinition[]? definitions = tool == null ? null : [new(tool.Name, tool.Description, tool.Parameters)];
+            var needsCall = tool != null;
+            while (true)
+            {
+                DenseModel.Session session;
+                try
+                {
+                    session = model.CreateChat(history, reasoning, sampling, limit, tools: definitions, parallelToolCalls: false);
+                }
+                catch (ContextLengthException)
+                {
+                    return Finish("context_length_exceeded");
+                }
+                var answer = new StringBuilder();
+                var turn = session.Turn!;
+                requests++;
+                session.Prefill(default, cache);
+                prompt += session.PromptTokens;
+                cached += session.CachedTokens;
+                var invalidCall = false;
+                try
+                {
+                    while (session.FinishReason == null)
+                    {
+                        var text = session.Decode(default).Text;
+                        if (requests == 1 && session.CompletionTokens == 1)
+                            firstToken = timer.Elapsed.TotalMilliseconds;
+                        if (text.Length == 0)
+                            continue;
+                        first ??= timer.Elapsed.TotalMilliseconds;
+                        answer.Append(text);
+                    }
+                }
+                catch (RequestError e) when (e.Code == "invalid_tool_call")
+                {
+                    invalidCall = true;
+                }
+
+                generated += session.CompletionTokens;
+                thinking += turn.ThinkingTokens;
+                visible += turn.AnswerTokens;
+                capped |= turn.Capped;
+                if (invalidCall)
+                    return Finish("invalid_tool_call");
+                if (session.FinishReason == "length")
+                    return Finish("truncated");
+                if (session.ToolCalls.Length > 0)
+                {
+                    calls += session.ToolCalls.Length;
+                    if (!needsCall || session.ToolCalls is not [var call] || call.Name != tool!.Name ||
+                        !JsonElement.DeepEquals(JsonElement.Parse(call.Arguments), tool.Arguments))
+                        return Finish("wrong_tool_call");
+                    history.Add(new("assistant", answer.ToString(), session.ToolCalls));
+                    history.Add(new("tool", tool.Result, ToolCallId: call.Id));
+                    needsCall = false;
+                    continue;
+                }
+                if (needsCall)
+                    return Finish("missing_tool_call");
+                var textAnswer = answer.ToString();
+                var status = Score(session.FinishReason!, turn, textAnswer, step);
+                if (status != "correct")
+                    return Finish(status);
+                completed++;
+                history.Add(new("assistant", textAnswer));
+                break;
+            }
         }
-        var status = Score(session.FinishReason, turn, answer.ToString(), task);
-        return new Result(status, session.PromptTokens, session.CompletionTokens, turn.ThinkingTokens,
-            first, timer.Elapsed.TotalMilliseconds, turn.AnswerTokens, firstToken, turn.Capped);
+        return Finish("correct");
     }
 
     internal static string Score(string finish, QwenTurn turn, string answer, Case task)

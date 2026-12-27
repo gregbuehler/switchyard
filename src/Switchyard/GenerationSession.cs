@@ -16,17 +16,26 @@ internal sealed partial class DenseModel
     }
 
     public Session CreateChat(IReadOnlyList<ChatMessage> messages, Reasoning reasoning, SamplingOptions sampling,
-        int? limit = null, string[]? stops = null, CancellationToken cancellation = default)
+        int? limit = null, string[]? stops = null, CancellationToken cancellation = default,
+        ToolDefinition[]? tools = null, bool parallelToolCalls = true)
     {
         if (!SupportsChat)
             throw new NotSupportedException("This model does not support Qwen3 chat.");
         var thinking = reasoning.Mode ?? false;
-        return CreateSession(QwenTurn.Render(messages, thinking), limit, stops, cancellation,
-            sampling: sampling.Resolve(thinking), chat: reasoning);
+        if (thinking && !SupportsThinking)
+            throw new ArgumentException("This template supports only direct answers.",
+                reasoning.Effort != null ? "reasoning_effort" : "enable_thinking");
+        if (!SupportsTools && (tools is { Length: > 0 } || messages.Any(m => m.ToolCalls != null || m.Role == "tool")))
+            throw new NotSupportedException("This model does not support tool calls.");
+        var prompt = QwenTurn.Render(messages, thinking, SupportsThinking, toolTemplate, tools);
+        var parser = tools is { Length: > 0 } ? new ToolCallParser(tools, parallelToolCalls) : null;
+        return CreateSession(prompt, limit, stops, cancellation,
+            sampling: sampling.Resolve(thinking), chat: reasoning, parser: parser);
     }
 
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
-        CancellationToken cancellation = default, bool legacy = false, Sampling? sampling = null, Reasoning? chat = null)
+        CancellationToken cancellation = default, bool legacy = false, Sampling? sampling = null, Reasoning? chat = null,
+        ToolCallParser? parser = null)
     {
         workers.ThrowIfDisposed();
         cancellation.ThrowIfCancellationRequested();
@@ -41,7 +50,7 @@ internal sealed partial class DenseModel
         var count = limit ?? Math.Min(chat.HasValue ? ChatLimit : DefaultLimit, remaining);
         if (ids.Count == 0 || count <= 0 || count > remaining)
             throw new ContextLengthException(ContextLength);
-        return new Session(this, ids, count, stops ?? [], sampling ?? Sampling.Greedy, chat);
+        return new Session(this, ids, count, stops ?? [], sampling ?? Sampling.Greedy, chat, parser);
     }
 
     public sealed class Session
@@ -54,19 +63,23 @@ internal sealed partial class DenseModel
         private readonly string[] stops;
         private readonly Sampler sampler;
         private readonly bool greedy;
+        private readonly ToolCallParser? parser;
+        public ToolCall[] ToolCalls => parser?.Calls ?? [];
         public QwenTurn? Turn { get; }
         private string pending = "";
         private int position;
         private int nextInput;
 
-        internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops, Sampling sampling, Reasoning? chat)
+        internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops, Sampling sampling,
+            Reasoning? chat, ToolCallParser? parser)
         {
             this.model = model;
             this.prompt = prompt;
             this.limit = limit;
             this.stops = stops;
+            this.parser = parser;
             if (chat is { } reasoning)
-                Turn = new QwenTurn((QwenTokenizer)model.Tokenizer, reasoning.Limit(limit));
+                Turn = new QwenTurn((QwenTokenizer)model.Tokenizer, reasoning.Limit(limit), model.SupportsThinking);
             greedy = sampling.Temperature == 0 && sampling.RepetitionPenalty == 1;
             sampler = new Sampler(sampling, model.Tokenizer.Count, prompt);
             state = new State(model, prompt.Count + limit - 1);
@@ -91,8 +104,7 @@ internal sealed partial class DenseModel
             CachedTokens = cache?.Restore(model, cacheKey, prompt, state.Cache, state.X, cancellation) ?? 0;
             state.Prefill(prompt, CachedTokens, PromptTokens, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            if (cache != null && CachedTokens < Math.Min(PromptTokens, cache.Capacity))
-                cache.Store(cacheKey, prompt, state.Cache, state.X, cancellation);
+            cache?.Store(cacheKey, prompt, CachedTokens, state.Cache, state.X, cancellation);
             position = PromptTokens;
         }
 
@@ -134,7 +146,13 @@ internal sealed partial class DenseModel
             var text = decoder.Append(token, FinishReason != null);
             if (Turn != null)
                 text = Turn.Accept(text, model.Tokenizer.IsEnd(token));
-            return (token, stops.Length == 0 ? text : FilterStops(text));
+            if (parser != null)
+                text = parser.Accept(text, FinishReason);
+            if (stops.Length > 0)
+                text = FilterStops(text);
+            if (parser?.Calls.Length > 0)
+                FinishReason = "tool_calls";
+            return (token, text);
         }
 
         // Greedy benchmark only. Score tentative inputs in parallel but advance

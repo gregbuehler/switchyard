@@ -43,16 +43,33 @@ internal sealed class Gguf : IDisposable
 
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
     public int TensorCount => tensors.Count;
+    public static bool IsSupportedType(uint type) => type is 0 or 8 or 12 or 13 or 14;
 
-    public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed, bool interleave = false)
+    public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed, bool interleave = false) =>
+        ReadMatrix(Validate(name, [columns, rows]), columns, rows, packed, interleave);
+
+    // A fused expert tensor is contiguous along the first dimension. Keep
+    // file offsets 64-bit even when one matrix fits in a managed array.
+    public WeightMatrix ReadExpertMatrix(string name, int columns, int rows, int experts, int expert,
+        bool packed, bool interleave = false)
     {
-        var tensor = Validate(name, [columns, rows]);
+        if (expert < 0 || expert >= experts)
+            throw new ArgumentOutOfRangeException(nameof(expert));
+        var tensor = Validate(name, [columns, rows, experts]);
+        var bytes = EncodedBytes(tensor.Type, columns, (long)columns * rows);
+        var slice = tensor with { Offset = checked(tensor.Offset + bytes * expert) };
+        return ReadMatrix(slice, columns, rows, packed, interleave);
+    }
+
+    private WeightMatrix ReadMatrix(Tensor tensor, int columns, int rows, bool packed, bool interleave)
+    {
         if (!packed || tensor.Type == 0)
             return new WeightMatrix(columns, rows, ReadFloats(tensor, checked(columns * rows)));
-        var data = GC.AllocateUninitializedArray<byte>(checked(columns / WeightMatrix.Block * WeightMatrix.BlockBytes * rows));
+        var length = checked((int)EncodedBytes(tensor.Type, columns, (long)columns * rows));
+        var data = GC.AllocateUninitializedArray<byte>(length);
         reader.BaseStream.Position = tensorData + tensor.Offset;
         reader.BaseStream.ReadExactly(data);
-        return new WeightMatrix(columns, rows, data, interleave);
+        return new WeightMatrix(columns, rows, data, tensor.Type, interleave);
     }
 
     public float[] ReadTensor(string name, params ReadOnlySpan<int> shape)
@@ -65,8 +82,17 @@ internal sealed class Gguf : IDisposable
     {
         var tensor = Validate(name, shape);
         var count = Elements(shape);
-        return checked(packed && tensor.Type == 8
-            ? count / WeightMatrix.Block * WeightMatrix.BlockBytes : count * sizeof(float));
+        return packed ? EncodedBytes(tensor.Type, shape[0], count) : checked(count * sizeof(float));
+    }
+
+    private static long EncodedBytes(uint type, int columns, long count)
+    {
+        if (type == 0)
+            return checked(count * sizeof(float));
+        var (elements, bytes) = WeightMatrix.BlockFormat(type);
+        if (columns % elements != 0)
+            throw new InvalidDataException($"GGUF encoding {type} requires complete rows of {elements}-element blocks.");
+        return checked(count / elements * bytes);
     }
 
     private static long Elements(ReadOnlySpan<int> shape)
@@ -82,15 +108,7 @@ internal sealed class Gguf : IDisposable
         if (!tensors.TryGetValue(name, out var tensor) || !tensor.Shape.AsSpan().SequenceEqual(shape))
             throw new InvalidDataException($"Missing or incorrectly shaped tensor: {name}.");
 
-        var count = Elements(shape);
-        var bytes = tensor.Type switch
-        {
-            0 => checked(count * sizeof(float)),
-            8 when shape[0] % WeightMatrix.Block == 0 =>
-                checked(count / WeightMatrix.Block * WeightMatrix.BlockBytes),
-            _ => throw new NotSupportedException($"Unsupported GGUF tensor encoding {tensor.Type} for {name}.")
-        };
-
+        var bytes = EncodedBytes(tensor.Type, shape[0], Elements(shape));
         var position = checked(tensorData + tensor.Offset);
         if (position > reader.BaseStream.Length || bytes > reader.BaseStream.Length - position)
             throw new InvalidDataException($"Truncated tensor: {name}.");
@@ -112,21 +130,25 @@ internal sealed class Gguf : IDisposable
             return result;
         }
 
-        ReadQ8(reader.BaseStream, result);
+        ReadPacked(reader.BaseStream, tensor.Type, result);
         return result;
     }
 
-    private static void ReadQ8(Stream source, Span<float> destination)
+    private static void ReadPacked(Stream source, uint type, Span<float> destination)
     {
-        // Read whole blocks together. Each holds one FP16 scale and 32 signed bytes.
-        Span<byte> buffer = stackalloc byte[64 * WeightMatrix.BlockBytes];
+        var (elements, bytes) = WeightMatrix.BlockFormat(type);
+        Span<byte> buffer = stackalloc byte[4096];
         while (!destination.IsEmpty)
         {
-            var blocks = Math.Min(64, destination.Length / WeightMatrix.Block);
-            var data = buffer[..(blocks * WeightMatrix.BlockBytes)];
+            var blocks = Math.Min(buffer.Length / bytes, destination.Length / elements);
+            var data = buffer[..(blocks * bytes)];
             source.ReadExactly(data);
-            WeightMatrix.Expand(data, destination[..(blocks * WeightMatrix.Block)]);
-            destination = destination[(blocks * WeightMatrix.Block)..];
+            var values = destination[..(blocks * elements)];
+            if (type == 8)
+                WeightMatrix.Expand(data, values);
+            else
+                KQuant.Expand(type, data, values);
+            destination = destination[values.Length..];
         }
     }
 

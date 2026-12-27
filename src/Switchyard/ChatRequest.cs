@@ -15,16 +15,21 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
     int? MaxCompletionTokens, int? MaxTokens, double? Temperature, double? TopP, int? N,
     int? TopK, double? MinP, double? RepetitionPenalty, int? Seed, string? Rng, bool? EnableThinking, string? ReasoningEffort,
     bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store, bool? CachePrompt, string? PromptCacheKey,
-    JsonElement Stop, JsonElement Tools, JsonElement ToolChoice)
+    JsonElement Stop, JsonElement Tools, JsonElement ToolChoice, bool? ParallelToolCalls)
 {
     public sealed record Message(string? Role, JsonElement Content, JsonElement ToolCalls, string? ToolCallId);
     public sealed record StreamSettings(bool? IncludeUsage);
     public sealed record Part(string? Type, string? Text);
+    private sealed record Definition(string? Type, Signature? Function);
+    private sealed record Signature(string? Name, string? Description, JsonElement Parameters, bool? Strict);
+    private sealed record Call(string? Id, string? Type, Invocation? Function);
+    private sealed record Invocation(string? Name, string? Arguments);
 
     private static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false,
         MaxDepth = 32
     };
 
@@ -49,9 +54,13 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
 
         var disabled = ToolChoice.ValueKind == JsonValueKind.String && ToolChoice.GetString() == "none";
         var emptyTools = Missing(Tools) || (Tools.ValueKind == JsonValueKind.Array && Tools.GetArrayLength() == 0);
-        if ((!disabled && (!emptyTools || !Missing(ToolChoice))) ||
-            Messages?.Any(m => m != null && (m.Role == "tool" || !Missing(m.ToolCalls) || m.ToolCallId != null)) == true)
+        if (!model.SupportsTools && ((!disabled && (!emptyTools || !Missing(ToolChoice))) ||
+            Messages?.Any(m => m != null && (m.Role == "tool" || !Missing(m.ToolCalls) || m.ToolCallId != null)) == true))
             throw new RequestError("This completion model does not support tool calls.", "unsupported_tools", "tools");
+        if (!Missing(ToolChoice) && !disabled &&
+            (ToolChoice.ValueKind != JsonValueKind.String || ToolChoice.GetString() != "auto"))
+            throw new RequestError("Only auto and none are supported.", "unsupported_option", "tool_choice");
+        var definitions = emptyTools || disabled ? null : ReadDefinitions();
 
         if (Messages is not { Length: > 0 } || Messages.Any(m => m?.Role == null))
             throw new RequestError("Supply messages with roles.", param: "messages");
@@ -61,14 +70,14 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
                 ReasoningEffort == null ? "enable_thinking" : "reasoning_effort");
         if (!model.SupportsChat && Messages is not [{ Role: "user" }])
             throw new RequestError("This model accepts exactly one user message.", param: "messages");
-        var messages = Messages.Select(m => new ChatMessage(m!.Role!, ReadText(m.Content))).ToArray();
+        var messages = Messages.Select(m => ReadMessage(m!)).ToArray();
         var sampling = new SamplingOptions(Temperature, TopK, TopP, MinP, RepetitionPenalty ?? 1, Seed, Rng);
         var stops = ReadStops();
         var limit = MaxCompletionTokens ?? MaxTokens;
         try
         {
             return model.SupportsChat
-                ? model.CreateChat(messages, reasoning, sampling, limit, stops, cancellation)
+                ? model.CreateChat(messages, reasoning, sampling, limit, stops, cancellation, definitions, ParallelToolCalls ?? true)
                 : model.CreateSession(messages[0].Content, limit, stops, cancellation, sampling: sampling.Resolve());
         }
         catch (ContextLengthException ex)
@@ -82,6 +91,38 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
     }
 
     private static bool Missing(JsonElement value) => value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
+
+    private ToolDefinition[] ReadDefinitions()
+    {
+        if (Tools.ValueKind != JsonValueKind.Array)
+            throw new RequestError("Expected an array of functions.", param: "tools");
+        return Tools.Deserialize<Definition?[]>(Json)!.Select(tool =>
+        {
+            if (tool is not { Type: "function", Function: { Name: { } name } signature })
+                throw new RequestError("Expected a named function definition.", param: "tools");
+            if (signature.Strict == true)
+                throw new RequestError("Strict schema enforcement is unavailable.", "unsupported_option", "tools");
+            return new ToolDefinition(name, signature.Description, signature.Parameters);
+        }).ToArray();
+    }
+
+    private static ChatMessage ReadMessage(Message message)
+    {
+        ToolCall[]? calls = null;
+        if (!Missing(message.ToolCalls))
+        {
+            if (message.Role != "assistant" || message.ToolCalls.ValueKind != JsonValueKind.Array)
+                throw new RequestError("Expected assistant function calls.", param: "messages");
+            calls = message.ToolCalls.Deserialize<Call?[]>(Json)!.Select(call =>
+            {
+                if (call is not { Type: "function", Id: { } id, Function: { Name: { } name, Arguments: { } args } })
+                    throw new RequestError("Expected a function call with an ID, name and arguments.", param: "messages");
+                return new ToolCall(id, name, args);
+            }).ToArray();
+        }
+        var text = calls != null && Missing(message.Content) ? "" : ReadText(message.Content);
+        return new ChatMessage(message.Role!, text, calls, message.ToolCallId);
+    }
 
     private static string ReadText(JsonElement content)
     {

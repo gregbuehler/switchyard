@@ -2,6 +2,26 @@ namespace Switchyard.Tests;
 
 public class AnswerTests
 {
+    [Fact]
+    public void ConversationTasksValidateEveryStepBeforeRunning()
+    {
+        var task = Assert.Single(AnswerBenchmark.Parse("""
+            [{"system":"Be brief.","prompt":"Say A","expected":"A","followUps":[
+              {"prompt":"Find the key","expected":"B","tool":{"name":"lookup","parameters":{},
+                "arguments":{"key":"value"},"result":"B"}}]}]
+            """));
+        Assert.Equal("lookup", Assert.Single(task.FollowUps!).Tool!.Name);
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""
+            [{"prompt":"A","expected":"B","followUps":[{"prompt":"No answer"}]}]
+            """));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""
+            [{"prompt":"A","expected":"B","tool":{"name":"lookup","parameters":{},"arguments":[],"result":"C"}}]
+            """));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""
+            [{"prompt":"A","expected":"B","followUps":[{"prompt":"B","expected":"C","followUps":[]}]}]
+            """));
+    }
+
     [Theory]
     [InlineData("none", null)]
     [InlineData("minimal", 16)]

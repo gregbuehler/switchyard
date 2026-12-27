@@ -135,8 +135,12 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     var first = status.FirstTokenMs?.ToString("F0") ?? "—";
                     var label = status.Phase == "idle" ? "Last" : "Current";
                     Console.WriteLine($"Switchyard   {root}   {status.Phase}");
-                    Console.WriteLine($"{status.Model}   CPU · {status.ContextLength} token context");
+                    Console.WriteLine($"{status.Model}   {(status.Cuda == null ? "CPU" : "CPU + CUDA")} · {status.ContextLength} token context");
                     Console.WriteLine($"CPU  {cpu}%     RAM  {status.ResidentBytes / 1048576.0:F1} MiB");
+                    if (status.PromptCache is { } cache)
+                        Console.WriteLine($"KV cache  {cache.Tokens}/{cache.Capacity} tokens · {cache.Entries}/{cache.MaxEntries} entries · {cache.KvBytes / 1048576.0:F1} MiB · {cache.Hits} hits · {cache.Misses} misses · {cache.Evictions} evictions");
+                    if (status.Cuda is { } gpu)
+                        Console.WriteLine($"CUDA  {gpu.Device} · {gpu.WeightBytes / 1048576.0:F1} MiB weights · {gpu.Experts} experts · {gpu.Launches} launches");
                     Console.WriteLine($"{label}   {status.PromptTokens} prompt ({status.CachedTokens} cached) · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
                 }
                 if (!live)

@@ -19,6 +19,22 @@ public class QwenTests
     }
 
     [QwenFact]
+    public void WorkflowScoresBothTurnsAndChargesRepeatedPromptWork()
+    {
+        using var file = new Gguf(ModelPath);
+        using var model = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        var task = new AnswerBenchmark.Case("Reply with OK.", "OK.",
+            FollowUps: [new("Reply with OK.", "OK.")]);
+        var result = AnswerBenchmark.Measure(model, task, new Reasoning(false), 16,
+            new SamplingOptions(0), model.CreatePromptCache(128));
+        Assert.Equal("correct", result.Status);
+        Assert.Equal(2, result.Requests);
+        Assert.Equal(2, result.CompletedTurns);
+        Assert.InRange(result.Cached, 1, result.Prompt - 1);
+        Assert.True(result.TotalMs >= result.FirstAnswerMs);
+    }
+
+    [QwenFact]
     public void BatchedAndCachedSuffixesPreserveFullVocabularyAndSampling()
     {
         using var file = new Gguf(ModelPath);

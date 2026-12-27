@@ -23,9 +23,10 @@ internal sealed partial class QwenTokenizer : ITokenizer
         var tokens = file.Get<string[]>("tokenizer.ggml.tokens");
         var types = file.Get<int[]>("tokenizer.ggml.token_type");
         var rules = file.Get<string[]>("tokenizer.ggml.merges");
-        bos = checked((int)file.Get<uint>("tokenizer.ggml.bos_token_id"));
         eos = checked((int)file.Get<uint>("tokenizer.ggml.eos_token_id"));
         addBos = file.Get("tokenizer.ggml.add_bos_token", false);
+        // Some exporters omit the unused BOS ID when automatic insertion is off.
+        bos = addBos ? checked((int)file.Get<uint>("tokenizer.ggml.bos_token_id")) : -1;
         if (types.Length != tokens.Length || bos >= tokens.Length || eos >= tokens.Length)
             throw new InvalidDataException("Invalid Qwen3 vocabulary.");
 
@@ -81,8 +82,8 @@ internal sealed partial class QwenTokenizer : ITokenizer
 
     public int Count => pieces.Length;
     public int ThinkingEnd => added.GetValueOrDefault("</think>", -1);
-    public bool HasChatMarkers => ThinkingEnd >= 0 && added.ContainsKey("<think>") &&
-        added.ContainsKey("<|im_start|>") && added.ContainsKey("<|im_end|>");
+    public bool HasRoleMarkers => added.ContainsKey("<|im_start|>") && added.ContainsKey("<|im_end|>");
+    public bool HasChatMarkers => HasRoleMarkers && ThinkingEnd >= 0 && added.ContainsKey("<think>");
 
     public int[] ThinkingSuffix()
     {

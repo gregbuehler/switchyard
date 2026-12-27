@@ -26,7 +26,7 @@ internal sealed record CpuOptions
         if (threads is <= 0 || threads > Environment.ProcessorCount)
             throw new ArgumentException($"Use 1 to {Environment.ProcessorCount} CPU threads.");
         if (quantize && !packed)
-            throw new ArgumentException("Q8 activations require packed Q8_0 weights.");
+            throw new ArgumentException("Q8 activations require packed quantized weights.");
         if (batchSize is < 1 or > 128)
             throw new ArgumentException("Use a prefill batch size between 1 and 128 tokens.");
         Threads = threads ?? Math.Min(Environment.ProcessorCount, 4);

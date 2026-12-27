@@ -1,0 +1,149 @@
+using System.Text;
+
+namespace Switchyard.Tests;
+
+// One Qwen3MoE block, a byte-level tokenizer and three independent experts.
+// Attention contributes zero. A, B and C select experts 0, 1 and 2 respectively.
+internal static class MoeFixture
+{
+    public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
+        string[]? generated = null)
+    {
+        const int width = 32, experts = 3;
+        var vocab = generated == null ? 259 : 261 + generated.Length;
+        var tensors = new List<(string Name, int[] Shape, float[] Data, bool Packed)>();
+        void Add(string name, int[] shape, float[] data) =>
+            tensors.Add((name + ".weight", shape, data, packed && shape.Length >= 2 && name != "blk.0.ffn_gate_inp"));
+
+        var embeddings = new float[width * vocab];
+        var output = new float[width * vocab];
+        for (var i = 0; i < 6; i++)
+        {
+            embeddings[('A' + i) * width + i % 3] = 1;
+            output[('A' + i) * width + i] = 1;
+        }
+        if (generated != null)
+        {
+            // After the chat template's final newline, use disjoint residual
+            // channels to emit fixed pieces and EOS for protocol tests.
+            embeddings['\n' * width + 6] = 1;
+            for (var i = 0; i < generated.Length; i++)
+            {
+                output[(261 + i) * width + 6 + i] = 1;
+                embeddings[(261 + i) * width + 7 + i] = 1;
+            }
+            output[258 * width + 6 + generated.Length] = 1;
+        }
+        Add("token_embd", [width, vocab], embeddings);
+        Add("output", [width, vocab], output);
+        foreach (var name in new[] { "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm" })
+            Add(name, [width], Enumerable.Repeat(1f, width).ToArray());
+        foreach (var name in new[] { "attn_q", "attn_k", "attn_v", "attn_output" })
+            Add("blk.0." + name, [width, width], new float[width * width]);
+
+        var router = new float[width * experts];
+        var gate = new float[width * width * experts];
+        var up = new float[gate.Length];
+        var down = new float[gate.Length];
+        for (var id = 0; id < experts; id++)
+        {
+            router[id * width + id] = 0.25f;
+            var start = id * width * width;
+            for (var input = 0; input < experts; input++)
+            {
+                gate[start + input] = (id + 1) * 0.25f;
+                up[start + input] = (input + 1) * 0.25f;
+            }
+            down[start + (id + 3) * width] = 1;
+        }
+        Add("blk.0.ffn_gate_inp", [width, experts], router);
+        Add("blk.0.ffn_gate_exps", [width, width, experts], gate);
+        Add("blk.0.ffn_up_exps", [width, width, experts], up);
+        Add("blk.0.ffn_down_exps", [width, width, experts], down);
+
+        using var writer = new BinaryWriter(File.Create(path));
+        void Text(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value);
+            writer.Write((long)bytes.Length);
+            writer.Write(bytes);
+        }
+        void Field(string name, int type) { Text(name); writer.Write(type); }
+        void UInt(string name, int value) { Field(name, 4); writer.Write(value); }
+        writer.Write("GGUF"u8);
+        writer.Write(3);
+        writer.Write((long)tensors.Count);
+        writer.Write(22L);
+        Field("general.architecture", 8); Text("qwen3moe");
+        UInt("qwen3moe.context_length", generated == null ? 256 : 4096);
+        UInt("qwen3moe.block_count", 1);
+        UInt("qwen3moe.embedding_length", width);
+        UInt("qwen3moe.feed_forward_length", width * 2);
+        UInt("qwen3moe.expert_feed_forward_length", expertWidth);
+        UInt("qwen3moe.expert_count", experts);
+        UInt("qwen3moe.expert_used_count", active);
+        UInt("qwen3moe.attention.head_count", 1);
+        UInt("qwen3moe.attention.key_length", width);
+        UInt("qwen3moe.attention.value_length", width);
+        Field("qwen3moe.attention.layer_norm_rms_epsilon", 6); writer.Write(1f / width);
+        Field("tokenizer.ggml.model", 8); Text("gpt2");
+        Field("tokenizer.ggml.pre", 8); Text("qwen2");
+        UInt("tokenizer.ggml.bos_token_id", 256);
+        UInt("tokenizer.ggml.eos_token_id", 258);
+        Field("tokenizer.ggml.add_bos_token", 7); writer.Write(false);
+        Field("tokenizer.ggml.tokens", 9); writer.Write(8); writer.Write((long)vocab);
+        var extra = 256;
+        for (var b = 0; b < 256; b++)
+            Text(((char)(b is >= 33 and <= 126 or >= 161 and <= 172 or >= 174 ? b : extra++)).ToString());
+        Text("<|endoftext|>"); Text("<|im_start|>"); Text("<|im_end|>");
+        if (generated != null)
+        {
+            Text("<think>"); Text("</think>");
+            foreach (var piece in generated)
+                Text(piece);
+        }
+        Field("tokenizer.ggml.token_type", 9); writer.Write(5); writer.Write((long)vocab);
+        for (var i = 0; i < vocab; i++)
+            writer.Write(i < 256 ? 1 : 3);
+        Field("tokenizer.ggml.merges", 9); writer.Write(8); writer.Write(0L);
+        Field("tokenizer.chat_template", 8);
+        Text(generated == null ? "<|im_start|>user\n{{ content }}<|im_end|>\n<|im_start|>assistant\n" :
+            """
+            {{- "# Tools\n<tools>" }}
+            {{- tool | tojson }}
+            {{- "\n</tools>\n<tool_call></tool_call><|im_end|>\n" }}
+            <tool_response><|im_start|>assistant enable_thinking <think></think>
+            """);
+        UInt("general.alignment", 32);
+
+        long offset = 0;
+        foreach (var tensor in tensors)
+        {
+            Text(tensor.Name);
+            writer.Write(tensor.Shape.Length);
+            foreach (var dimension in tensor.Shape)
+                writer.Write((long)dimension);
+            writer.Write(tensor.Packed ? 8 : 0);
+            writer.Write(offset);
+            offset += tensor.Packed ? tensor.Data.Length / 32 * 34 : tensor.Data.Length * 4;
+            offset = (offset + 31) & ~31L;
+        }
+        foreach (var tensor in tensors)
+        {
+            while (writer.BaseStream.Position % 32 != 0)
+                writer.Write((byte)0);
+            if (!tensor.Packed)
+            {
+                foreach (var value in tensor.Data)
+                    writer.Write(value);
+                continue;
+            }
+            for (var p = 0; p < tensor.Data.Length; p += 32)
+            {
+                writer.Write((Half)0.25f);
+                for (var j = 0; j < 32; j++)
+                    writer.Write((sbyte)(4 * tensor.Data[p + j]));
+            }
+        }
+    }
+}

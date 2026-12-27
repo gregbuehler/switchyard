@@ -1,6 +1,6 @@
 # Switchyard implementation plan
 
-The first release targets the [HTTP contract](http-api.md) on CPU, including function calling for capable models. Stage 1 is implemented. Stage 2 completes that contract. Stages 3–5 extend the [runtime](design.md) to sparse models and accelerated execution.
+The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed placement by projection and expert. Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
@@ -40,32 +40,27 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 **Text chat implemented.** The [Qwen3 adapter](cli.md#qwen3-chat) renders conversation history and supports both thinking modes. Qwen3-0.6B tests compare seeded local, JSON and streaming responses and exercise hidden stops. The [four-model benchmark](qwen-quality.md) measures successful tasks per minute, tokens per success and first visible text. Expand the task set and repeat across seeds before using these results to select defaults. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
 
-**Functions.** Implement tool definitions, assistant calls, and result history at the API boundary. Test each model adapter against its own template and recorded token fragments. Check split delimiters, multiline and typed arguments, malformed output, and unknown call IDs. Use a controlled generator to force error paths. Verify at least one real function-capable model end to end. The 0.6B model's template is a starting point for that check. [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)
+**Functions.** Switchable Qwen3 now handles definitions, calls and client-supplied results over JSON and SSE. [Tests](../tests/Switchyard.Tests/FunctionTests.cs) exercise the adapter, and [workflow benchmarks](workflows.md) include the time to check calls and provide fixture results. Add a separate Coder XML adapter with its own reference cases before advertising Coder tools.
 
 **Release checks.** Run the [acceptance tests](http-api.md#acceptance-tests) against the service. Verify discovery, two-turn chat, streaming and JSON, usage, validation, disconnects, and recovery. Exercise a client-owned lookup with a fresh result, plus an unsupported-tools request on a text-only model. Run Pi as an additional client alongside a script and the OpenAI SDK. Record which model, adapter, and client versions passed.
 
 ## 3. Prove sparse execution on CPU
 
-Use two small fixtures to isolate packed kernels and routing before loading a large model.
-
-- **Packed weights.** The [GGUF loader](../src/Switchyard/Gguf.cs) and [matrix kernels](../src/Switchyard/CpuKernels.cs) support packed Q8_0. [Tests](../tests/Switchyard.Tests/CpuTests.cs) check signed values, row boundaries, tails and optional input quantization. Extend the same reference checks to Q4_K, including nonzero offsets and malformed or truncated tensors.
-- **Routing.** Use a tiny deterministic MoE fixture with hand-checkable scores and expert outputs. Cover expert ordering, ties, normalized weights, repeated selections across prompt tokens, and a forced split between two CPU partitions. Compare serial, grouped prefill, and split results. Include a case with a non-contiguous set of expert IDs.
-
-Then run the pinned Coder GGUF on a host with enough RAM for its packed weights and runtime state. Check its tensor inventory against the [memory estimate](design.md#worked-example). Capture a CPU baseline and [replay routing traces](moe-survey.md#first-measurements) under several memory budgets. The external llama.cpp baseline can run as soon as the artifact is available.
+The [packed loader](k-quants.md) supports Q8_0, Q4_K, Q5_K and Q6_K with malformed file and numerical checks. [Grouped Qwen3MoE execution](moe.md) has a generated GGUF, an independent first-layer numerical check and a test of mixed CPU/GPU expert placement. Extend routing and logit comparisons across the full schedule and [replay routing traces](moe-survey.md#first-measurements) under several budgets.
 
 **Pass when** the packed MoE model produces reference-checked logits and expert selections for fixed prefixes without expanding the model to FP32. Run the API checks again with its own chat and tool format.
 
 ## 4. Add CUDA on Windows and Linux
 
-Run dense Qwen3-0.6B on CUDA first to isolate transfer, attention, KV, and packed matrix errors. Exercise model load, cancellation, shutdown, and resource release on both operating systems. Keep the CPU build usable on machines without CUDA.
-
-Add Coder expert kernels and run a contiguous layer split, then a fixed per-expert split. Log the estimated and observed allocation per device. Check that the requested split actually executes work on both devices.
+The [CUDA backend](cuda.md) can keep groups of projections and whole experts on one GPU. It submits device work before computing CPU experts and waits before the weighted sum. Windows checks cover dense Qwen3, the mixed MoE fixture and all 48 layers of [Coder with partial GPU residency](cuda.md#full-model-on-windows). Test Linux with an actual NVIDIA driver, compare contiguous layers against the current placement and trace transfer overlap.
 
 **Pass when** both operating systems run the same CUDA path and pass the numerical and API checks. Exercise partial residency with a model that exceeds usable device memory or with an explicit memory cap. Compare both placements under the same cap. Capture a trace of a mixed layer showing CPU work, GPU work, transfers, and synchronization.
 
 ## 5. Tune placement against interactive workloads
 
 Run initial prompts, decode, and short follow-up prompts on held-out tasks. Include an agent tool return with a long shared prefix. Check the answer and measure the follow-up latency and total task time. Compare with the same message history replayed directly over HTTP to separate client and tool time from inference.
+
+**Measured workloads.** Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.
 

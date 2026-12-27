@@ -4,13 +4,19 @@ namespace Switchyard;
 
 internal sealed partial class DenseModel : IDisposable
 {
+    private sealed record Expert(WeightMatrix Gate, WeightMatrix Up, WeightMatrix Down)
+    {
+        public bool Resident => Gate.Device != null && Up.Device != null && Down.Device != null;
+    }
     private sealed record Layer(
-        float[] AttentionNorm, WeightMatrix Query, WeightMatrix Key, WeightMatrix Value, WeightMatrix AttentionOutput,
-        float[] FeedForwardNorm, WeightMatrix Gate, WeightMatrix Up, WeightMatrix Down,
+        int Id, float[] AttentionNorm, WeightMatrix Query, WeightMatrix Key, WeightMatrix Value, WeightMatrix AttentionOutput,
+        float[] FeedForwardNorm, WeightMatrix? Router, Expert[] Experts,
         float[]? QueryNorm, float[]? KeyNorm);
 
     private readonly int width;
     private readonly int hiddenWidth;
+    private readonly int expertCount;
+    private readonly int expertsUsed;
     private readonly int heads;
     private readonly int kvHeads;
     private readonly int headWidth;
@@ -26,8 +32,11 @@ internal sealed partial class DenseModel : IDisposable
     private readonly Layer[] layers;
     private readonly LayerPlan.Loop? loop;
 
-    public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null, bool metalOutput = false)
+    public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null, bool metalOutput = false, CudaOptions? cuda = null)
     {
+        if (cuda != null && metalOutput)
+            throw new ArgumentException("Select one GPU backend.");
+        cuda?.CheckPlatform();
         Cpu = cpu ?? new CpuOptions();
         workers = new CpuWorkers(Cpu.Threads);
         var config = new DenseConfig(file);
@@ -35,10 +44,14 @@ internal sealed partial class DenseModel : IDisposable
         config.WeightBytes(file, plan, Cpu);
         loop = plan.Repeat;
         Tokenizer = config.IsQwen3 ? new QwenTokenizer(file) : new LlamaTokenizer(file);
-        SupportsChat = Tokenizer is QwenTokenizer { HasChatMarkers: true } && QwenTurn.Supports(file);
+        SupportsThinking = Tokenizer is QwenTokenizer { HasChatMarkers: true } && QwenTurn.Switchable(file);
+        SupportsChat = SupportsThinking || Tokenizer is QwenTokenizer { HasRoleMarkers: true } && QwenTurn.DirectOnly(file);
+        toolTemplate = SupportsThinking ? QwenTools.From(file) : null;
         ContextLength = config.Context;
         width = config.Width;
         hiddenWidth = config.Hidden;
+        expertCount = config.ExpertCount;
+        expertsUsed = config.ExpertsUsed;
         heads = config.Heads;
         kvHeads = config.KvHeads;
         headWidth = config.HeadWidth;
@@ -55,7 +68,24 @@ internal sealed partial class DenseModel : IDisposable
             ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / headWidth);
 
         WeightMatrix Matrix(string name, int columns, int rows) =>
-            file.ReadMatrix(name, columns, rows, Cpu.Packed, Cpu.InterleaveRows);
+            file.ReadMatrix(name, columns, rows, Cpu.Packed, cuda == null && Cpu.InterleaveRows);
+
+        Expert[] LoadExperts(string prefix)
+        {
+            if (expertCount == 0)
+                return [new Expert(Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
+                    Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
+                    Matrix(prefix + "ffn_down.weight", hiddenWidth, width))];
+
+            WeightMatrix Slice(string projection, int columns, int rows, int id) => file.ReadExpertMatrix(
+                prefix + projection, columns, rows, expertCount, id, Cpu.Packed, cuda == null && Cpu.InterleaveRows);
+            var result = new Expert[expertCount];
+            for (var id = 0; id < result.Length; id++)
+                result[id] = new Expert(Slice("ffn_gate_exps.weight", width, hiddenWidth, id),
+                    Slice("ffn_up_exps.weight", width, hiddenWidth, id),
+                    Slice("ffn_down_exps.weight", hiddenWidth, width, id));
+            return result;
+        }
 
         embeddings = Matrix("token_embd.weight", width, Tokenizer.Count);
         outputNorm = file.ReadTensor("output_norm.weight", width);
@@ -68,20 +98,22 @@ internal sealed partial class DenseModel : IDisposable
         {
             var prefix = $"blk.{plan.Layers[i]}.";
             layers[i] = new Layer(
+                plan.Layers[i],
                 file.ReadTensor(prefix + "attn_norm.weight", width),
                 Matrix(prefix + "attn_q.weight", width, queryWidth),
                 Matrix(prefix + "attn_k.weight", width, kvWidth),
                 Matrix(prefix + "attn_v.weight", width, kvWidth),
                 Matrix(prefix + "attn_output.weight", queryWidth, width),
                 file.ReadTensor(prefix + "ffn_norm.weight", width),
-                Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
-                Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
-                Matrix(prefix + "ffn_down.weight", hiddenWidth, width),
+                expertCount == 0 ? null : file.ReadMatrix(prefix + "ffn_gate_inp.weight", width, expertCount, false),
+                LoadExperts(prefix),
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }
         if (metalOutput)
             Metal = output.CreateMetalOutput(Cpu.Quantize);
+        if (cuda != null)
+            Cuda = LoadCuda(cuda);
     }
 
     private readonly CpuWorkers workers;
@@ -89,6 +121,7 @@ internal sealed partial class DenseModel : IDisposable
 
     public void Dispose()
     {
+        Cuda?.Dispose();
         Metal?.Dispose();
         workers.Dispose();
     }
@@ -96,6 +129,9 @@ internal sealed partial class DenseModel : IDisposable
     public CpuOptions Cpu { get; }
     public ITokenizer Tokenizer { get; }
     public bool SupportsChat { get; }
+    public bool SupportsThinking { get; }
+    private readonly QwenTools? toolTemplate;
+    public bool SupportsTools => toolTemplate != null;
     public int ContextLength { get; }
 
     private void Embed(Lane state, int token, int position)
@@ -148,9 +184,20 @@ internal sealed partial class DenseModel : IDisposable
             state.Profile?.Projections();
 
             Normalize(state.X, layer.FeedForwardNorm, state.Normalized);
-            state.MatVec.Project(state.Normalized, new(layer.Gate, state.Gate), new(layer.Up, state.Up));
-            Activate(state);
-            state.MatVec.Multiply(state.Gate, layer.Down, state.Projected);
+            if (layer.Router == null && layer.Experts[0].Resident)
+                DenseCuda(layer.Experts[0], [state]);
+            else if (layer.Router == null)
+            {
+                var dense = layer.Experts[0];
+                state.MatVec.Project(state.Normalized, new(dense.Gate, state.Gate), new(dense.Up, state.Up));
+                Activate(state);
+                state.MatVec.Multiply(state.Gate, dense.Down, state.Projected);
+            }
+            else
+            {
+                state.MatVec.Multiply(state.Normalized, layer.Router, state.RouterScores);
+                state.EvaluateExperts(layer, [state], position, cancellation);
+            }
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();
         }
@@ -241,6 +288,9 @@ internal sealed partial class DenseModel : IDisposable
         public float[] Projected { get; } = new float[model.width];
         public float[] Gate { get; } = new float[model.hiddenWidth];
         public float[] Up { get; } = new float[model.hiddenWidth];
+        public float[] RouterScores { get; } = new float[model.expertCount];
+        public ExpertChoice[] Choices { get; } = new ExpertChoice[model.expertsUsed];
+        public float[] ExpertOutputs { get; } = new float[checked(model.expertsUsed * model.width)];
         public float[] Key { get; } = new float[model.kvWidth];
         public float[] Value { get; } = new float[model.kvWidth];
     }

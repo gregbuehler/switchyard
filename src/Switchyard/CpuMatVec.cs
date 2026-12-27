@@ -5,7 +5,7 @@ namespace Switchyard;
 
 // Projection groups share one input. Quantize once, then give each worker
 // disjoint rows in every matrix. The session owns its activation buffers.
-internal sealed class CpuMatVec
+internal sealed partial class CpuMatVec
 {
     internal readonly record struct Projection(WeightMatrix Matrix, Memory<float> Output);
     private readonly CpuOptions options;
@@ -64,7 +64,7 @@ internal sealed class CpuMatVec
             quantize |= matrix.Packed && options.Quantize;
             rows += matrix.Rows;
         }
-        if (quantize)
+        if (quantize && projections[0].Matrix.Device == null)
         {
             if (values.Length > codes.Length)
                 throw new ArgumentException("Input exceeds the activation workspace.");
@@ -94,7 +94,7 @@ internal sealed class CpuMatVec
                 if (lane.group[i].Matrix != first.group[i].Matrix)
                     throw new ArgumentException("Incompatible batch weights.");
         }
-        if (first.quantized &&
+        if (first.quantized && first.group[0].Matrix.Device == null &&
             (first.options.Kernel == CpuKernel.Avx2 || first.options.InterleaveRows))
         {
             var blocks = first.input.Length / WeightMatrix.Block;
@@ -133,6 +133,11 @@ internal sealed class CpuMatVec
 
     private void Dispatch()
     {
+        if (group[0].Matrix.Device is { } device)
+        {
+            ProjectCuda(device);
+            return;
+        }
         if (chunks == 1)
             Process(0);
         else
@@ -160,11 +165,21 @@ internal sealed class CpuMatVec
             {
                 var stop = Math.Min(end, start + tile);
                 var t = 0;
-                if (length != 0 && packed.Length > 0 && (matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2))
+                if (length != 0 && packed.Length > 0 &&
+                    (matrix.Type != 8 || matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2))
                 {
                     var blocks = length / WeightMatrix.Block;
                     for (; t + 4 <= batchCount; t += 4)
                         matrix.MultiplyFour(start, packed.AsSpan(t / 4 * blocks, blocks),
+                            batch[t].group[i].Output.Span[start..stop],
+                            batch[t + 1].group[i].Output.Span[start..stop],
+                            batch[t + 2].group[i].Output.Span[start..stop],
+                            batch[t + 3].group[i].Output.Span[start..stop]);
+                }
+                else if (!options.Quantize && options.Kernel == CpuKernel.Neon && matrix.RowGroup == WeightMatrix.NeonRows)
+                {
+                    for (; t + 4 <= batchCount; t += 4)
+                        matrix.MultiplyFourFloat(start, batch[t].input, batch[t + 1].input, batch[t + 2].input, batch[t + 3].input,
                             batch[t].group[i].Output.Span[start..stop],
                             batch[t + 1].group[i].Output.Span[start..stop],
                             batch[t + 2].group[i].Output.Span[start..stop],

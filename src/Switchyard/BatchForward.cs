@@ -11,7 +11,7 @@ internal sealed partial class DenseModel
         private int batchLength, batchStart, layerIndex;
         private Action<int>? runStage;
         private Stage stage;
-        private enum Stage { QueryKeyValue, Commit, Attention, GateUp, Down }
+        private enum Stage { QueryKeyValue, Commit, Attention, GateUp, Down, DeviceFeedForward }
 
         public void Prefill(IReadOnlyList<int> ids, int start, int end, CancellationToken cancellation)
         {
@@ -77,8 +77,20 @@ internal sealed partial class DenseModel
                 // Each query still sees only the causal prefix and its own FP32 K/V.
                 Run(Stage.Commit);
                 Run(Stage.Attention);
-                Run(Stage.GateUp);
-                Run(Stage.Down);
+                var layer = owner.layers[layerIndex];
+                if (layer.Router == null && layer.Experts[0].Resident)
+                {
+                    Run(Stage.DeviceFeedForward);
+                    owner.DenseCuda(layer.Experts[0], lanes.AsSpan(0, batchLength));
+                }
+                else
+                {
+                    Run(Stage.GateUp);
+                    if (layer.Router == null)
+                        Run(Stage.Down);
+                    else
+                        EvaluateExperts(layer, lanes.AsSpan(0, batchLength), start, cancellation);
+                }
             }
             for (var t = 0; t < batchLength; t++)
             {
@@ -95,7 +107,7 @@ internal sealed partial class DenseModel
                 ProcessStage(0);
             else
                 owner.workers.Run(runStage ??= ProcessStage);
-            if (next != Stage.Commit)
+            if (next is not (Stage.Commit or Stage.DeviceFeedForward))
                 CpuMatVec.ProjectBatch(products, batchLength);
         }
 
@@ -126,14 +138,23 @@ internal sealed partial class DenseModel
                         AttendHeads(x, cache, pos, index, 0, jobs);
                         x.MatVec.Prepare(x.Attention, new CpuMatVec.Projection(layer.AttentionOutput, x.Projected));
                         break;
+                    case Stage.DeviceFeedForward:
                     case Stage.GateUp:
                         AddResidual(x.X, x.Projected);
                         owner.Normalize(x.X, layer.FeedForwardNorm, x.Normalized);
-                        x.MatVec.Prepare(x.Normalized, new(layer.Gate, x.Gate), new(layer.Up, x.Up));
+                        if (stage == Stage.DeviceFeedForward)
+                            break;
+                        if (layer.Router != null)
+                            x.MatVec.Prepare(x.Normalized, new CpuMatVec.Projection(layer.Router, x.RouterScores));
+                        else
+                        {
+                            var dense = layer.Experts[0];
+                            x.MatVec.Prepare(x.Normalized, new(dense.Gate, x.Gate), new(dense.Up, x.Up));
+                        }
                         break;
                     case Stage.Down:
                         Activate(x);
-                        x.MatVec.Prepare(x.Gate, new CpuMatVec.Projection(layer.Down, x.Projected));
+                        x.MatVec.Prepare(x.Gate, new CpuMatVec.Projection(layer.Experts[0].Down, x.Projected));
                         break;
                 }
             }

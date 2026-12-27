@@ -1,0 +1,257 @@
+using System.Runtime.InteropServices;
+using static Switchyard.CudaDriver;
+
+namespace Switchyard;
+
+internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null)
+{
+    public void CheckPlatform()
+    {
+        if (Device < 0 || WeightLimit is <= 0)
+            throw new ArgumentException("Expected a nonnegative device ordinal and a positive weight budget.");
+        if ((!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) || !Environment.Is64BitProcess)
+            throw new NotSupportedException("CUDA requires 64-bit Windows or Linux with an NVIDIA driver.");
+    }
+}
+internal sealed record CudaStats(string Device, long WeightBytes, long WorkspaceBytes, int Projections,
+    int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments);
+
+internal sealed partial class WeightMatrix
+{
+    internal CudaBackend? Device { get; set; }
+    internal ulong Address { get; set; }
+}
+
+// One model owns one nonblocking stream, a packed weight arena and fixed
+// scratch space. Context bindings are thread-local, including in Kestrel.
+internal sealed unsafe class CudaBackend : IDisposable
+{
+    private int device;
+    private nint context, stream, module, project, activate, round;
+    private nint host;
+    private ulong arena, scratch;
+    private readonly int capacity;
+    private long uploads, downloads, launches, deviceAssignments, hostAssignments;
+    private int projections, experts;
+    private readonly List<WeightMatrix> matrices = [];
+    public long WeightBytes { get; private set; }
+    public long Budget { get; private set; }
+    public long WorkspaceBytes { get; }
+    public string Name { get; private set; } = "";
+    public CudaStats Stats => new(Name, WeightBytes, WorkspaceBytes, projections, experts,
+        Interlocked.Read(ref launches), Interlocked.Read(ref uploads), Interlocked.Read(ref downloads),
+        Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments));
+
+    public void Routed(int onDevice, int total)
+    {
+        Interlocked.Add(ref deviceAssignments, onDevice);
+        Interlocked.Add(ref hostAssignments, total - onDevice);
+    }
+
+    public override string ToString() =>
+        $"CUDA          {Name} · {WeightBytes / 1048576.0:F2} MiB resident · {WorkspaceBytes / 1048576.0:F2} MiB scratch · {projections} matrices · {experts} experts";
+
+    public CudaBackend(CudaOptions options, int elements)
+    {
+        options.CheckPlatform();
+        capacity = elements;
+        WorkspaceBytes = checked(elements * sizeof(float));
+        try
+        {
+            Check(cuInit(0));
+            Check(cuDeviceGet(out device, options.Device));
+            var name = stackalloc byte[256];
+            Check(cuDeviceGetName(name, 256, device));
+            Name = Marshal.PtrToStringUTF8((nint)name) ?? $"Device {options.Device}";
+            Check(cuDevicePrimaryCtxRetain(out context, device));
+            using var scope = Enter();
+            using var source = typeof(CudaBackend).Assembly.GetManifestResourceStream("Switchyard.Projection.ptx")
+                ?? throw new InvalidDataException("Missing CUDA program.");
+            var image = new byte[source.Length + 1];
+            source.ReadExactly(image.AsSpan(0, image.Length - 1));
+            fixed (byte* ptx = image)
+                Check(cuModuleLoadData(out module, ptx));
+            Check(cuModuleGetFunction(out project, module, "project"));
+            Check(cuModuleGetFunction(out activate, module, "activate"));
+            Check(cuModuleGetFunction(out round, module, "round_q8"));
+            Check(cuStreamCreate(out stream, 1));
+            Check(cuMemAlloc_v2(out scratch, (nuint)WorkspaceBytes));
+            Check(cuMemAllocHost_v2(out host, (nuint)WorkspaceBytes));
+            Check(cuMemGetInfo_v2(out var free, out _));
+            var available = (long)free - Math.Max(256L << 20, (long)free / 10);
+            Budget = Math.Min(options.WeightLimit ?? long.MaxValue, available);
+        }
+        catch (Exception error)
+        {
+            Dispose();
+            if (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                throw new NotSupportedException("Install a compatible NVIDIA driver to use --cuda.", error);
+            throw;
+        }
+    }
+
+    // Place an entire projection group or expert together. Aligned offsets
+    // let thousands of small experts share a single device allocation.
+    internal void Reserve(bool expert, params ReadOnlySpan<WeightMatrix> group)
+    {
+        long size = 0;
+        foreach (var matrix in group)
+        {
+            if (matrix.RowGroup != 1)
+                throw new NotSupportedException("CUDA requires non-interleaved weights.");
+            size = checked(size + AlignedBytes(matrix));
+        }
+        if (size > Budget - WeightBytes)
+            return;
+        foreach (var matrix in group)
+            matrices.Add(matrix);
+        WeightBytes += size;
+        if (expert)
+            experts++;
+    }
+
+    private static long AlignedBytes(WeightMatrix matrix) => (matrix.RawBytes.Length + 255L) & ~255L;
+
+    internal void Upload()
+    {
+        if (WeightBytes == 0)
+            throw new NotSupportedException("No complete CUDA projection group fits the available weight budget.");
+        using var scope = Enter();
+        Check(cuMemAlloc_v2(out arena, (nuint)WeightBytes));
+        var address = arena;
+        foreach (var matrix in matrices)
+        {
+            var data = matrix.RawBytes;
+            fixed (byte* ptr = data)
+                Check(cuMemcpyHtoD_v2(address, ptr, (nuint)data.Length));
+            matrix.Device = this;
+            matrix.Address = address;
+            address += (ulong)AlignedBytes(matrix);
+            projections++;
+        }
+        Check(cuCtxSynchronize());
+    }
+
+    internal readonly ref struct Scope
+    {
+        private readonly Lock gate;
+
+        public Scope(CudaBackend owner)
+        {
+            gate = owner.gate;
+            gate.Enter();
+            try
+            {
+                ObjectDisposedException.ThrowIf(owner.context == 0, owner);
+                Check(cuCtxPushCurrent_v2(owner.context));
+            }
+            catch
+            {
+                gate.Exit();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            try { Check(cuCtxPopCurrent_v2(out _)); }
+            finally { gate.Exit(); }
+        }
+    }
+
+    private readonly Lock gate = new();
+    public Scope Enter() => new(this);
+
+    private int Offset(int index, int length)
+    {
+        if (index < 0 || length < 0 || length > capacity - index)
+            throw new ArgumentException("CUDA workspace exceeded.");
+        return index * sizeof(float);
+    }
+
+    public Span<float> Host(int index, int length) => new((void*)(host + Offset(index, length)), length);
+    private ulong At(int index, int length) => scratch + (ulong)Offset(index, length);
+
+    public void Copy(int index, int length, bool toDevice)
+    {
+        var p = host + Offset(index, length);
+        var address = At(index, length);
+        var bytes = length * sizeof(float);
+        if (toDevice)
+        {
+            Check(cuMemcpyHtoDAsync_v2(address, p, (nuint)bytes, stream));
+            Interlocked.Add(ref uploads, bytes);
+        }
+        else
+        {
+            Check(cuMemcpyDtoHAsync_v2(p, address, (nuint)bytes, stream));
+            Interlocked.Add(ref downloads, bytes);
+        }
+    }
+
+    public void Multiply(WeightMatrix matrix, int input, int output, int count)
+    {
+        if (matrix.Device != this)
+            throw new InvalidOperationException("CUDA projection is not resident.");
+        var address = matrix.Address;
+        int width = matrix.Columns, rows = matrix.Rows;
+        var x = At(input, checked(count * width));
+        var y = At(output, checked(count * rows));
+        var stride = matrix.Packed ? matrix.Stride : checked(width * sizeof(float));
+        var type = matrix.Type;
+        void** args = stackalloc void*[8] { &address, &x, &y, &width, &rows, &stride, &type, &count };
+        Check(cuLaunchKernel(project, (uint)(rows + 3) / 4, (uint)(count + 3) / 4, 1, 128, 1, 1, 0, stream, args, null));
+        Interlocked.Increment(ref launches);
+    }
+
+    public void Activate(int gate, int up, int n, bool quantized)
+    {
+        var g = At(gate, n);
+        var u = At(up, n);
+        void** args = stackalloc void*[3] { &g, &u, &n };
+        var grid = (uint)(n + 127) / 128;
+        Check(cuLaunchKernel(activate, grid, 1, 1, 128, 1, 1, 0, stream, args, null));
+        Interlocked.Increment(ref launches);
+        if (quantized)
+            Round(gate, n);
+    }
+
+    public void Round(int input, int n)
+    {
+        if (n % 32 != 0)
+            throw new ArgumentException("Expected full Q8 activation blocks.");
+        var x = At(input, n);
+        void** args = stackalloc void*[2] { &x, &n };
+        Check(cuLaunchKernel(round, (uint)(n + 127) / 128, 1, 1, 128, 1, 1, 0, stream, args, null));
+        Interlocked.Increment(ref launches);
+    }
+
+    public void Finish() => Check(cuStreamSynchronize(stream));
+
+    public void Dispose()
+    {
+        using var guard = gate.EnterScope();
+        if (context == 0)
+            return;
+        foreach (var matrix in matrices)
+            matrix.Device = null;
+        if (cuCtxPushCurrent_v2(context) == 0)
+        {
+            if (stream != 0)
+                cuStreamSynchronize(stream);
+            if (arena != 0)
+                cuMemFree_v2(arena);
+            if (scratch != 0)
+                cuMemFree_v2(scratch);
+            if (host != 0)
+                cuMemFreeHost(host);
+            if (stream != 0)
+                cuStreamDestroy_v2(stream);
+            if (module != 0)
+                cuModuleUnload(module);
+            cuCtxPopCurrent_v2(out _);
+        }
+        cuDevicePrimaryCtxRelease_v2(device);
+        context = 0;
+    }
+}

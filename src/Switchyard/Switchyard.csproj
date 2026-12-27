@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -10,6 +11,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <InternalsVisibleTo Include="Switchyard.Tests" />
+    <EmbeddedResource Include="Cuda/Projection.ptx" LogicalName="Switchyard.Projection.ptx" />
     <EmbeddedResource Include="Metal/Output.metal" LogicalName="Switchyard.Output.metal" />
   </ItemGroup>
 

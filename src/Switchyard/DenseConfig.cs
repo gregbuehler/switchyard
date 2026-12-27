@@ -8,6 +8,8 @@ internal sealed class DenseConfig
     public int Context { get; }
     public int Width { get; }
     public int Hidden { get; }
+    public int ExpertCount { get; }
+    public int ExpertsUsed { get; }
     public int Heads { get; }
     public int KvHeads { get; }
     public int HeadWidth { get; }
@@ -19,12 +21,13 @@ internal sealed class DenseConfig
     public DenseConfig(Gguf file)
     {
         var arch = file.Get<string>("general.architecture");
-        if (arch is not ("llama" or "qwen3") || file.Get($"{arch}.expert_count", 0u) != 0)
-            throw new NotSupportedException("This runner supports dense Llama and Qwen3 models.");
-        if (file.TensorTypes.Any(t => t is not (0 or 8)))
-            throw new NotSupportedException("This runner supports F32 and Q8_0 tensors.");
+        if (arch is not ("llama" or "qwen3" or "qwen3moe") ||
+            (arch != "qwen3moe" && file.Get($"{arch}.expert_count", 0u) != 0))
+            throw new NotSupportedException("This runner supports dense Llama, Qwen3 and Qwen3MoE models.");
+        if (file.TensorTypes.Any(t => !Gguf.IsSupportedType(t)))
+            throw new NotSupportedException("This runner supports F32, Q8_0, Q4_K, Q5_K and Q6_K tensors.");
 
-        IsQwen3 = arch == "qwen3";
+        IsQwen3 = arch is "qwen3" or "qwen3moe";
         if (IsQwen3
             ? file.Get<string>("tokenizer.ggml.model") != "gpt2" || file.Get<string>("tokenizer.ggml.pre") != "qwen2"
             : file.Get<string>("tokenizer.ggml.model") != "llama")
@@ -42,7 +45,21 @@ internal sealed class DenseConfig
             throw new InvalidDataException("Layer count exceeds the GGUF tensor count.");
         Context = Dimension("context_length");
         Width = Dimension("embedding_length");
-        Hidden = Dimension("feed_forward_length");
+        if (arch == "qwen3moe")
+        {
+            ExpertCount = Dimension("expert_count");
+            ExpertsUsed = Dimension("expert_used_count");
+            if (ExpertsUsed > ExpertCount)
+                throw new InvalidDataException("Active expert count exceeds the number of experts.");
+            if (file.Get($"{arch}.expert_shared_count", 0u) != 0 ||
+                !file.Get($"{arch}.expert_weights_norm", true))
+                throw new NotSupportedException("Expected normalized Qwen3MoE routing without shared experts.");
+            // Older exports specify only the active width across all selected experts.
+            var hidden = Dimension("feed_forward_length");
+            Hidden = Dimension("expert_feed_forward_length", hidden % ExpertsUsed == 0 ? hidden / ExpertsUsed : null);
+        }
+        else
+            Hidden = Dimension("feed_forward_length");
         Heads = Dimension("attention.head_count");
         KvHeads = Dimension("attention.head_count_kv", Heads);
         HeadWidth = Dimension("attention.key_length", !IsQwen3 && Width % Heads == 0 ? Width / Heads : null);
@@ -93,9 +110,19 @@ internal sealed class DenseConfig
                 total += Matrix(prefix + "attn_k.weight", Width, KvWidth);
                 total += Matrix(prefix + "attn_v.weight", Width, KvWidth);
                 total += Matrix(prefix + "attn_output.weight", QueryWidth, Width);
-                total += Matrix(prefix + "ffn_gate.weight", Width, Hidden);
-                total += Matrix(prefix + "ffn_up.weight", Width, Hidden);
-                total += Matrix(prefix + "ffn_down.weight", Hidden, Width);
+                if (ExpertCount == 0)
+                {
+                    total += Matrix(prefix + "ffn_gate.weight", Width, Hidden);
+                    total += Matrix(prefix + "ffn_up.weight", Width, Hidden);
+                    total += Matrix(prefix + "ffn_down.weight", Hidden, Width);
+                }
+                else
+                {
+                    total += file.StorageBytes(prefix + "ffn_gate_inp.weight", false, Width, ExpertCount);
+                    var expertBytes = LayerExpertBytes(file, prefix, cpu);
+                    hasPackedProduct |= expertBytes < 3L * Width * Hidden * ExpertCount * sizeof(float);
+                    total += expertBytes;
+                }
                 if (IsQwen3)
                 {
                     total += file.StorageBytes(prefix + "attn_q_norm.weight", false, HeadWidth);
@@ -103,8 +130,16 @@ internal sealed class DenseConfig
                 }
             }
             if (cpu.Quantize && !hasPackedProduct)
-                throw new ArgumentException("Q8 activations require at least one packed Q8_0 projection.");
+                throw new ArgumentException("Q8 activations require at least one packed projection.");
             return total;
         }
     }
+
+    public long ExpertBytes(Gguf file, LayerPlan plan, CpuOptions cpu) =>
+        ExpertCount == 0 ? 0 : plan.Layers.Sum(i => LayerExpertBytes(file, $"blk.{i}.", cpu));
+
+    private long LayerExpertBytes(Gguf file, string prefix, CpuOptions cpu) => checked(
+        file.StorageBytes(prefix + "ffn_gate_exps.weight", cpu.Packed, Width, Hidden, ExpertCount) +
+        file.StorageBytes(prefix + "ffn_up_exps.weight", cpu.Packed, Width, Hidden, ExpertCount) +
+        file.StorageBytes(prefix + "ffn_down_exps.weight", cpu.Packed, Hidden, Width, ExpertCount));
 }

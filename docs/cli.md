@@ -1,6 +1,6 @@
 # Switchyard CLI design
 
-**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). Use `run --chat` for Qwen3 history. Downloads, tuning and GPU serving are planned.
+**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). Use `run --chat` for Qwen3 history. CUDA serving is experimental. Downloads and automatic tuning are planned.
 
 ## Choose where inference runs
 
@@ -30,9 +30,9 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 
 ## Prompt caching
 
-Local interactive chat keeps one prompt prefix in RAM. The default limit is the smallest of 512 tokens, the model context and the number of KV positions that fit in 128 MiB. `--prompt-cache N` overrides this limit in tokens. Set it to zero to disable reuse. A one-shot command cannot reuse state across processes. Only prompt tokens enter the cache, so the next turn still evaluates the previous answer where it appears in the new history.
+Local interactive chat keeps recent prompt prefixes in RAM. The default is up to 512 distinct positions, capped at 128 MiB of KV and the aggregate context limit. `--prompt-cache N` overrides this limit in tokens. Set it to zero to disable reuse. A one-shot command cannot reuse state across processes. Only prompt tokens enter the cache, so the next turn still evaluates the previous answer where it appears in the new history.
 
-Servers and raw benchmarks default to zero. Configure [service caching](http-api.md#prompt-caching) on the host. Remote interactive chat sends a fresh `prompt_cache_key` for each conversation. `/clear` drops the local snapshot or rotates the remote key. It cannot erase server memory. Use `--stats` or `top` to see how many prompt tokens were reused.
+Servers and benchmarks default to zero. Set a token budget or use `--prompt-cache-mib N` to budget retained KV by size. `--prompt-cache-entries N` accepts 1–1,024 with an explicit budget, default 16. See [prefix sharing and eviction](prompt-cache.md). Configure [service caching](http-api.md#prompt-caching) on the host. Remote interactive chat sends a fresh `prompt_cache_key` for each conversation. `/clear` drops the local snapshot or rotates the remote key. It cannot erase server memory. Use `--stats` or `top` to see how many prompt tokens were reused.
 
 ```sh
 switchyard bench --batch-size 1 --activations q8
@@ -40,7 +40,7 @@ switchyard bench --batch-size 32 --activations q8
 switchyard bench --prompt-cache 512 --activations q8
 ```
 
-In the final command the warm-up populates the cache. The prefill timer includes restoring and saving prefixes and excludes tokenization and the output projection. Throughput counts newly evaluated positions and is omitted for a complete hit. Task and draft benchmarks reject this option. See the [comparison and reproduction steps](prefill.md).
+In the final command the warm-up populates the cache. The prefill timer includes restoring and saving prefixes and excludes tokenization and the output projection. Throughput counts newly evaluated positions and is omitted for a complete hit. Task runs keep a separate cache per thinking mode. Draft benchmarks reject caching. See the [comparison and reproduction steps](prefill.md).
 
 ## Effort
 
@@ -83,6 +83,8 @@ For raw prompts an active probability filter without an explicit temperature sel
 
 `--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [batched draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs`, a positional prompt and `--profile`.
 
+See the [workflow format](workflows.md) to measure multi-turn tasks and tool requests. Direct-only models skip the thinking baseline.
+
 ## CPU options
 
 Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the host's settings. `plan`, `bench`, interactive `/info` and the load log show the resolved settings.
@@ -91,11 +93,13 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | --- | --- | --- |
 | `--threads N` | Up to 4 | Limit the workers for matrix products and attention to 1 through the logical processor count visible to .NET. Small workloads use fewer workers. |
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
-| `--weights packed` | Packed | Keep Q8_0 matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
+| `--weights packed` | Packed | Keep Q8_0, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
 | `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
-| `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum retained prefix in tokens. `plan` estimates the additional KV storage for one snapshot. |
+| `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
 | `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
+
+[CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` reads metadata without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
@@ -127,7 +131,7 @@ When serving an altered target, require a distinct model ID such as `switchyard 
 
 ## Watch a service
 
-The current CPU view needs `serve --monitor`. It refreshes once a second and exits on Ctrl+C. The GPU metrics, interactive settings view, stale-data warnings, and reconnection behavior below are planned.
+Start the host with `serve --monitor`. The view refreshes once a second and exits on Ctrl+C. It shows CPU and RAM usage, prompt cache counters and, when enabled, CUDA device, resident weight bytes, expert count and kernel launches. Device-wide GPU utilization, interactive settings, stale-data warnings and reconnection are planned.
 
 `switchyard top` observes a local service. `switchyard top --remote my-server` shows the same view from another machine. Neither command starts a server or loads a model. Use `switchyard status --remote my-server --json` for a single machine-readable snapshot.
 

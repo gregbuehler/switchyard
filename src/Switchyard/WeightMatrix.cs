@@ -1,13 +1,14 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Switchyard;
 
-// Each row is either contiguous FP32 or a whole number of GGUF Q8_0 blocks.
+// Each row is either contiguous FP32 or a whole number of GGUF blocks.
 // Only the requested embedding row is expanded. A tied output shares this owner.
-internal sealed class WeightMatrix
+internal sealed partial class WeightMatrix
 {
     public const int Block = 32;
     public const int BlockBytes = sizeof(ushort) + Block;
@@ -15,14 +16,19 @@ internal sealed class WeightMatrix
     public int Columns { get; }
     public int Rows { get; }
     public int Stride { get; }
+    public uint Type { get; }
+    public ReadOnlySpan<byte> RawBytes => blocks != null ? blocks : MemoryMarshal.AsBytes(values.AsSpan());
     public bool Packed => blocks != null;
     public int RowGroup { get; } = 1;
     private readonly byte[]? blocks;
     private readonly float[]? values;
 
-    public MetalOutput CreateMetalOutput(bool quantized) =>
-        new(Columns, Rows, RowGroup, blocks ?? throw new NotSupportedException(
-            "--metal-output requires packed Q8_0 vocabulary weights."), quantized);
+    public MetalOutput CreateMetalOutput(bool quantized)
+    {
+        if (Type != 8)
+            throw new NotSupportedException("--metal-output requires packed Q8_0 vocabulary weights.");
+        return new(Columns, Rows, RowGroup, blocks!, quantized);
+    }
 
     public WeightMatrix(int columns, int rows, float[] data)
     {
@@ -32,17 +38,24 @@ internal sealed class WeightMatrix
     }
 
     public WeightMatrix(int columns, int rows, byte[] data, bool interleave = false)
+        : this(columns, rows, data, 8, interleave) { }
+
+    internal WeightMatrix(int columns, int rows, byte[] data, uint type, bool interleave)
     {
-        if (columns <= 0 || columns % Block != 0 || rows <= 0 ||
-            data.Length != checked(columns / Block * BlockBytes * rows))
-            throw new ArgumentException("Invalid Q8_0 matrix.");
-        (Columns, Rows, Stride, blocks) = (columns, rows, columns / Block * BlockBytes, data);
-        if (interleave && rows % NeonRows == 0)
+        var (size, bytes) = BlockFormat(type);
+        if (columns <= 0 || columns % size != 0 || rows <= 0 ||
+            data.Length != checked(columns / size * bytes * rows))
+            throw new ArgumentException("Invalid packed matrix.");
+        (Columns, Rows, Stride, blocks, Type) = (columns, rows, columns / size * bytes, data, type);
+        if (type == 8 && interleave && rows % NeonRows == 0)
         {
             RowGroup = NeonRows;
             Interleave(data);
         }
     }
+
+    internal static (int Elements, int Bytes) BlockFormat(uint type) =>
+        type == 8 ? (Block, BlockBytes) : (KQuant.Block, KQuant.BlockBytes(type));
 
     // Transpose whole Q8_0 blocks within groups of eight rows. The scale and
     // signed bytes stay together. Scratch holds only one group at a time.
@@ -74,6 +87,8 @@ internal sealed class WeightMatrix
             throw new ArgumentException("Invalid embedding row or output width.");
         if (blocks == null)
             values.AsSpan(row * Columns, Columns).CopyTo(output);
+        else if (Type != 8)
+            KQuant.Expand(Type, blocks.AsSpan(row * Stride, Stride), output);
         else
         {
             var lane = row % RowGroup;
@@ -92,14 +107,27 @@ internal sealed class WeightMatrix
         }
     }
 
+    internal void MultiplyFourFloat(int first, ReadOnlySpan<float> x0, ReadOnlySpan<float> x1,
+        ReadOnlySpan<float> x2, ReadOnlySpan<float> x3, Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+    {
+        if (Type != 8 || blocks == null || !AdvSimd.Arm64.IsSupported || first < 0 || first > Rows - a.Length
+            || x0.Length != Columns || x1.Length != Columns || x2.Length != Columns || x3.Length != Columns
+            || RowGroup != NeonRows || first % RowGroup != 0 || a.Length % RowGroup != 0
+            || a.Length != b.Length || a.Length != c.Length || a.Length != d.Length)
+            throw new ArgumentException("Invalid batched FP32 projection.");
+        CpuKernels.FourPackedNeon(blocks.AsSpan(first * Stride, a.Length * Stride), x0, x1, x2, x3, a, b, c, d);
+    }
+
     internal void MultiplyFour(int first, ReadOnlySpan<CpuKernels.Quartet> inputs,
         Span<float> a, Span<float> b, Span<float> c, Span<float> d)
     {
-        if (blocks == null || inputs.Length != Columns / Block || first % RowGroup != 0 ||
+        if (blocks == null || inputs.Length != Columns / Block || first < 0 || first > Rows - a.Length || first % RowGroup != 0 ||
             a.Length % RowGroup != 0 || a.Length != b.Length || a.Length != c.Length || a.Length != d.Length)
             throw new ArgumentException("Invalid four-way projection.");
         var data = blocks.AsSpan(first * Stride, a.Length * Stride);
-        if (RowGroup == NeonRows && Dp.IsSupported)
+        if (Type != 8)
+            KQuant.MultiplyFour(Type, data, inputs, a, b, c, d);
+        else if (RowGroup == NeonRows && Dp.IsSupported)
             CpuKernels.FourNeon(data, inputs, a, b, c, d);
         else if (RowGroup == 1 && Avx2.IsSupported)
             CpuKernels.FourAvx(data, inputs, a, b, c, d);
@@ -120,7 +148,9 @@ internal sealed class WeightMatrix
             if (!quantized.IsEmpty && (quantized.Length != Columns || scales.Length != Columns / Block))
                 throw new ArgumentException("Invalid Q8 activation dimensions.");
 
-            if (RowGroup == NeonRows)
+            if (Type != 8)
+                KQuant.Multiply(Type, kernel, data, input, quantized, scales, result);
+            else if (RowGroup == NeonRows)
             {
                 if (kernel != CpuKernel.Neon || !AdvSimd.Arm64.IsSupported ||
                     first % NeonRows != 0 || result.Length % NeonRows != 0)

@@ -1,6 +1,6 @@
 # HTTP API proposal
 
-**Status** — The [CPU host](../README.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. Models without this adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. Active tool requests and tool history return `400 unsupported_tools`. The function exchange below is a release goal.
+**Status** — The [inference service](../README.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. The [Qwen3-Coder adapter](moe.md) handles direct text chat. Models without a supported chat adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. The switchable Qwen3 template supports [function calls](#function-calling) in JSON and SSE. Other adapters return `400 unsupported_tools` for active tools or tool history.
 
 **Effort.** For Qwen3, `reasoning_effort` accepts `none` (default), `minimal`, `low`, `medium`, `high` or `xhigh`. Switchyard maps these to [fractions of the output limit](cli.md#effort). With `"max_completion_tokens": 128` and `"reasoning_effort": "medium"`, the thinking block can use at most 64 tokens. The legacy `enable_thinking` boolean works alone. True permits the model to spend the entire output allowance on thinking. False requests direct answers.
 
@@ -25,14 +25,14 @@ The host owns [inference controls](inference-options.md). Give an altered target
 
 ## Prompt caching
 
-`serve --prompt-cache 1024` keeps up to 1,024 tokens of the last eligible rendered prompt in RAM, bounded by the model context. The default is off. Keep sending complete messages. A hit saves prefill work and leaves context limits, stop handling, sampling and output budgets unchanged.
+`serve --prompt-cache 1024` keeps up to 1,024 distinct prefix positions across recent prompts in RAM. See the [multi-entry cache](prompt-cache.md) for memory sizing and eviction. The default is off. Keep sending complete messages. A hit saves prefill work and leaves context limits, stop handling, sampling and output budgets unchanged.
 
-- The optional string `prompt_cache_key` restricts reuse to a matching key. Omitted keys share one default namespace. Switching keys replaces the single entry on successful prefill.
+- The optional string `prompt_cache_key` restricts reuse to a matching key. Omitted keys share one default namespace. Separate keys share the total budget. Their token prefixes are isolated.
 - Set `"cache_prompt": false` to bypass lookup and replacement. True permits reuse only when enabled on the host. The `store` option concerns persistent storage and does not control this cache.
 - With caching enabled, `usage.prompt_tokens_details.cached_tokens` counts reused positions, including zero on a miss or bypass. `prompt_tokens` and `total_tokens` include cached positions. Streaming requests receive the same fields in the final usage chunk with `stream_options.include_usage`.
 - The snapshot contains matching token IDs, their KV state and the final activation of a fully retained prompt. Generated answers and random state stay private to the request. A completed prefill can remain cached after a disconnect during decoding.
 
-Enable this feature only for trusted callers. Keys are client-supplied and provide no access control. Latency and hit counts can reveal whether a prefix was recently used. Restarting the host clears the entry.
+Enable this feature only for trusted callers. Keys are client-supplied and provide no access control. Latency and hit counts can reveal whether a prefix was recently used. Restarting the host clears all entries.
 
 ## Text chat
 
@@ -58,23 +58,28 @@ Enable this feature only for trusted callers. Keys are client-supplied and provi
 
 ## Function calling
 
-Enable functions per model when its adapter can render function definitions, parse generated calls, and render the history containing their results. Test those capabilities with the actual template and weights. Record verified features per served model. Treat model discovery as a list of IDs. A request for an unsupported feature returns a structured error before generation.
+The [Qwen3 adapter](../src/Switchyard/QwenTools.cs) reads the fixed instructions around function definitions from the GGUF's switchable hybrid template. It recognizes Qwen3's JSON calls inside `<tool_call>` markers. The Coder XML format and models without a matching template remain unsupported. Check the served model's capability before relying on a function exchange. Model discovery lists IDs.
+
+Switchyard never executes functions. The caller validates the returned arguments against its schema, authorizes the operation and supplies each result by ID. The service checks the name and object syntax only.
 
 1. **Offer.** Accept `tools` entries of type `function` with a unique name, optional description, and JSON Schema parameters. `tool_choice` defaults to `auto` with tools and `none` otherwise. In `auto` the model may answer normally. In `none` withhold function definitions and emit no calls for that turn. A text-only model rejects requests for active tools or tool history with `400 unsupported_tools`.
 2. **Call.** Parse the model's native output in its adapter, including delimiters split across tokens. Validate the name against the offered functions and parse the arguments as a JSON object before exposing a call. Give each call a unique ID. In JSON return `message.tool_calls` and `finish_reason: "tool_calls"`. Arguments on the wire are a JSON **string**.
 3. **Execute.** The client waits for a successful `tool_calls` finish, checks the arguments against its schema and permissions, executes the function, then resubmits the history including the assistant message and a `tool` message per call. Each result carries text and a `tool_call_id`. Reject duplicate, missing, or unmatched results. A tool-only assistant message may have null or omitted content.
 4. **Continue.** Render the history, including tool results, into the next prompt. The model may answer or request another call. The message history carries all state needed to continue.
 
-For example, the client offers a lookup function with the following request.
+This lookup request exercised the pinned Qwen3-0.6B Q8_0 model with Q8 activations. A different prompt or sampling policy may produce an ordinary answer under `auto`.
 
 ```json
 {
   "model": "example-chat",
-  "messages": [{"role": "user", "content": "Look up the color."}],
+  "messages": [{"role": "user", "content": "Call lookup with key \"color\". Then return only the value."}],
+  "temperature": 0,
+  "max_tokens": 100,
   "tools": [{
     "type": "function",
     "function": {
       "name": "lookup",
+      "description": "Look up a value for the supplied key.",
       "parameters": {
         "type": "object",
         "properties": {"key": {"type": "string"}},
@@ -101,7 +106,7 @@ If the model requests `lookup`, the client runs it and appends the assistant cal
 ]
 ```
 
-Support one call per turn as the minimum. Preserve distinct IDs and ordering when a model supports multiple calls. Limit each turn to one call when `parallel_tool_calls: false`. Accept `tool_choice: "required"`, named choices, or strict schemas only when the adapter can enforce them. Reject unsupported guarantees before generation. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
+Function names must contain 1–64 ASCII letters, digits, underscores or hyphens. Multiple calls receive separate IDs. The adapter pairs out-of-order results with the original calls by ID and renders them in call order. With `parallel_tool_calls: false` a second generated call fails the entire set. The server rejects `tool_choice: "required"`, named choices and strict schemas before generation. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
 
 ## Response and failure semantics
 
@@ -125,8 +130,10 @@ Run the same tests with each applicable execution backend. Use raw HTTP to verif
 | Failure and recovery | Cover unsupported tools, invalid history, malformed or truncated model calls, overflow, unknown model, busy slot, and disconnect during prefill and decode. The next request starts cleanly. |
 | Pi | Configure `openai-completions` with the served ID and limits. Check plain chat with `--no-tools` and a read-only file lookup with `--tools read` on a tool-capable model. [Pi configuration](https://docs.earendil.com/pi/latest/models-configuration) |
 
-The OpenAI JavaScript SDK 7.82.1 and Pi 1.12.0 were checked against a temporary fixture server. The SDK parsed discovery, JSON, SSE usage, and a function exchange. It surfaced `404 model_not_found`, `400 unsupported_tools`, and both JSON and streaming `invalid_tool_call` errors. Pi sent text parts, `store: false` and a request for streamed usage, then completed a streamed read call and returned its result by ID. Repeat these checks against Switchyard before claiming support.
+The OpenAI JavaScript SDK 7.82.1 and Pi 1.12.0 were checked against a temporary fixture server. The SDK parsed discovery, JSON, SSE usage, and a function exchange. It surfaced `404 model_not_found`, `400 unsupported_tools`, and both JSON and streaming `invalid_tool_call` errors. Pi sent text parts, `store: false` and a request for streamed usage, then completed a streamed read call and returned its result by ID. The checks below use Switchyard itself.
 
 The same SDK passed discovery, one-message JSON and streaming completions, matching usage, and the unsupported-tools error against the actual TinyStories service. Against Qwen3-0.6B Q8_0 it also passed a two-turn history with developer instructions and text parts, seeded JSON and SSE equivalence, visible stops, hidden reasoning and invalid options. These are protocol checks. Model answer quality is measured [separately](qwen-quality.md).
 
-Pi 1.12.0 streamed a text reply against the same Qwen3 host using `openai-completions`, the `/v1` base URL, the served model ID, a 40,960-token context and a 64-token output cap. This check used `--no-tools --no-session`. The real-model function exchange remains pending.
+Pi 1.12.0 streamed a text reply against the same Qwen3 host using `openai-completions`, the `/v1` base URL, the served model ID, a 40,960-token context and a 64-token output cap. This check used `--no-tools --no-session`. The full Pi CLI read-tool check remains pending.
+
+Using the Qwen3-0.6B Q8_0 service with the example request, OpenAI JavaScript SDK 7.82.1 received the lookup in JSON and SSE, then supplied fresh results (`mauve` and `lavender`) by ID. Both final answers contained the supplied values. Pi’s `@earendil-works/pi-ai` 1.12.0 `openai-completions` provider completed a streamed exchange with the client-provided value `indigo`. The [function tests](../tests/Switchyard.Tests/FunctionTests.cs) cover a real Qwen3 exchange, a scripted GGUF, malformed or truncated output, parallel calls, ordinary answers and split delimiters.

@@ -89,7 +89,11 @@ public sealed class ServiceTests : IAsyncLifetime
         Assert.Equal(0, await Cached("second", false));
         Assert.Equal(2, await Cached("first"));
         Assert.Equal(0, await Cached("second"));
-        Assert.Equal(0, await Cached("first"));
+        Assert.Equal(2, await Cached("first"));
+        Assert.Equal(2, await Cached("second"));
+        var status = await client.GetFromJsonAsync<ServiceStatus>("switchyard/v1/status");
+        Assert.Equal(new PromptCacheStats(16, 16, 2, 4, 4 * model.KvBytesPerToken, 4, 2, 0, 4),
+            status!.PromptCache);
     }
 
     [Fact]

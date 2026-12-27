@@ -52,7 +52,7 @@ internal static class ModelLibrary
     {
         using var file = new Gguf(path);
         var arch = file.Get<string>("general.architecture");
-        var types = file.TensorTypes.Select(t => t switch { 0 => "F32", 8 => "Q8_0", _ => $"type {t}" });
+        var types = file.TensorTypes.Select(t => t switch { 0 => "F32", 8 => "Q8_0", 12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", _ => $"type {t}" });
         Console.WriteLine($"File          {path} ({new FileInfo(path).Length / 1048576.0:F1} MiB)");
         Console.WriteLine($"Architecture  {arch}");
         Console.WriteLine($"Layers        {file.Get(arch + ".block_count", 0u)}");
@@ -62,6 +62,8 @@ internal static class ModelLibrary
         try
         {
             var config = new DenseConfig(file);
+            if (config.ExpertCount > 0)
+                Console.WriteLine($"Experts       {config.ExpertsUsed} of {config.ExpertCount} per token per layer · {config.Hidden} hidden");
             Console.WriteLine($"Attention     {config.Heads} query / {config.KvHeads} KV heads × {config.HeadWidth}");
         }
         catch (NotSupportedException error)

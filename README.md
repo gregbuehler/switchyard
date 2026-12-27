@@ -1,6 +1,6 @@
 # Switchyard
 
-Switchyard is a C# inference engine for local models. Run a GGUF on CPU, [chat with Qwen3](#qwen3-thinking-and-answer-quality), or serve streaming Chat Completions over HTTP. The longer-term goal is to serve MoE models larger than GPU memory.
+Switchyard is a C# inference engine for local models. Run dense and mixture-of-experts GGUFs on CPU, offload selected weights to NVIDIA GPUs, or serve streaming Chat Completions over HTTP. The [experimental CUDA backend](docs/cuda.md) can split a model across host RAM and VRAM.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
 - [CLI design](docs/cli.md) describes standalone and remote inference, model selection, and `switchyard top`.
@@ -60,7 +60,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"stories15m","messages":[{"role":"user","content":"Once upon a time"}],"temperature":0,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-Set `stream` to false and omit `stream_options` for a single JSON response. The [Chat Completions endpoint](docs/http-api.md) accepts one raw user message for TinyStories or full text history for a supported Qwen3 chat model. The client supplies history on each request. Concurrent generation requests return `429`. Function calling and hybrid serving remain in development.
+Set `stream` to false and omit `stream_options` for a single JSON response. The [Chat Completions endpoint](docs/http-api.md) accepts one raw user message for TinyStories or full text history for a supported Qwen3 chat model. The client supplies history on each request. Concurrent generation requests return `429`. [Function calls](docs/http-api.md#function-calling) are available on supported Qwen3 hybrid chat templates. The Qwen3-Coder adapter currently handles direct text chat.
 
 The CLI accepts service root URLs or names saved in `~/.switchyard/remotes.json`. A remote client needs no weights. The monitor reports CPU, resident RAM, phase, token counts, first-token latency, and decode rate. Press Ctrl+C to leave it.
 
@@ -98,20 +98,32 @@ switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 
 `plan` reads metadata and estimates weight storage and KV bytes per position. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median prefill time, first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. Skipping and looping can change the text. They are available only in `plan` and `bench`.
 
-Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads, and keeps Q8_0 matrices packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
+Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads by default, and keeps Q8_0 and [K-quant matrices](docs/k-quants.md) packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
 
 KV history defaults to FP32. `--kv-cache f16` halves history storage and can change the output. The [sustained decode measurements](docs/sustained-decode.md) compare both modes. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit.
 
+### Packed MoE and CUDA
+
+```sh
+model=models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+switchyard inspect "$model"
+switchyard plan "$model" --cuda-mib 4096
+switchyard bench "$model" --cuda-mib 4096 --activations q8 --max-tokens 32 --profile
+switchyard serve "$model" --cuda --model-id coder --prompt-cache-mib 256 --monitor
+```
+
+The [Qwen3MoE runner](docs/moe.md) groups routed tokens by expert. All weights must fit in host memory. Use `--cuda` for automatic placement, `--cuda-mib N` to cap the GPU weight copy, or omit both for CPU execution. CUDA kernels ship with the executable. See [requirements, measurements and limitations](docs/cuda.md).
+
 ### Prompt caching
 
-Switchyard processes up to 32 prompt tokens together. Local interactive `run --chat` also reuses the matching token prefix from the previous prompt. Use `--stats` to see the hit count and `/clear` to discard local history and cached state.
+Switchyard processes up to 32 prompt tokens together. Local interactive `run --chat` also reuses the longest matching token prefix from retained prompts. Use `--stats` to see the hit count and `/clear` to discard local history and cached state.
 
 ```sh
 switchyard plan Qwen3-0.6B-Q8_0 --prompt-cache 1024
 switchyard serve Qwen3-0.6B-Q8_0 --model-id qwen --prompt-cache 1024 --monitor
 ```
 
-Server caching is opt-in. Use it on a trusted host. One in-memory entry holds up to the specified number of prompt tokens. Each request still supplies its full history. See [cache controls and usage](docs/http-api.md#prompt-caching) and [measurements against llama.cpp](docs/prefill.md).
+Server caching is opt-in. Use it on a trusted host. The [in-memory cache](docs/prompt-cache.md) shares prefix pages across up to 16 prompts by default. The token budget applies across all retained prompts. Each request still supplies its full history. See [cache controls and usage](docs/http-api.md#prompt-caching) and [measurements against llama.cpp](docs/prefill.md).
 
 ### Qwen3 thinking and answer quality
 
@@ -130,6 +142,15 @@ switchyard bench --tasks tests/qwen-tasks.json --effort low --activations q8 --m
 `bench --tasks` scores [exact answers and executable regex tests](tests/qwen-tasks.json). Omit `--effort` to compare the direct and unrestricted thinking baselines. It reports correct answers per minute, elapsed time and tokens per correct answer, including failed attempts. `--report` writes per-task metrics to a new JSON file. See the [four-model results](docs/qwen-quality.md) and [earlier greedy measurements](docs/attention.md#time-and-tokens-per-correct-answer).
 
 Chat and task runs use [Qwen3 sampling defaults](docs/cli.md#sampling) and a shared 256-token budget for thinking and answering. Override with `--temperature 0` for greedy output. Local `run` without chat and raw `bench` still default to greedy completion with 24 tokens. The HTTP host applies the supported Qwen3 template automatically.
+
+### Multi-turn and function benchmarks
+
+```sh
+switchyard bench --tasks tests/qwen-workflows.json --effort none --temperature 0 \
+  --max-tokens 64 --prompt-cache 512 --activations q8 --report workflows.json
+```
+
+The [workflow benchmark](docs/workflows.md) grades whole conversations, checks tool arguments, supplies fixed results and charges all attempts to time per success.
 
 ### Experimental draft benchmark
 
@@ -159,4 +180,4 @@ python3 tests/smoke.py
 
 The .NET tests use a tiny generated GGUF. When the downloaded fixtures are present they also check TinyStories continuations and Qwen3 tokenization, greedy tokens, and selected logits. The Python 3.9+ smoke test uses the standard library, the Release build, and TinyStories. It starts its own server on an ephemeral port and checks streaming, busy responses, cancellation, and recovery.
 
-The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 dense Llama (SentencePiece) and Qwen3 (byte-level BPE) models with F32 and Q8_0 tensors.
+The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 Llama (SentencePiece), Qwen3 and Qwen3MoE (byte-level BPE) models with F32, Q8_0 and [Q4_K, Q5_K and Q6_K](docs/k-quants.md) tensors.

@@ -33,7 +33,12 @@ internal sealed class Options
         CPU options for local run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
           --batch-size N                   prompt tokens per batch (1 to 128, default 32)
-          --prompt-cache N                 retain up to N prefix tokens in RAM (0 disables)
+          --prompt-cache N                 total retained prefix tokens (0 disables)
+          --prompt-cache-mib N             alternatively limit retained KV by MiB
+          --prompt-cache-entries N         maximum cached prompts (default 16)
+          --cuda                           offload projections to NVIDIA (experimental)
+          --cuda-device N                  select device ordinal (default 0, implies --cuda)
+          --cuda-mib N                     cap resident weight MiB (implies --cuda)
           --kernel auto|scalar|neon|avx2    default auto
           --weights packed|f32              keep Q8_0 packed by default
           --activations f32|q8              Q8 is approximate and requires packed weights
@@ -52,6 +57,20 @@ internal sealed class Options
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
     public int? PromptCacheTokens { get; private set; }
+    public int? PromptCacheMiB { get; private set; }
+    public int PromptCacheEntries { get; private set; } = 16;
+    public CudaOptions? Cuda { get; private set; }
+
+    public int CacheTokens(long bytesPerToken, int context, bool interactiveChat = false)
+    {
+        var tokens = PromptCacheTokens ?? (PromptCacheMiB is int mib
+            ? (int)Math.Min(int.MaxValue, (mib * 1048576L) / bytesPerToken)
+            : interactiveChat ? (int)Math.Min(512, 128L * 1048576 / bytesPerToken) : 0);
+        if (tokens == 0 && PromptCacheMiB > 0)
+            throw new ArgumentException("The requested cache cannot fit a single KV position.");
+        return DenseModel.PromptCacheCapacity(tokens, context, PromptCacheEntries);
+    }
+
     public Reasoning Reasoning { get; private set; }
     public bool? Thinking => Reasoning.Mode;
     public bool Chat { get; private set; }
@@ -125,6 +144,27 @@ internal sealed class Options
             switch (flag)
             {
                 case "--batch-size" when cpuCommand: batchSize = Integer(); break;
+                case "--cuda" when cpuCommand: options.Cuda ??= new(); break;
+                case "--cuda-device" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { Device = Integer() };
+                    if (options.Cuda.Device < 0)
+                        throw new ArgumentException("Expected a nonnegative CUDA device ordinal.");
+                    break;
+                case "--cuda-mib" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { WeightLimit = (long)Integer() << 20 };
+                    if (options.Cuda.WeightLimit <= 0)
+                        throw new ArgumentException("Expected a positive CUDA weight budget in MiB.");
+                    break;
+                case "--prompt-cache-entries" when cpuCommand:
+                    options.PromptCacheEntries = Integer();
+                    if (options.PromptCacheEntries is < 1 or > 1024)
+                        throw new ArgumentException("Use 1 to 1024 prompt cache entries.");
+                    break;
+                case "--prompt-cache-mib" when cpuCommand:
+                    options.PromptCacheMiB = Integer();
+                    if (options.PromptCacheMiB < 0)
+                        throw new ArgumentException("Use a nonnegative prompt cache size in MiB.");
+                    break;
                 case "--prompt-cache" when cpuCommand:
                     options.PromptCacheTokens = Integer();
                     if (options.PromptCacheTokens < 0)
@@ -218,14 +258,20 @@ internal sealed class Options
             }
         }
 
-        if (options.PromptCacheTokens != null && (options.Tasks != null || options.DraftModel != null))
-            throw new ArgumentException("Use --prompt-cache with a raw benchmark, plan, local run or service.");
-        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size", "--prompt-cache"]))
+        var cacheOption = seen.Overlaps(["--prompt-cache", "--prompt-cache-mib", "--prompt-cache-entries"]);
+        if (options.PromptCacheTokens != null && options.PromptCacheMiB != null)
+            throw new ArgumentException("Choose either --prompt-cache or --prompt-cache-mib.");
+        if (seen.Contains("--prompt-cache-entries") && options.PromptCacheTokens == null && options.PromptCacheMiB == null)
+            throw new ArgumentException("Set a token or MiB budget with --prompt-cache-entries.");
+        if (options.Cuda != null && options.MetalOutput)
+            throw new ArgumentException("Choose either CUDA or Metal.");
+        if (options.Remote != null && (options.Cuda != null || cacheOption ||
+            seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size"])))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
         options.Sampling.Validate();
         if (options.DraftModel == null && seen.Contains("--draft-tokens"))
             throw new ArgumentException("--draft-tokens requires --draft-model.");
-        if (options.DraftModel != null && (options.Tasks != null || options.Profile || options.MetalOutput ||
+        if (options.DraftModel != null && (cacheOption || options.Cuda != null || options.Tasks != null || options.Profile || options.MetalOutput ||
             options.Skip != null || options.Loop != null || options.Sampling != new SamplingOptions()))
             throw new ArgumentException("Use --draft-model with a raw greedy CPU benchmark and unmodified layers.");
         if (options.Command == "bench" && options.Tasks == null && (options.Report != null || options.Thinking != null))

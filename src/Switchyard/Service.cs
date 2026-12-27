@@ -12,25 +12,27 @@ namespace Switchyard;
 
 internal static class Service
 {
-    public static async Task Run(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0)
+    public static async Task Run(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
+        int promptCacheEntries = 16)
     {
         if (promptCacheTokens > 0)
         {
-            var capacity = Math.Min(promptCacheTokens, model.ContextLength);
-            Console.Error.WriteLine($"Prompt cache · {capacity} tokens · up to {checked(model.KvBytesPerToken * capacity) / 1048576.0:F2} MiB additional KV");
+            var capacity = DenseModel.PromptCacheCapacity(promptCacheTokens, model.ContextLength, promptCacheEntries);
+            Console.Error.WriteLine($"Prompt cache · {promptCacheEntries} entries · {capacity} tokens · up to {checked(model.KvBytesPerToken * capacity) / 1048576.0:F2} MiB additional KV");
         }
         // Exercise the loaded weights before publishing the endpoint.
         var warmup = model.CreateSession("a", 1);
         warmup.Prefill(default);
         warmup.Decode(default);
 
-        await using var app = Create(model, id, port, monitor, promptCacheTokens);
+        await using var app = Create(model, id, port, monitor, promptCacheTokens, promptCacheEntries);
         await app.StartAsync();
         Console.Error.WriteLine($"Serving {id} at {app.Urls.Single()}");
         await app.WaitForShutdownAsync();
     }
 
-    public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0)
+    public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
+        int promptCacheEntries = 16)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
@@ -42,13 +44,17 @@ internal static class Service
             server.Listen(IPAddress.Loopback, port);
             server.Limits.MaxRequestBodySize = 64 * 1024;
         });
-        var cache = model.CreatePromptCache(promptCacheTokens);
+        var cache = model.CreatePromptCache(promptCacheTokens, promptCacheEntries);
         var activity = new ActivitySnapshot(id, model.ContextLength);
         if (monitor)
             builder.Services.AddHostedService(_ => activity);
         var app = builder.Build();
         if (monitor)
-            app.MapGet("/switchyard/v1/status", () => activity.Read());
+            app.MapGet("/switchyard/v1/status", () => activity.Read() with
+            {
+                PromptCache = cache?.Stats,
+                Cuda = model.Cuda?.Stats
+            });
 
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         app.MapGet("/v1/models", () => new
@@ -161,12 +167,36 @@ internal static class Service
             usage["completion_tokens_details"] = new { reasoning_tokens = turn.ThinkingTokens };
         if (!stream)
         {
-            var message = new { role = "assistant", content = content!.ToString() };
+            var text = content!.ToString();
+            object message = session.ToolCalls.Length == 0
+                ? new { role = "assistant", content = text }
+                : new
+                {
+                    role = "assistant",
+                    content = text.Length > 0 ? text : null,
+                    tool_calls = session.ToolCalls.Select(call => new
+                    {
+                        id = call.Id,
+                        type = "function",
+                        function = new { name = call.Name, arguments = call.Arguments }
+                    })
+                };
             var choices = new[] { new { index = 0, message, finish_reason = session.FinishReason, logprobs = (object?)null } };
             await response.WriteAsJsonAsync(new { id, created, model, @object = "chat.completion", choices, usage }, cancellation);
             return;
         }
 
+        if (session.ToolCalls.Length > 0)
+        {
+            var calls = session.ToolCalls.Select((call, index) => new
+            {
+                index,
+                id = call.Id,
+                type = "function",
+                function = new { name = call.Name, arguments = call.Arguments }
+            });
+            await Chunk(new { tool_calls = calls });
+        }
         await Chunk(new { }, session.FinishReason);
         if (includeUsage)
             await SendEvent(response, new { id, created, model, @object = "chat.completion.chunk", choices = Array.Empty<object>(), usage }, cancellation);

@@ -44,16 +44,17 @@ internal sealed class KvCache
 
     // Head-major caches may have different position capacities. Copy the
     // stored representation directly, without rounding half values again.
-    public void CopyPrefixTo(KvCache target, int count)
+    public void CopyRangeTo(KvCache target, int sourceStart, int targetStart, int count)
     {
         if (target.width != width || target.headWidth != headWidth || (target.keys == null) != (keys == null)
-            || count < 0 || count > Math.Min(headStride, target.headStride) / headWidth)
-            throw new ArgumentException("Incompatible KV prefix.");
+            || sourceStart < 0 || targetStart < 0 || count < 0
+            || count > headStride / headWidth - sourceStart || count > target.headStride / headWidth - targetStart)
+            throw new ArgumentException("Incompatible KV range.");
         var size = count * headWidth;
         for (var head = 0; head < width / headWidth; head++)
         {
-            var src = HeadOffset(head);
-            var dst = target.HeadOffset(head);
+            var src = HeadOffset(head) + sourceStart * headWidth;
+            var dst = target.HeadOffset(head) + targetStart * headWidth;
             if (keys != null)
             {
                 keys.AsSpan(src, size).CopyTo(target.keys.AsSpan(dst, size));

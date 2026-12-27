@@ -78,12 +78,14 @@ static async Task<int> MainAsync(string[] args)
         var showLoad = options.Command == "serve" || options.Stats ||
             (options.Prompt == null && !Console.IsInputRedirected);
         if (showLoad)
-            Console.Error.WriteLine($"Loading {name} on CPU · {options.Cpu}");
+            Console.Error.WriteLine($"Loading {name} on {(options.Cuda == null ? "CPU" : "CPU + CUDA")} · {options.Cpu}");
         var timer = Stopwatch.StartNew();
         using var file = new Gguf(path);
         if (options.Chat)
             QwenTurn.RequireTemplate(file);
-        model = new DenseModel(file, cpu: options.Cpu);
+        model = new DenseModel(file, cpu: options.Cpu, cuda: options.Cuda);
+        if (showLoad && model.Cuda != null)
+            Console.Error.WriteLine(model.Cuda);
         if (showLoad)
             Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
     }
@@ -91,14 +93,15 @@ static async Task<int> MainAsync(string[] args)
     using var loadedModel = model;
     if (options.Command == "serve")
     {
-        await Service.Run(model!, name, options.Port, options.Monitor, options.PromptCacheTokens ?? 0);
+        await Service.Run(model!, name, options.Port, options.Monitor,
+            options.CacheTokens(model!.KvBytesPerToken, model.ContextLength), options.PromptCacheEntries);
         return 0;
     }
 
     var interactive = options.Prompt == null && !Console.IsInputRedirected;
     var chatLoop = interactive && options.Chat;
-    var cache = model?.CreatePromptCache(options.PromptCacheTokens ??
-        (chatLoop ? (int)Math.Min(512, 128L * 1024 * 1024 / model.KvBytesPerToken) : 0));
+    var cache = model?.CreatePromptCache(options.CacheTokens(model.KvBytesPerToken, model.ContextLength, chatLoop),
+        options.PromptCacheEntries);
     var cacheKey = chatLoop && remote != null ? Guid.NewGuid().ToString("N") : null;
     var history = new List<ChatMessage>();
     var stats = options.Stats;
