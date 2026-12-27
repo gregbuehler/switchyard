@@ -25,7 +25,7 @@ internal static class Benchmark
 
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
-        var model = new DenseModel(file, plan, options.Cpu);
+        using var model = new DenseModel(file, plan, options.Cpu);
         Console.WriteLine($"Load          {clock.Elapsed.TotalMilliseconds:F1} ms after reading metadata");
 
         const int runs = 5;

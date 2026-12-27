@@ -9,8 +9,11 @@ namespace Switchyard.Tests;
 public sealed class ServiceTests : IAsyncLifetime
 {
     private const string Endpoint = "v1/chat/completions";
-    private readonly WebApplication app = Service.Create(TestModel.Load(), "fixture", 0, monitor: true);
+    private readonly DenseModel model = TestModel.Load();
+    private readonly WebApplication app;
     private readonly HttpClient client = new();
+
+    public ServiceTests() => app = Service.Create(model, "fixture", 0, monitor: true);
 
     public async Task InitializeAsync()
     {
@@ -23,6 +26,7 @@ public sealed class ServiceTests : IAsyncLifetime
         client.Dispose();
         await app.StopAsync();
         await app.DisposeAsync();
+        model.Dispose();
     }
 
     [Fact]

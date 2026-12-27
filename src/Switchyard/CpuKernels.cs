@@ -12,6 +12,18 @@ namespace Switchyard;
 // Unaligned vector loads stay within one row (FP32) or a single 34-byte block (Q8_0).
 internal static class CpuKernels
 {
+    // Q8_0 scale fields are raw binary16. Cache the conversion once across all
+    // models and threads to avoid converting the same values in each dot product.
+    private static readonly float[] Scales = CreateScales();
+
+    private static float[] CreateScales()
+    {
+        var table = new float[ushort.MaxValue + 1];
+        for (var i = 0; i < table.Length; i++)
+            table[i] = (float)BitConverter.UInt16BitsToHalf((ushort)i);
+        return table;
+    }
+
     public static void Float(CpuKernel kernel, ReadOnlySpan<float> weights, ReadOnlySpan<float> input, Span<float> output)
     {
         for (var i = 0; i < output.Length; i++)
@@ -106,7 +118,7 @@ internal static class CpuKernels
         var sum = Vector128<float>.Zero;
         for (int j = 0, p = 0; j < input.Length; j += Block, p += BlockBytes)
         {
-            var scale = (float)BinaryPrimitives.ReadHalfLittleEndian(row[p..]);
+            var scale = Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])];
             var a = Vector128.LoadUnsafe(ref w, (nuint)p + 2).AsSByte();
             var b = Vector128.LoadUnsafe(ref w, (nuint)p + 18).AsSByte();
             var dot = Neon16(a, ref Unsafe.Add(ref x, j)) + Neon16(b, ref Unsafe.Add(ref x, j + 16));
@@ -136,7 +148,7 @@ internal static class CpuKernels
         var sum = Vector256<float>.Zero;
         for (int j = 0, p = 0; j < input.Length; j += Block, p += BlockBytes)
         {
-            var scale = (float)BinaryPrimitives.ReadHalfLittleEndian(row[p..]);
+            var scale = Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])];
             var a = Avx8(ref w, (nuint)p + 2) * Vector256.LoadUnsafe(ref x, (nuint)j);
             var b = Avx8(ref w, (nuint)p + 18) * Vector256.LoadUnsafe(ref x, (nuint)j + 16);
             a = Vector256.MultiplyAddEstimate(Avx8(ref w, (nuint)p + 10), Vector256.LoadUnsafe(ref x, (nuint)j + 8), a);
@@ -174,7 +186,7 @@ internal static class CpuKernels
             var dot = 0;
             for (var k = 0; k < Block; k++)
                 dot += unchecked((sbyte)row[p + 2 + k]) * input[j * Block + k];
-            sum += dot * (scales[j] * (float)BinaryPrimitives.ReadHalfLittleEndian(row[p..]));
+            sum += dot * (scales[j] * Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])]);
         }
         return sum;
     }
@@ -186,7 +198,7 @@ internal static class CpuKernels
         var sum = Vector128<float>.Zero;
         for (int j = 0, p = 0; j < scales.Length; j++, p += BlockBytes)
         {
-            var scale = scales[j] * (float)BinaryPrimitives.ReadHalfLittleEndian(row[p..]);
+            var scale = scales[j] * Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])];
             var a = Vector128.LoadUnsafe(ref w, (nuint)p + 2).AsSByte();
             var b = Vector128.LoadUnsafe(ref w, (nuint)p + 18).AsSByte();
             var dot = Dp.DotProduct(Vector128<int>.Zero, a, Vector128.LoadUnsafe(ref x, (nuint)j * Block));
@@ -203,7 +215,7 @@ internal static class CpuKernels
         var sum = Vector256<float>.Zero;
         for (int j = 0, p = 0; j < scales.Length; j++, p += BlockBytes)
         {
-            var scale = scales[j] * (float)BinaryPrimitives.ReadHalfLittleEndian(row[p..]);
+            var scale = scales[j] * Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])];
             // Widen both signed operands. Pair products accumulate directly into int32,
             // including -128 weights, with no saturating 16-bit intermediate.
             var a = Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref w, (nuint)p + 2).AsSByte());

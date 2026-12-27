@@ -1,56 +1,86 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace Switchyard;
 
-// Owned by a single generation session. Workers share read-only activations and
-// write disjoint row ranges. Parallel.For joins before the next projection.
+// Projection groups share one input. Quantize once, then give each worker
+// disjoint rows in every matrix. The session owns its activation buffers.
 internal sealed class CpuMatVec
 {
+    internal readonly record struct Projection(WeightMatrix Matrix, Memory<float> Output);
     private readonly CpuOptions options;
+    private readonly CpuWorkers team;
+    private readonly Action<int> process;
     private readonly sbyte[] codes;
     private readonly float[] scales;
+    private readonly Projection[] group = new Projection[3];
+    private float[] input = [];
+    private int count;
+    private int chunks;
 
-    public CpuMatVec(CpuOptions options, int maxWidth)
+    public CpuMatVec(CpuOptions options, int maxWidth, CpuWorkers team)
     {
         this.options = options;
+        this.team = team;
+        process = Process;
         codes = options.Quantize ? new sbyte[maxWidth] : [];
         scales = options.Quantize ? new float[maxWidth / WeightMatrix.Block] : [];
     }
 
-    public void Multiply(float[] input, WeightMatrix matrix, Memory<float> result)
-    {
-        if (input.Length != matrix.Columns || result.Length != matrix.Rows)
-            throw new ArgumentException("Invalid matrix product dimensions.");
+    public void Multiply(float[] input, WeightMatrix matrix, Memory<float> result) =>
+        Project(input, new Projection(matrix, result));
 
-        if (matrix.Packed && options.Quantize)
-            Quantize(input);
-        // Avoid scheduling workers for small matrices. Partition whole rows so
-        // dot products have the same reduction order at every thread count.
-        var chunks = (int)Math.Min(options.Threads, Math.Min(matrix.Rows, (long)matrix.Columns * matrix.Rows / 65536));
-        if (chunks <= 1)
-            Rows(input, matrix, result, 0);
-        else
-            ParallelRows(input, matrix, result, chunks);
-    }
-
-    private void ParallelRows(float[] input, WeightMatrix matrix, Memory<float> result, int chunks)
+    public void Project(float[] values, params ReadOnlySpan<Projection> projections)
     {
-        Parallel.For(0, chunks, chunk =>
+        if (projections.Length is < 1 or > 3)
+            throw new ArgumentException("Expected one to three projections.");
+        var quantize = false;
+        long rows = 0;
+        foreach (var (matrix, output) in projections)
         {
-            int first = (int)((long)matrix.Rows * chunk / chunks);
-            int end = (int)((long)matrix.Rows * (chunk + 1) / chunks);
-            Rows(input, matrix, result[first..end], first);
-        });
+            if (values.Length != matrix.Columns || output.Length != matrix.Rows)
+                throw new ArgumentException("Invalid matrix product dimensions.");
+            quantize |= matrix.Packed && options.Quantize;
+            rows += matrix.Rows;
+        }
+        if (quantize)
+        {
+            if (values.Length > codes.Length)
+                throw new ArgumentException("Input exceeds the activation workspace.");
+            Quantize(values);
+        }
+        projections.CopyTo(group);
+        input = values;
+        count = projections.Length;
+        // Avoid parallel dispatch for small matrices.
+        chunks = rows * values.Length >= 32768L * team.Count ? team.Count : 1;
+        if (chunks == 1)
+            Process(0);
+        else
+            team.Run(process);
     }
 
-    private void Rows(float[] input, WeightMatrix matrix, Memory<float> result, int first)
+    private void Process(int index)
     {
-        var count = options.Quantize && matrix.Packed ? matrix.Columns : 0;
-        matrix.MultiplyRows(options.Kernel, first, result.Span, input,
-            codes.AsSpan(0, count), scales.AsSpan(0, count / WeightMatrix.Block));
+        for (var i = 0; i < count; i++)
+        {
+            var (matrix, output) = group[i];
+            var first = (int)((long)matrix.Rows * index / chunks);
+            var end = (int)((long)matrix.Rows * (index + 1) / chunks);
+            var length = options.Quantize && matrix.Packed ? matrix.Columns : 0;
+            matrix.MultiplyRows(options.Kernel, first, output.Span[first..end], input,
+                codes.AsSpan(0, length), scales.AsSpan(0, length / WeightMatrix.Block));
+        }
     }
 
-    // Symmetric groups of 32 with FP32 scales. Quantize once per matrix, never per row.
+    // Symmetric groups of 32 with FP32 scales. Quantize once per group of projections.
     private void Quantize(ReadOnlySpan<float> input)
     {
+        if (options.Kernel != CpuKernel.Scalar)
+        {
+            QuantizeVector(input);
+            return;
+        }
         const int size = WeightMatrix.Block;
         for (var offset = 0; offset < input.Length; offset += size)
         {
@@ -62,8 +92,48 @@ internal sealed class CpuMatVec
                 throw new InvalidDataException("Cannot quantize a non-finite activation.");
             var scale = peak / 127f;
             scales[offset / size] = scale;
-            for (var i = 0; i < size; i++)
-                codes[offset + i] = scale == 0 ? (sbyte)0 : (sbyte)Math.Clamp(MathF.Round(group[i] / scale), -127, 127);
+            QuantizeBlock(group, offset, scale);
         }
+    }
+
+    // Max over unsigned magnitudes also puts infinities and NaNs above every
+    // finite value. Preserve round-to-even and division by the FP32 scale.
+    private void QuantizeVector(ReadOnlySpan<float> input)
+    {
+        ref var x = ref MemoryMarshal.GetReference(input);
+        for (var i = 0; i < input.Length; i += WeightMatrix.Block)
+        {
+            var a = Vector256.LoadUnsafe(ref x, (nuint)i);
+            var b = Vector256.LoadUnsafe(ref x, (nuint)i + 8);
+            var c = Vector256.LoadUnsafe(ref x, (nuint)i + 16);
+            var d = Vector256.LoadUnsafe(ref x, (nuint)i + 24);
+            var ab = Vector256.Max(Vector256.Abs(a).AsUInt32(), Vector256.Abs(b).AsUInt32());
+            var cd = Vector256.Max(Vector256.Abs(c).AsUInt32(), Vector256.Abs(d).AsUInt32());
+            var v = Vector256.Max(ab, cd);
+            var m = Vector128.Max(v.GetLower(), v.GetUpper());
+            var peak = BitConverter.UInt32BitsToSingle(Math.Max(Math.Max(m[0], m[1]), Math.Max(m[2], m[3])));
+            if (!float.IsFinite(peak))
+                throw new InvalidDataException("Cannot quantize a non-finite activation.");
+            var scale = peak / 127f;
+            scales[i / WeightMatrix.Block] = scale;
+            if (!float.IsNormal(scale))
+            {
+                QuantizeBlock(input.Slice(i, WeightMatrix.Block), i, scale);
+                continue;
+            }
+            var divisor = Vector256.Create(scale);
+            var lo = Vector256.Narrow(Codes(a, divisor), Codes(b, divisor));
+            var hi = Vector256.Narrow(Codes(c, divisor), Codes(d, divisor));
+            Vector256.Narrow(lo, hi).StoreUnsafe(ref codes[i]);
+        }
+
+        static Vector256<int> Codes(Vector256<float> values, Vector256<float> divisor) =>
+            Vector256.ConvertToInt32(Vector256.Round(values / divisor));
+    }
+
+    private void QuantizeBlock(ReadOnlySpan<float> group, int offset, float scale)
+    {
+        for (var i = 0; i < group.Length; i++)
+            codes[offset + i] = scale == 0 ? (sbyte)0 : (sbyte)Math.Clamp(MathF.Round(group[i] / scale), -127, 127);
     }
 }

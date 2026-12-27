@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace Switchyard;
 
-internal sealed partial class DenseModel
+internal sealed partial class DenseModel : IDisposable
 {
     private sealed record Layer(
         float[] AttentionNorm, WeightMatrix Query, WeightMatrix Key, WeightMatrix Value, WeightMatrix AttentionOutput,
@@ -28,6 +28,7 @@ internal sealed partial class DenseModel
     public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null)
     {
         Cpu = cpu ?? new CpuOptions();
+        workers = new CpuWorkers(Cpu.Threads);
         var config = new DenseConfig(file);
         plan ??= LayerPlan.Create(config.Depth);
         config.WeightBytes(file, plan, Cpu);
@@ -76,6 +77,9 @@ internal sealed partial class DenseModel
         }
     }
 
+    private readonly CpuWorkers workers;
+    public void Dispose() => workers.Dispose();
+
     public CpuOptions Cpu { get; }
     public ITokenizer Tokenizer { get; }
     public int ContextLength { get; }
@@ -83,6 +87,9 @@ internal sealed partial class DenseModel
     private void Forward(State state, int token, int position, CancellationToken cancellation)
     {
         embeddings.ReadRow(token, state.X);
+        // All query and key heads, including replay passes, use the same angles.
+        for (var i = 0; i < ropeFrequencies.Length; i++)
+            state.Rotation[i] = MathF.SinCos(position * ropeFrequencies[i]);
         if (loop == null)
             RunLayers(state, position, 0, layers.Length, cancellation);
         else
@@ -110,23 +117,21 @@ internal sealed partial class DenseModel
             // Only the first pass writes history. Replays use a single scratch pair.
             var key = replay ? state.ReplayKV.AsMemory(0, kvWidth) : state.Keys[i].AsMemory(position * kvWidth, kvWidth);
             var value = replay ? state.ReplayKV.AsMemory(kvWidth) : state.Values[i].AsMemory(position * kvWidth, kvWidth);
-            state.MatVec.Multiply(state.Normalized, layer.Query, state.Query);
-            state.MatVec.Multiply(state.Normalized, layer.Key, key);
-            state.MatVec.Multiply(state.Normalized, layer.Value, value);
+            state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
+                new(layer.Key, key), new(layer.Value, value));
             if (layer.QueryNorm != null && layer.KeyNorm != null)
             {
                 NormalizeHeads(state.Query, layer.QueryNorm);
                 NormalizeHeads(key.Span, layer.KeyNorm);
             }
-            Rotate(state.Query, position);
-            Rotate(key.Span, position);
+            Rotate(state.Query, state.Rotation);
+            Rotate(key.Span, state.Rotation);
             Attend(state, i, position, key.Span, value.Span);
             state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             AddResidual(state.X, state.Projected);
 
             Normalize(state.X, layer.FeedForwardNorm, state.Normalized);
-            state.MatVec.Multiply(state.Normalized, layer.Gate, state.Gate);
-            state.MatVec.Multiply(state.Normalized, layer.Up, state.Up);
+            state.MatVec.Project(state.Normalized, new(layer.Gate, state.Gate), new(layer.Up, state.Up));
             for (var j = 0; j < hiddenWidth; j++)
             {
                 var gate = state.Gate[j];
@@ -171,11 +176,22 @@ internal sealed partial class DenseModel
             {
                 var value = t == position ? currentValue.Slice(kvOffset, headWidth)
                     : values.Slice(t * kvWidth + kvOffset, headWidth);
-                var probability = scores[t] / total;
-                for (var j = 0; j < headWidth; j++)
-                    result[j] += probability * value[j];
+                Accumulate(result, value, scores[t] / total);
             }
         }
+    }
+
+    // Vectorize across head components, preserving the order of history entries.
+    private static void Accumulate(Span<float> result, ReadOnlySpan<float> value, float probability)
+    {
+        var i = 0;
+        for (; i <= result.Length - Vector<float>.Count; i += Vector<float>.Count)
+        {
+            var sum = new Vector<float>(result[i..]) + new Vector<float>(value[i..]) * probability;
+            sum.CopyTo(result[i..]);
+        }
+        for (; i < result.Length; i++)
+            result[i] += probability * value[i];
     }
 
     private void NormalizeHeads(Span<float> vector, ReadOnlySpan<float> weights)
@@ -187,11 +203,11 @@ internal sealed partial class DenseModel
         }
     }
 
-    private void Rotate(Span<float> vector, int position)
+    private void Rotate(Span<float> vector, ReadOnlySpan<(float Sin, float Cos)> rotation)
     {
-        for (var pair = 0; pair < ropeFrequencies.Length; pair++)
+        for (var pair = 0; pair < rotation.Length; pair++)
         {
-            var (sin, cos) = MathF.SinCos(position * ropeFrequencies[pair]);
+            var (sin, cos) = rotation[pair];
             // Qwen3 pairs corresponding entries of each half. Llama GGUF pairs neighbors.
             var start = splitHalf ? pair : 2 * pair;
             var stride = splitHalf ? headWidth / 2 : 1;
@@ -233,7 +249,9 @@ internal sealed partial class DenseModel
 
     private sealed class State(DenseModel model, int positions)
     {
-        public CpuMatVec MatVec { get; } = new(model.Cpu, Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)));
+        public CpuMatVec MatVec { get; } = new(model.Cpu,
+            Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)), model.workers);
+        public (float Sin, float Cos)[] Rotation { get; } = new (float, float)[model.ropeFrequencies.Length];
         public float[] X { get; } = new float[model.width];
         public float[] Normalized { get; } = new float[model.width];
         public float[] Query { get; } = new float[model.queryWidth];

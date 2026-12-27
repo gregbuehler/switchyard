@@ -7,6 +7,7 @@ internal sealed partial class DenseModel
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
         CancellationToken cancellation = default, bool legacy = false)
     {
+        workers.ThrowIfDisposed();
         cancellation.ThrowIfCancellationRequested();
         if (!Tokenizer.CanFit(prompt, ContextLength))
             throw new ContextLengthException(ContextLength);

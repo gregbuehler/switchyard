@@ -58,7 +58,7 @@ public class QwenTests
         Assert.Equal(2384199680L, config.WeightBytes(file, plan, new CpuOptions(packed: false)));
         Assert.Equal(633495552L, config.WeightBytes(file, LayerPlan.Create(config.Depth, loop: "1-2"), new CpuOptions()));
         Assert.True(config.WeightBytes(file, LayerPlan.Create(config.Depth, skip: "1"), new CpuOptions()) < 633495552L);
-        var model = new DenseModel(file);
+        using var model = new DenseModel(file);
 
         // Greedy continuation cross-checked with llama.cpp a730967. The selected logits
         // are from an independent full-prefix NumPy forward pass on the same GGUF.
@@ -90,8 +90,8 @@ public class QwenTests
     public void QuantizedActivationAccuracyOnFixedPrefixes()
     {
         using var file = new Gguf(ModelPath);
-        var reference = new DenseModel(file);
-        var quantized = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        using var reference = new DenseModel(file);
+        using var quantized = new DenseModel(file, cpu: new CpuOptions(quantize: true));
         string[] prompts = ["Once upon a time", "Hello 🌍\n你好", "The capital of France is",
             "def fib(n):\n    return", "What is 2 + 2?", "Once upon a time, there were"];
         foreach (var text in prompts)

@@ -110,7 +110,8 @@ public class CpuTests
     [Fact]
     public void ReusingScratchResetsZeroBlocks()
     {
-        var cpu = new CpuMatVec(new CpuOptions(quantize: true), 64);
+        using var team = new CpuWorkers(1);
+        var cpu = new CpuMatVec(new CpuOptions(threads: 1, quantize: true), 64, team);
         byte[] blocks = Enumerable.Repeat((byte)1, 68).ToArray();
         BinaryPrimitives.WriteHalfLittleEndian(blocks, (Half)1);
         BinaryPrimitives.WriteHalfLittleEndian(blocks.AsSpan(34), (Half)1);
@@ -129,17 +130,83 @@ public class CpuTests
         Assert.Throws<ArgumentException>(() => new WeightMatrix(31, 1, new byte[34]));
         Assert.Throws<ArgumentException>(() => new WeightMatrix(32, 1, new byte[33]));
         var matrix = new WeightMatrix(32, 1, new byte[34]);
-        var cpu = new CpuMatVec(new CpuOptions(), 32);
+        using var team = new CpuWorkers(1);
+        var cpu = new CpuMatVec(new CpuOptions(threads: 1), 32, team);
         Assert.Throws<ArgumentException>(() => cpu.Multiply(new float[31], matrix, new float[1]));
         Assert.Throws<ArgumentException>(() => cpu.Multiply(new float[32], matrix, new float[2]));
         Assert.Throws<ArgumentException>(() => matrix.ReadRow(1, new float[32]));
+    }
+
+    [Fact]
+    public void SharedInputHandlesMixedTypesAndUnequalRowCounts()
+    {
+        const int width = 256;
+        var options = new CpuOptions(quantize: true);
+        using var workers = new CpuWorkers(options.Threads);
+        var cpu = new CpuMatVec(options, width, workers);
+        var input = Enumerable.Range(0, width).Select(i => MathF.Sin(i * 0.3f)).ToArray();
+        var packed = new WeightMatrix(width, 509, PackedBlocks(509));
+        var small = new WeightMatrix(width, 127, PackedBlocks(127));
+        var floats = new WeightMatrix(width, 255, Enumerable.Repeat(0.25f, width * 255).ToArray());
+        var a = new float[509];
+        var b = new float[255];
+        var c = new float[129];
+        c[0] = c[^1] = -42;
+        var serial = new CpuOptions(threads: 1, quantize: true);
+
+        cpu.Project(input, new(packed, a), new(floats, b), new(small, c.AsMemory(1, 127)));
+        Assert.Equal(Product(packed, input, serial), a);
+        Assert.Equal(Product(floats, input, serial), b);
+        Assert.Equal(Product(small, input, serial), c[1..^1]);
+        Assert.Equal(-42, c[0]);
+        Assert.Equal(-42, c[^1]);
+        Array.Reverse(input);
+        cpu.Project(input, new(floats, b), new(packed, a));
+        Assert.Equal(Product(floats, input, serial), b);
+        Assert.Equal(Product(packed, input, serial), a);
+        Assert.Throws<ArgumentException>(() => cpu.Project(input, new(packed, a), new(floats, a)));
+
+        static byte[] PackedBlocks(int rows)
+        {
+            var data = new byte[rows * (width / 32) * 34];
+            new Random(rows).NextBytes(data);
+            for (var p = 0; p < data.Length; p += 34)
+                BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p), (Half)0.125f);
+            return data;
+        }
+    }
+
+    [Fact]
+    public void VectorQuantizationMatchesScalarCodes()
+    {
+        // A packed identity projects each rounded code back to its FP32 value.
+        const int width = 128;
+        var data = new byte[width * 4 * 34];
+        var input = new float[width];
+        var random = new Random(9);
+        for (var i = 0; i < width; i++)
+        {
+            var p = (i * 4 + i / 32) * 34;
+            BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p), (Half)1);
+            data[p + 2 + i % 32] = 1;
+            input[i] = i < 32 ? i * float.Epsilon : (random.NextSingle() - 0.5f) * (i + 1);
+        }
+        var matrix = new WeightMatrix(width, width, data);
+        var native = new CpuOptions(quantize: true);
+        Assert.Equal(Product(matrix, input, new CpuOptions(CpuKernel.Scalar, 1, quantize: true)),
+            Product(matrix, input, native));
+        input[5] = float.NegativeInfinity;
+        Assert.Throws<InvalidDataException>(() => Product(matrix, input, native));
+        input[5] = float.NaN;
+        Assert.Throws<InvalidDataException>(() => Product(matrix, input, native));
     }
 
     private static float[] Product(WeightMatrix matrix, float[] input, CpuOptions options)
     {
         var output = new float[matrix.Rows + 2];
         output[0] = output[^1] = float.PositiveInfinity;
-        new CpuMatVec(options, input.Length).Multiply(input, matrix, output.AsMemory(1, matrix.Rows));
+        using var team = new CpuWorkers(options.Threads);
+        new CpuMatVec(options, input.Length, team).Multiply(input, matrix, output.AsMemory(1, matrix.Rows));
         Assert.True(float.IsPositiveInfinity(output[0]) && float.IsPositiveInfinity(output[^1]));
         return output[1..^1];
     }

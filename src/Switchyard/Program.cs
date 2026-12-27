@@ -85,6 +85,7 @@ static async Task<int> MainAsync(string[] args)
             Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
     }
 
+    using var loadedModel = model;
     if (options.Command == "serve")
     {
         await Service.Run(model!, name, options.Port, options.Monitor);

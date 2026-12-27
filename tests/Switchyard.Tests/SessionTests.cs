@@ -1,8 +1,10 @@
 namespace Switchyard.Tests;
 
-public class SessionTests
+public class SessionTests : IDisposable
 {
     private readonly DenseModel model = TestModel.Load();
+
+    public void Dispose() => model.Dispose();
 
     [Fact]
     public void TokensAndEos()
