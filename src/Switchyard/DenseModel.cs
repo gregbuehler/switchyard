@@ -15,6 +15,7 @@ internal sealed partial class DenseModel : IDisposable
     private readonly int kvHeads;
     private readonly int headWidth;
     private readonly int kvWidth;
+    private readonly int headsPerJob;
     private readonly int queryWidth;
     private readonly bool splitHalf;
     private readonly float epsilon;
@@ -42,6 +43,9 @@ internal sealed partial class DenseModel : IDisposable
         headWidth = config.HeadWidth;
         kvWidth = config.KvWidth;
         queryWidth = config.QueryWidth;
+        // Never pair heads across a KV group boundary.
+        headsPerJob = Vector.IsHardwareAccelerated && (heads / kvHeads) % 2 == 0 &&
+            headWidth % Vector<float>.Count == 0 ? 2 : 1;
         splitHalf = config.IsQwen3;
         epsilon = config.Epsilon;
 
@@ -124,20 +128,19 @@ internal sealed partial class DenseModel : IDisposable
             var layer = layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
             var cache = state.Cache[i];
-            var (key, value) = cache.Destinations(position, replay, state.CurrentKV);
             state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
-                new(layer.Key, key), new(layer.Value, value));
+                new(layer.Key, state.Key), new(layer.Value, state.Value));
             if (layer.QueryNorm != null && layer.KeyNorm != null)
             {
                 NormalizeHeads(state.Query, layer.QueryNorm);
-                NormalizeHeads(key.Span, layer.KeyNorm);
+                NormalizeHeads(state.Key, layer.KeyNorm);
             }
             Rotate(state.Query, state.Rotation);
-            Rotate(key.Span, state.Rotation);
+            Rotate(state.Key, state.Rotation);
             state.Profile?.Projections();
             if (!replay)
-                cache.Commit(position, key.Span, value.Span);
-            state.Attend(cache, position, key, value);
+                cache.Commit(position, state.Key, state.Value);
+            state.Attend(cache, position);
             state.Profile?.Attention();
             state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             AddResidual(state.X, state.Projected);
@@ -154,56 +157,6 @@ internal sealed partial class DenseModel : IDisposable
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();
         }
-    }
-
-    private void AttendHeads(State state, KvCache cache, int position, ReadOnlySpan<float> currentKey,
-        ReadOnlySpan<float> currentValue, int firstHead, int endHead, Span<float> scores, Span<float> historyHead)
-    {
-        var scale = 1 / MathF.Sqrt(headWidth);
-        for (var head = firstHead; head < endHead; head++)
-        {
-            var offset = head * headWidth;
-            var kvOffset = head / (heads / kvHeads) * headWidth;
-            var query = state.Query.AsSpan(offset, headWidth);
-            var result = state.Attention.AsSpan(offset, headWidth);
-            scores[position] = Dot(query, currentKey.Slice(kvOffset, headWidth)) * scale;
-            var max = scores[position];
-
-            for (var t = 0; t < position; t++)
-            {
-                var key = cache.ReadKey(t * kvWidth + kvOffset, historyHead);
-                scores[t] = Dot(query, key) * scale;
-                max = MathF.Max(max, scores[t]);
-            }
-
-            var total = 0f;
-            for (var t = 0; t <= position; t++)
-            {
-                scores[t] = MathF.Exp(scores[t] - max);
-                total += scores[t];
-            }
-
-            result.Clear();
-            for (var t = 0; t <= position; t++)
-            {
-                var value = t == position ? currentValue.Slice(kvOffset, headWidth)
-                    : cache.ReadValue(t * kvWidth + kvOffset, historyHead);
-                Accumulate(result, value, scores[t] / total);
-            }
-        }
-    }
-
-    // Vectorize across head components, preserving the order of history entries.
-    private static void Accumulate(Span<float> result, ReadOnlySpan<float> value, float probability)
-    {
-        var i = 0;
-        for (; i <= result.Length - Vector<float>.Count; i += Vector<float>.Count)
-        {
-            var sum = new Vector<float>(result[i..]) + new Vector<float>(value[i..]) * probability;
-            sum.CopyTo(result[i..]);
-        }
-        for (; i < result.Length; i++)
-            result[i] += probability * value[i];
     }
 
     private void NormalizeHeads(Span<float> vector, ReadOnlySpan<float> weights)
@@ -274,28 +227,26 @@ internal sealed partial class DenseModel : IDisposable
         public float[] Up { get; } = new float[model.hiddenWidth];
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
         public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
-        public float[] CurrentKV { get; } = model.loop == null && !model.Cpu.HalfCache ? [] : new float[checked(2 * model.kvWidth)];
+        public float[] Key { get; } = new float[model.kvWidth];
+        public float[] Value { get; } = new float[model.kvWidth];
         public KvCache[] Cache { get; } = model.layers
-            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.HalfCache)).ToArray();
+            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.HalfCache, model.kvHeads)).ToArray();
 
-        // Heads are independent. Reuse the matrix workers for long histories
-        // without changing the reduction order inside a head.
-        private readonly float[] scores = new float[checked(positions * Math.Min(model.heads, model.workers.Count))];
-        private readonly float[] history = new float[checked(model.headWidth * Math.Min(model.heads, model.workers.Count))];
+        // Assign complete query pairs to a worker. Each job reads one KV head.
+        private readonly int jobs = model.heads / model.headsPerJob;
+        private readonly float[] scores = new float[checked(positions * Math.Min(model.heads, model.workers.Count * model.headsPerJob))];
+        private readonly float[] history = new float[checked(model.headWidth * HistoryTile * Math.Min(model.heads / model.headsPerJob, model.workers.Count))];
         private Action<int>? processHeads;
         private KvCache currentCache = null!;
-        private ReadOnlyMemory<float> currentKey, currentValue;
         private int position, chunks;
 
-        public void Attend(KvCache cache, int tokenPosition, ReadOnlyMemory<float> key, ReadOnlyMemory<float> value)
+        public void Attend(KvCache cache, int tokenPosition)
         {
             currentCache = cache;
-            currentKey = key;
-            currentValue = value;
             position = tokenPosition;
             var workers = model.workers;
             chunks = (long)model.queryWidth * position >= 8192L * workers.Count
-                ? Math.Min(model.heads, workers.Count) : 1;
+                ? Math.Min(jobs, workers.Count) : 1;
             if (chunks == 1)
                 ProcessHeads(0);
             else
@@ -306,10 +257,19 @@ internal sealed partial class DenseModel : IDisposable
         {
             if (index >= chunks)
                 return;
-            var first = (int)((long)model.heads * index / chunks);
-            var end = (int)((long)model.heads * (index + 1) / chunks);
-            model.AttendHeads(this, currentCache, position, currentKey.Span, currentValue.Span, first, end,
-                scores.AsSpan(index * positions, position + 1), history.AsSpan(index * model.headWidth, model.headWidth));
+            var first = (int)((long)jobs * index / chunks);
+            var end = (int)((long)jobs * (index + 1) / chunks);
+            var width = model.headWidth;
+            var queries = width * model.headsPerJob;
+            var scoreSpace = scores.AsSpan(index * positions * model.headsPerJob, (position + 1) * model.headsPerJob);
+            var tile = history.AsSpan(index * width * HistoryTile, width * HistoryTile);
+            for (var job = first; job < end; job++)
+            {
+                var head = job / (jobs / model.kvHeads);
+                AttendGroup(currentCache, head, position, Query.AsSpan(job * queries, queries),
+                    Key.AsSpan(head * width, width), Value.AsSpan(head * width, width),
+                    Attention.AsSpan(job * queries, queries), scoreSpace, tile);
+            }
         }
     }
 }

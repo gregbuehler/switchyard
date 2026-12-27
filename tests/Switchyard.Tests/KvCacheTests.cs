@@ -21,36 +21,72 @@ public class KvCacheTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void FirstPassHistorySurvivesReplayAndScratchReuse(bool half)
+    public void HistoryKeepsEachHeadContiguousAfterScratchReuse(bool half)
     {
         const int width = 18, positions = 7;
-        var cache = new KvCache(positions, width, half);
+        var cache = new KvCache(positions, width, half, heads: 2);
         Assert.Equal(positions * KvCache.BytesPerPosition(width, 1, half), cache.StorageBytes);
         var scratch = new float[2 * width];
         var expected = new float[positions * width];
         for (var t = 0; t < positions; t++)
         {
-            var (k, v) = cache.Destinations(t, false, scratch);
+            var k = scratch.AsSpan(0, width);
+            var v = scratch.AsSpan(width, width);
             for (var i = 0; i < width; i++)
             {
                 var x = (t * width + i) / 7.0f;
-                k.Span[i] = x;
-                v.Span[i] = -x;
+                k[i] = x;
+                v[i] = -x;
                 expected[t * width + i] = half ? (float)(Half)x : x;
             }
-            cache.Commit(t, k.Span, v.Span);
-            var replay = cache.Destinations(t, true, scratch);
-            replay.Key.Span.Fill(44);
-            replay.Value.Span.Fill(45);
+            cache.Commit(t, k, v);
+            k.Fill(44);
+            v.Fill(45);
         }
         var head = new float[width / 2];
         for (var offset = 0; offset < expected.Length; offset += head.Length)
         {
             var key = expected[offset..(offset + head.Length)];
-            Assert.Equal(key, cache.ReadKey(offset, head).ToArray());
-            Assert.Equal(key.Select(x => -x), cache.ReadValue(offset, head).ToArray());
+            var location = cache.HeadOffset(offset % width / head.Length) + offset / width * head.Length;
+            Assert.Equal(key, cache.ReadKey(location, head).ToArray());
+            Assert.Equal(key.Select(x => -x), cache.ReadValue(location, head).ToArray());
         }
         Assert.Throws<OverflowException>(() => new KvCache(int.MaxValue, 2, half));
+        Assert.Throws<ArgumentException>(() => new KvCache(1, 3, half, heads: 2));
+        Assert.Throws<ArgumentException>(() => cache.Commit(positions, new float[width], new float[width]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PairedAttentionMatchesIndependentQueriesAtTileBoundaries(bool half)
+    {
+        const int heads = 3, capacity = 18;
+        var rng = new Random(307);
+        float[] Input(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
+        foreach (var width in new[] { System.Numerics.Vector<float>.Count, 64, 128 })
+        {
+            var cache = new KvCache(capacity, heads * width, half, heads);
+            for (var pos = 0; pos < capacity; pos++)
+            {
+                cache.Commit(pos, Input(heads * width), Input(heads * width));
+                // A replay sees the committed history but supplies its own
+                // current token. It must not read the slot just written.
+                var currentKey = Input(width);
+                var currentValue = Input(width);
+                var pair = Input(2 * width);
+                var actual = new float[2 * width];
+                var expected = new float[2 * width];
+                var tile = new float[4 * width];
+                var head = pos % heads;
+                DenseModel.AttendGroup(cache, head, pos, pair, currentKey, currentValue, actual,
+                    new float[2 * (pos + 1)], tile);
+                foreach (var start in new[] { 0, width })
+                    DenseModel.AttendGroup(cache, head, pos, pair.AsSpan(start, width), currentKey, currentValue,
+                        expected.AsSpan(start, width), new float[pos + 1], tile);
+                Assert.Equal(expected, actual);
+            }
+        }
     }
 
     [Fact]

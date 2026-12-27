@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Switchyard;
@@ -9,12 +10,16 @@ internal sealed class KvCache
 {
     private readonly float[]? keys, values;
     private readonly Half[]? halfKeys, halfValues;
-    private readonly int width;
+    private readonly int width, headWidth, headStride;
 
-    public KvCache(int positions, int width, bool half)
+    public KvCache(int positions, int width, bool half, int heads = 1)
     {
+        if (positions <= 0 || width <= 0 || heads <= 0 || width % heads != 0)
+            throw new ArgumentException("Invalid KV cache dimensions.");
         this.width = width;
         var length = checked(positions * width);
+        headWidth = width / heads;
+        headStride = length / heads;
         if (half)
         {
             halfKeys = new Half[length];
@@ -34,29 +39,31 @@ internal sealed class KvCache
         ? (long)keys.Length * sizeof(float)
         : (long)halfKeys!.Length * sizeof(ushort)) * 2;
 
-    // For FP32 the projections write directly into their final slots.
-    // Replay passes must never replace the first pass's history.
-    public (Memory<float> Key, Memory<float> Value) Destinations(int position, bool replay, float[] scratch)
-    {
-        if (replay || keys == null)
-            return (scratch.AsMemory(0, width), scratch.AsMemory(width, width));
-        return (keys.AsMemory(position * width, width), values.AsMemory(position * width, width));
-    }
+    // [head, position, channel] keeps successive tokens of a head contiguous.
+    public int HeadOffset(int head) => head * headStride;
 
     public void Commit(int position, ReadOnlySpan<float> key, ReadOnlySpan<float> value)
     {
-        if (halfKeys == null)
-            return;
-
-        var offset = position * width;
-        for (var i = 0; i < width; i++)
+        if ((uint)position >= headStride / headWidth || key.Length != width || value.Length != width)
+            throw new ArgumentException("Invalid KV cache write.");
+        var offset = position * headWidth;
+        for (var start = 0; start < width; start += headWidth, offset += headStride)
         {
-            var k = (Half)key[i];
-            var v = (Half)value[i];
-            if (!Half.IsFinite(k) || !Half.IsFinite(v))
-                throw new InvalidDataException("Non-finite FP16 KV entry. Try --kv-cache f32.");
-            halfKeys[offset + i] = k;
-            halfValues![offset + i] = v;
+            if (keys != null)
+            {
+                key.Slice(start, headWidth).CopyTo(keys.AsSpan(offset));
+                value.Slice(start, headWidth).CopyTo(values.AsSpan(offset));
+                continue;
+            }
+            for (var i = 0; i < headWidth; i++)
+            {
+                var k = (Half)key[start + i];
+                var v = (Half)value[start + i];
+                if (!Half.IsFinite(k) || !Half.IsFinite(v))
+                    throw new InvalidDataException("Non-finite FP16 KV entry. Try --kv-cache f32.");
+                halfKeys![offset + i] = k;
+                halfValues![offset + i] = v;
+            }
         }
     }
 
@@ -72,13 +79,15 @@ internal sealed class KvCache
         var i = 0;
         if (Vector.IsHardwareAccelerated)
         {
-            var bits = MemoryMarshal.Cast<Half, ushort>(source);
-            for (; i <= source.Length - Vector<ushort>.Count; i += Vector<ushort>.Count)
+            var blocks = MemoryMarshal.Cast<Half, Vector<ushort>>(source);
+            var output = MemoryMarshal.Cast<float, Vector<float>>(scratch);
+            for (var block = 0; block < blocks.Length; block++)
             {
-                Vector.Widen(new Vector<ushort>(bits[i..]), out var lo, out var hi);
-                ExpandFinite(lo).CopyTo(scratch[i..]);
-                ExpandFinite(hi).CopyTo(scratch[(i + Vector<float>.Count)..]);
+                Vector.Widen(blocks[block], out var lo, out var hi);
+                output[2 * block] = ExpandFinite(lo);
+                output[2 * block + 1] = ExpandFinite(hi);
             }
+            i = blocks.Length * Vector<ushort>.Count;
         }
         for (; i < source.Length; i++)
             scratch[i] = (float)source[i];
@@ -87,6 +96,7 @@ internal sealed class KvCache
 
     // Commit excludes infinities and NaNs. Rebase normal exponents from 15 to
     // 127. Subnormal significands count units of 2^-24, including signed zero.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector<float> ExpandFinite(Vector<uint> bits)
     {
         var magnitude = bits & new Vector<uint>(0x7fff);
