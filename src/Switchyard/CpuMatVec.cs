@@ -30,6 +30,17 @@ internal sealed class CpuMatVec
     public void Multiply(float[] input, WeightMatrix matrix, Memory<float> result) =>
         Project(input, new Projection(matrix, result));
 
+    public void Multiply(float[] input, MetalOutput matrix, float[] result)
+    {
+        if (options.Quantize)
+        {
+            if (input.Length > codes.Length || input.Length % WeightMatrix.Block != 0)
+                throw new ArgumentException("Invalid quantized activation dimensions.");
+            Quantize(input);
+        }
+        matrix.Multiply(input, codes, scales, result);
+    }
+
     public void Project(float[] values, params ReadOnlySpan<Projection> projections)
     {
         if (projections.Length is < 1 or > 3)

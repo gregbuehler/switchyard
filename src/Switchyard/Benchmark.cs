@@ -11,7 +11,8 @@ internal static class Benchmark
         var config = new DenseConfig(file);
         var plan = LayerPlan.Create(config.Depth, options.Skip, options.Loop, options.Iterations);
         var variant = options.Skip != null || options.Loop != null ? "experimental" : "original";
-        Console.WriteLine($"{Path.GetFileName(path)} · {variant} · CPU · greedy");
+        var backend = options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
+        Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · greedy");
         Console.WriteLine($"Layers        {string.Join(", ", plan.Layers)}");
         if (plan.Repeat is { } loop)
             Console.WriteLine($"Loop          {loop.First}-{loop.Last} · {loop.Passes} damped passes · first-pass KV");
@@ -25,8 +26,10 @@ internal static class Benchmark
 
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
-        using var model = new DenseModel(file, plan, options.Cpu);
+        using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput);
         Console.WriteLine($"Load          {clock.Elapsed.TotalMilliseconds:F1} ms after reading metadata");
+        if (model.Metal is { } gpu)
+            Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
 
         const int runs = 5;
         var times = new double[runs];

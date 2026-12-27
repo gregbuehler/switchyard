@@ -19,6 +19,10 @@ internal sealed class WeightMatrix
     private readonly byte[]? blocks;
     private readonly float[]? values;
 
+    public MetalOutput CreateMetalOutput(bool quantized) =>
+        new(Columns, Rows, RowGroup, blocks ?? throw new NotSupportedException(
+            "--metal-output requires packed Q8_0 vocabulary weights."), quantized);
+
     public WeightMatrix(int columns, int rows, float[] data)
     {
         if (columns <= 0 || rows <= 0 || data.Length != checked(rows * columns))

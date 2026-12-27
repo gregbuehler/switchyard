@@ -8,7 +8,7 @@ internal sealed class Options
           switchyard inspect <model>
           switchyard run [model] [prompt] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
-          switchyard bench [model] [prompt] [--max-tokens N] [--profile] [layer options]
+          switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--metal-output] [layer options]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
@@ -38,6 +38,7 @@ internal sealed class Options
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
+    public bool MetalOutput { get; private set; }
     public bool Monitor { get; private set; }
     public bool Json { get; private set; }
     public string? Skip { get; private set; }
@@ -132,6 +133,7 @@ internal sealed class Options
                     break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
+                case "--metal-output" when options.Command == "bench": options.MetalOutput = true; break;
                 case "--max-tokens" when options.Command is "run" or "bench": options.Limit = LimitOf(Value()); break;
                 case "--skip-layers" when options.Command is "plan" or "bench": options.Skip = Value(); break;
                 case "--loop-layers" when options.Command is "plan" or "bench": options.Loop = Value(); break;
@@ -156,6 +158,8 @@ internal sealed class Options
         if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache"]))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
         options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache);
+        if (options.MetalOutput && !packed)
+            throw new ArgumentException("--metal-output requires packed Q8_0 vocabulary weights.");
         if (options.Command is "status" or "top")
             options.Remote ??= "http://127.0.0.1:8080/";
         var valid = options.Command switch

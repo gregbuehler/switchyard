@@ -4,7 +4,7 @@ namespace Switchyard.Tests;
 
 public class QwenTests
 {
-    private static readonly string ModelPath = Path.GetFullPath(
+    internal static readonly string ModelPath = Path.GetFullPath(
         "../../../../../models/Qwen3-0.6B-Q8_0.gguf", AppContext.BaseDirectory);
 
     private sealed class QwenFactAttribute : FactAttribute
@@ -152,6 +152,30 @@ public class QwenTests
         {
             Assert.Equal(a.Decode(default), b.Decode(default));
             Assert.True(a.LastLogits.SequenceEqual(b.LastLogits));
+        }
+    }
+
+    [MetalTests.MetalFact(qwen: true)]
+    public void MetalVocabularyMatchesCpuOnQwen()
+    {
+        foreach (var quantized in new[] { false, true })
+        {
+            using var file = new Gguf(ModelPath);
+            var options = new CpuOptions(quantize: quantized, halfCache: true);
+            using var cpu = new DenseModel(file, cpu: options);
+            using var gpu = new DenseModel(file, cpu: options, metalOutput: true);
+            var a = cpu.CreateSession("Once upon a time", 8);
+            var b = gpu.CreateSession("Once upon a time", 8);
+            a.Prefill(default);
+            b.Prefill(default);
+            while (a.FinishReason == null)
+            {
+                Assert.Equal(a.Decode(default), b.Decode(default));
+                var max = 0f;
+                for (var i = 0; i < a.LastLogits.Length; i++)
+                    max = MathF.Max(max, MathF.Abs(a.LastLogits[i] - b.LastLogits[i]));
+                Assert.InRange(max, 0, 0.001f);
+            }
         }
     }
 

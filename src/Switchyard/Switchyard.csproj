@@ -10,6 +10,19 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <InternalsVisibleTo Include="Switchyard.Tests" />
+    <EmbeddedResource Include="Metal/Output.metal" LogicalName="Switchyard.Output.metal" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(EnableMetal)' == 'true'">
+    <None Include="$(IntermediateOutputPath)libswitchyard_metal.dylib"
+          Link="libswitchyard_metal.dylib" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="BuildMetal" BeforeTargets="CoreCompile" Condition="'$(EnableMetal)' == 'true'"
+          Inputs="Metal/Bridge.m;$(MSBuildProjectFullPath)" Outputs="$(IntermediateOutputPath)libswitchyard_metal.dylib">
+    <Error Condition="!$([MSBuild]::IsOSPlatform('OSX')) or ('$(RuntimeIdentifier)' != '' and '$(RuntimeIdentifier)' != 'osx-arm64')"
+           Text="EnableMetal requires macOS and an osx-arm64 target." />
+    <Exec Command="xcrun clang -arch arm64 -fobjc-arc -O3 -Wall -Werror -dynamiclib -framework Foundation -framework Metal Metal/Bridge.m -o &quot;$(IntermediateOutputPath)libswitchyard_metal.dylib&quot;" />
+  </Target>
 
 </Project>

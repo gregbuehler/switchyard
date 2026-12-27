@@ -25,7 +25,7 @@ internal sealed partial class DenseModel : IDisposable
     private readonly Layer[] layers;
     private readonly LayerPlan.Loop? loop;
 
-    public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null)
+    public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null, bool metalOutput = false)
     {
         Cpu = cpu ?? new CpuOptions();
         workers = new CpuWorkers(Cpu.Threads);
@@ -75,10 +75,18 @@ internal sealed partial class DenseModel : IDisposable
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }
+        if (metalOutput)
+            Metal = output.CreateMetalOutput(Cpu.Quantize);
     }
 
     private readonly CpuWorkers workers;
-    public void Dispose() => workers.Dispose();
+    public MetalOutput? Metal { get; }
+
+    public void Dispose()
+    {
+        Metal?.Dispose();
+        workers.Dispose();
+    }
 
     public CpuOptions Cpu { get; }
     public ITokenizer Tokenizer { get; }

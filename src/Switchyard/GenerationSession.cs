@@ -75,7 +75,10 @@ internal sealed partial class DenseModel
                 position++;
             }
             state.Profile?.Start();
-            state.MatVec.Multiply(state.X, model.output, state.Logits);
+            if (model.Metal is { } gpu)
+                state.MatVec.Multiply(state.X, gpu, state.Logits);
+            else
+                state.MatVec.Multiply(state.X, model.output, state.Logits);
             state.Profile?.Output();
             var token = 0;
             for (var i = 1; i < state.Logits.Length; i++)
