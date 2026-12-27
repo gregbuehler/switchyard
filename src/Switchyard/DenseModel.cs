@@ -71,23 +71,6 @@ internal sealed partial class DenseModel : IDisposable
         WeightMatrix Matrix(string name, int columns, int rows) =>
             file.ReadMatrix(name, columns, rows, Cpu.Packed, cuda == null && Cpu.InterleaveRows);
 
-        Expert[] LoadExperts(string prefix)
-        {
-            if (expertCount == 0)
-                return [new Expert(Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
-                    Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
-                    Matrix(prefix + "ffn_down.weight", hiddenWidth, width))];
-
-            WeightMatrix Slice(string projection, int columns, int rows, int id) => file.ReadExpertMatrix(
-                prefix + projection, columns, rows, expertCount, id, Cpu.Packed, cuda == null && Cpu.InterleaveRows);
-            var result = new Expert[expertCount];
-            for (var id = 0; id < result.Length; id++)
-                result[id] = new Expert(Slice("ffn_gate_exps.weight", width, hiddenWidth, id),
-                    Slice("ffn_up_exps.weight", width, hiddenWidth, id),
-                    Slice("ffn_down_exps.weight", hiddenWidth, width, id));
-            return result;
-        }
-
         embeddings = Matrix("token_embd.weight", width, Tokenizer.Count);
         outputNorm = file.ReadTensor("output_norm.weight", width);
         output = file.HasTensor("output.weight")
@@ -107,7 +90,11 @@ internal sealed partial class DenseModel : IDisposable
                 Matrix(prefix + "attn_output.weight", queryWidth, width),
                 file.ReadTensor(prefix + "ffn_norm.weight", width),
                 expertCount == 0 ? null : file.ReadMatrix(prefix + "ffn_gate_inp.weight", width, expertCount, false),
-                LoadExperts(prefix),
+                expertCount == 0
+                    ? [new Expert(Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
+                        Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
+                        Matrix(prefix + "ffn_down.weight", hiddenWidth, width))]
+                    : LoadExperts(file.ExpertSource(plan.Layers[i]), plan.Layers[i], cuda == null && Cpu.InterleaveRows),
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }
@@ -115,6 +102,19 @@ internal sealed partial class DenseModel : IDisposable
             Metal = output.CreateMetalOutput(Cpu.Quantize);
         if (cuda != null)
             Cuda = LoadCuda(cuda);
+    }
+
+    private Expert[] LoadExperts(Gguf source, int layer, bool interleave, LayerScratch? scratch = null)
+    {
+        var prefix = $"blk.{layer}.";
+        WeightMatrix Slice(string projection, int columns, int rows, int id) => source.ReadExpertMatrix(
+            prefix + projection, columns, rows, expertCount, id, Cpu.Packed, interleave, scratch);
+        var result = new Expert[expertCount];
+        for (var id = 0; id < result.Length; id++)
+            result[id] = new Expert(Slice("ffn_gate_exps.weight", width, hiddenWidth, id),
+                Slice("ffn_up_exps.weight", width, hiddenWidth, id),
+                Slice("ffn_down_exps.weight", hiddenWidth, width, id));
+        return result;
     }
 
     private readonly CpuWorkers workers;

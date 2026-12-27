@@ -59,6 +59,7 @@ public sealed class ServiceTests : IAsyncLifetime
         Assert.Equal("CCC", writer.ToString());
         var status = await client.GetFromJsonAsync<ServiceStatus>("switchyard/v1/status");
         Assert.Equal("idle", status!.Phase);
+        Assert.Equal(model.Cpu.ToString(), status.CpuSettings);
         Assert.Equal(3, status.CompletionTokens);
         Assert.Equal(2, status.CachedTokens);
     }

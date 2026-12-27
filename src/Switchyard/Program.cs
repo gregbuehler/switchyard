@@ -80,7 +80,13 @@ static async Task<int> MainAsync(string[] args)
         if (showLoad)
             Console.Error.WriteLine($"Loading {name} on {(options.Cuda == null ? "CPU" : "CPU + CUDA")} · {options.Cpu}");
         var timer = Stopwatch.StartNew();
-        using var file = new Gguf(path);
+        using var file = new Gguf(path, options.ExpertMap);
+        if (file.Map is { } map)
+        {
+            name = $"{name}-{map.Id}";
+            if (showLoad)
+                Console.Error.WriteLine($"Expert map    {name} · donor layers {string.Join(", ", map.DonorLayers)}");
+        }
         if (options.Chat)
             QwenTurn.RequireTemplate(file);
         var cuda = options.Cuda;

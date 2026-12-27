@@ -18,7 +18,8 @@ internal static class AnswerBenchmark
         double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false,
         int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0);
 
-    public static void Run(DenseModel model, string name, Options options, double loadMs, Action? afterWarmup = null)
+    public static void Run(DenseModel model, string name, Options options, double loadMs, Action? afterWarmup = null,
+        BenchmarkMonitor? monitor = null, ExpertMap? map = null)
     {
         var cases = Parse(File.ReadAllText(options.Tasks!));
         if (!model.SupportsTools && cases.Any(c => Turns(c).Any(t => t.Tool != null)))
@@ -34,6 +35,7 @@ internal static class AnswerBenchmark
         Reasoning Mode(bool enabled) => options.Thinking == null ? new Reasoning(enabled) : options.Reasoning;
         using var report = options.Report == null ? null : new FileStream(options.Report, FileMode.CreateNew, FileAccess.Write);
         Console.WriteLine($"Tasks         {cases.Length} tasks · {limit} generated tokens per request");
+        monitor?.Step("task warm-up");
         foreach (var enabled in modes)
         {
             Console.WriteLine($"Thinking {(enabled ? "on " : "off")}  {sampling.Resolve(enabled)}");
@@ -50,7 +52,8 @@ internal static class AnswerBenchmark
             for (var pass = 0; pass < modes.Length; pass++)
             {
                 var enabled = modes[(i + pass) % modes.Length];
-                var item = Measure(model, cases[i], Mode(enabled), limit, sampling, caches[enabled]);
+                monitor?.Step($"task {i + 1}/{cases.Length} · {Mode(enabled).Effort}");
+                var item = Measure(model, cases[i], Mode(enabled), limit, sampling, caches[enabled], monitor);
                 results[enabled].Add(item);
                 var first = item.FirstAnswerMs is double ms
                     ? FormattableString.Invariant($"{ms:F1} ms first answer") : "no answer text";
@@ -70,6 +73,7 @@ internal static class AnswerBenchmark
             JsonSerializer.Serialize(report, new
             {
                 model = name,
+                expertMap = map == null ? null : new { map.Id, map.BaseSha256, map.DonorSha256, map.DonorLayers },
                 tasks = Path.GetFileName(options.Tasks),
                 limit,
                 cpu = model.Cpu.ToString(),
@@ -148,7 +152,7 @@ internal static class AnswerBenchmark
     // Each tool fixture supplies a fixed client-side response. Model text can
     // never trigger shell commands, network access or code execution.
     internal static Result Measure(DenseModel model, Case task, Reasoning reasoning, int limit,
-        SamplingOptions sampling, DenseModel.PromptCache? cache = null)
+        SamplingOptions sampling, DenseModel.PromptCache? cache = null, BenchmarkMonitor? monitor = null)
     {
         var timer = Stopwatch.StartNew();
         var history = new List<ChatMessage>();
@@ -183,6 +187,7 @@ internal static class AnswerBenchmark
                 var answer = new StringBuilder();
                 var turn = session.Turn!;
                 requests++;
+                monitor?.Prefill(session.PromptTokens);
                 session.Prefill(default, cache);
                 prompt += session.PromptTokens;
                 cached += session.CachedTokens;
@@ -192,6 +197,7 @@ internal static class AnswerBenchmark
                     while (session.FinishReason == null)
                     {
                         var text = session.Decode(default).Text;
+                        monitor?.Decoded(session);
                         if (requests == 1 && session.CompletionTokens == 1)
                             firstToken = timer.Elapsed.TotalMilliseconds;
                         if (text.Length == 0)

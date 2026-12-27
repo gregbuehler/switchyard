@@ -1,0 +1,6 @@
+[
+  "public static bool IsEmpty(string text) => string.IsNullOrEmpty(text);",
+  "def double(x):\n    return x * 2\n",
+  "SELECT name FROM users WHERE active = 1 ORDER BY name;",
+  "A dozen eggs split evenly among three people gives four eggs per person."
+]

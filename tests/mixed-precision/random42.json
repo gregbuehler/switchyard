@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "baseSha256": "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
+  "donorSha256": "72a9b20a19c70db56e1ccd01fb35b0f0842d67d28e7c3bdff762df860120b769",
+  "donor": "../../models/Qwen3-Coder-30B-A3B-Instruct-Q6_K.gguf",
+  "donorLayers": [
+    1,
+    7,
+    40,
+    47
+  ]
+}

@@ -8,14 +8,28 @@ internal static class Benchmark
 {
     public static void Run(string path, Options options)
     {
-        using var file = new Gguf(path);
+        var name = Path.GetFileName(path);
+        using var monitor = options.Monitor ? new BenchmarkMonitor(name, options.Port) : null;
+        if (options.ExpertMap != null)
+            monitor?.Step("validating expert map and source hashes");
+        var verification = Stopwatch.StartNew();
+        using var file = new Gguf(path, options.ExpertMap);
+        verification.Stop();
+        if (file.Map != null)
+            name += "-" + file.Map.Id;
+        monitor?.Load(name);
         var config = new DenseConfig(file);
         var plan = LayerPlan.Create(config.Depth, options.Skip, options.Loop, options.Iterations);
-        var variant = options.Skip != null || options.Loop != null ? "experimental" : "original";
+        var variant = file.Map?.Id ?? (options.Skip != null || options.Loop != null ? "experimental" : "original");
         var backend = options.Cuda != null ? "CPU + experimental CUDA" : options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
         var sampling = options.Sampling.Resolve();
         var mode = options.Tasks == null ? sampling.ToString() : "chat";
         Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · {mode}");
+        if (file.Map is { } map)
+        {
+            Console.WriteLine($"Expert map    donor layers {string.Join(", ", map.DonorLayers)} · {verification.Elapsed.TotalSeconds:F2} s open and verify");
+            Console.WriteLine($"Source hashes base {map.BaseSha256} · donor {map.DonorSha256}");
+        }
         Console.WriteLine($"Layers        {string.Join(", ", plan.Layers)}");
         if (plan.Repeat is { } loop)
             Console.WriteLine($"Loop          {loop.First}-{loop.Last} · {loop.Passes} damped passes · first-pass KV");
@@ -49,12 +63,18 @@ internal static class Benchmark
         if (options.Command == "plan")
             return;
 
+        if (options.ExpertSweep != null)
+        {
+            DenseModel.SweepExperts(file, options, monitor);
+            return;
+        }
         if (options.Tasks != null)
             QwenTurn.RequireTemplate(file);
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
         using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput, cuda);
         var loadMs = clock.Elapsed.TotalMilliseconds;
+        monitor?.Attach(model);
         Console.WriteLine($"Load          {loadMs:F1} ms after reading metadata");
         if (model.Cuda != null)
         {
@@ -86,7 +106,7 @@ internal static class Benchmark
 
         if (options.Tasks != null)
         {
-            AnswerBenchmark.Run(model, Path.GetFileName(path), options, loadMs, StartCapture);
+            AnswerBenchmark.Run(model, name, options, loadMs, StartCapture, monitor, file.Map);
             SaveCapture();
             return;
         }
@@ -119,16 +139,19 @@ internal static class Benchmark
             if (i == 0)
                 StartCapture();
             var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
+            monitor?.Step(i < 0 ? "warm-up" : $"run {i + 1}/{runs}");
             tokenIds?.Clear();
             clock.Restart();
             var session = model.CreateSession(prompt, options.Limit, sampling: sampling);
             // Keep the unmeasured pass from training rolling placement on the test prompt.
             session.LearnDuringDecode = i >= 0;
             var start = clock.Elapsed;
+            monitor?.Prefill(session.PromptTokens);
             session.Prefill(default, promptCache);
             var prefill = clock.Elapsed - start;
             var first = session.Decode(default);
             var firstTime = clock.Elapsed;
+            monitor?.Decoded(session);
             tokenIds?.Add(first.Id);
             session.Profile = profile;
             if (model.Cuda is { } accelerator)
@@ -141,6 +164,7 @@ internal static class Benchmark
             {
                 var token = session.Decode(default);
                 var now = clock.Elapsed;
+                monitor?.Decoded(session);
                 tokenIds?.Add(token.Id);
                 if (i >= 0)
                 {

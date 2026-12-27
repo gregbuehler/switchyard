@@ -19,7 +19,7 @@ An application should be able to point an OpenAI client at a Switchyard base URL
 
 The model ID names a configured model. The host owns paths, device selection, memory budgets, and placement. The same request works on any backend that supports the selected model. The initial host can expose one model and run one generation at a time. Deployment, network access, and authentication are separate decisions. [Models reference](https://developers.openai.com/api/reference/resources/models/methods/list/) · [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
 
-The [service monitor](cli.md#watch-a-service) uses a separate, optional `GET /switchyard/v1/status` endpoint enabled by `--monitor`. Inference works with monitoring disabled.
+The [service monitor](cli.md#watch-a-service) uses a separate, optional `GET /switchyard/v1/status` endpoint enabled by `--monitor`. Inference works with monitoring disabled. A monitored benchmark exposes only this status route on its own port. The optional `benchmark` field describes its current step. `cpuSettings`, `cuda.placement` and `cuda.budget` describe the loaded model. The CUDA budget is measured in bytes.
 
 The host owns [inference controls](inference-options.md). Give an altered target its own model ID and verify each advertised capability again. Verified drafting is transparent to the caller. Reject engine-specific controls in chat requests. Only committed tokens count toward generated usage or enter text decoding, stop matching, and tool-call parsing. A rejected proposal can never trigger a client tool.
 

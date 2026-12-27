@@ -10,6 +10,7 @@ Switchyard is a C# inference engine for local models. Run dense and mixture-of-e
 - [MoE performance](docs/moe-performance.md) compares prefill, decode and time per correct answer across CPU and CUDA placements.
 - [Sustained MoE decode](docs/sustained-moe.md) tracks placement, transfer costs and token latency over longer responses.
 - [CUDA decode measurements](docs/cuda-decode.md) compare projection and synchronization changes with the previous build and llama.cpp.
+- [Mixed-precision experts](docs/mixed-precision.md) explains how to calibrate a second GGUF and measure the effect of changing selected layers.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
 ## CPU smoke run
@@ -74,6 +75,8 @@ switchyard status --remote my-server --json
 switchyard top --remote my-server
 ```
 
+To watch a loopback service over [SSH](docs/cli.md#watch-a-service), save a remote with `switchyard remote add desktop.local ssh+http://user@desktop.local:8080`, then run `switchyard top --remote desktop.local`. Use `bench --monitor` to follow a benchmark on the same status endpoint.
+
 ## Benchmark Qwen3-0.6B
 
 `bench` defaults to the [Qwen3-0.6B Q8_0 fixture](docs/plan.md#reference-artifacts). Download the pinned model once. The file is about 610 MiB. Packed weights occupy 604 MiB in memory, plus tokenizer, scratch and KV memory. Expanding weights to FP32 uses 2.22 GiB for weights alone.
@@ -116,6 +119,8 @@ switchyard serve "$model" --cuda --model-id coder --prompt-cache-mib 256 --monit
 ```
 
 The [Qwen3MoE runner](docs/moe.md) groups routed tokens by expert. All weights must fit in host memory. Use `--cuda` for automatic placement, `--cuda-mib N` to cap the GPU weight copy, or omit both for CPU execution. CUDA kernels ship with the executable. See [requirements, measurements and limitations](docs/cuda.md).
+
+Experimental [mixed precision](docs/mixed-precision.md) uses `--expert-map FILE` to take the routed weights of selected layers from a second GGUF. `bench --expert-sweep` measures sensitivity on CPU. A map changes the served model ID and requires both pinned files.
 
 The default rotates expert IDs across layers. To try [placement based on routing frequency](docs/placement.md), collect counts on representative prompts and test a separate workload. Use a fresh path for each trace. `--cuda-graphs` independently enables replay of fixed decode projections.
 

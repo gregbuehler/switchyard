@@ -6,7 +6,8 @@ namespace Switchyard;
 
 internal sealed class RemoteClient(Uri root) : IDisposable
 {
-    private readonly HttpClient client = new() { BaseAddress = root };
+    private readonly HttpClient client = root.Scheme == "ssh+http"
+        ? SshStream.Connect(root) : new HttpClient { BaseAddress = root };
 
     public async Task<string[]> Models()
     {
@@ -116,9 +117,27 @@ internal sealed class RemoteClient(Uri root) : IDisposable
         Console.CancelKeyPress += Interrupt;
         try
         {
+            var delay = 1;
             do
             {
-                using var response = await client.GetAsync("switchyard/v1/status", cancel.Token);
+                HttpResponseMessage snapshot;
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    snapshot = await client.GetAsync("switchyard/v1/status", timeout.Token);
+                    delay = 1;
+                }
+                catch (Exception error) when (live && !cancel.IsCancellationRequested &&
+                    error is HttpRequestException or OperationCanceledException)
+                {
+                    if (delay == 1)
+                        Console.Error.WriteLine($"Waiting for {root} to respond. Ctrl+C to exit.");
+                    await Task.Delay(TimeSpan.FromSeconds(delay), cancel.Token);
+                    delay = Math.Min(5, delay * 2);
+                    continue;
+                }
+                using var response = snapshot;
                 if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                     throw new HttpRequestException("Monitoring unavailable. Start the service with --monitor.");
                 response.EnsureSuccessStatusCode();
@@ -135,13 +154,28 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     var first = status.FirstTokenMs?.ToString("F0") ?? "—";
                     var label = status.Phase == "idle" ? "Last" : "Current";
                     Console.WriteLine($"Switchyard   {root}   {status.Phase}");
-                    Console.WriteLine($"{status.Model}   {(status.Cuda == null ? "CPU" : "CPU + CUDA")} · {status.ContextLength} token context");
+                    if (status.Benchmark != null)
+                        Console.WriteLine($"Benchmark    {status.Benchmark}");
+                    if (status.ContextLength == 0)
+                        Console.WriteLine(status.Model);
+                    else
+                        Console.WriteLine($"{status.Model}   {(status.Cuda == null ? "CPU" : "CPU + CUDA")} · {status.ContextLength} token context");
                     Console.WriteLine($"CPU  {cpu}%     RAM  {status.ResidentBytes / 1048576.0:F1} MiB");
+                    if (status.CpuSettings != null)
+                        Console.WriteLine($"Settings  {status.CpuSettings}");
                     if (status.PromptCache is { } cache)
                         Console.WriteLine($"KV cache  {cache.Tokens}/{cache.Capacity} tokens · {cache.Entries}/{cache.MaxEntries} entries · {cache.KvBytes / 1048576.0:F1} MiB · {cache.Hits} hits · {cache.Misses} misses · {cache.Evictions} evictions");
                     if (status.Cuda is { } gpu)
-                        Console.WriteLine($"CUDA  {gpu.Device} · {gpu.WeightBytes / 1048576.0:F1} MiB weights · {gpu.Experts} experts · {gpu.Launches} launches");
-                    Console.WriteLine($"{label}   {status.PromptTokens} prompt ({status.CachedTokens} cached) · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
+                    {
+                        var cap = gpu.Budget is long bytes ? $"/{bytes / 1048576.0:F1}" : "";
+                        var placement = gpu.Placement == null ? "" : $" · {gpu.Placement}";
+                        Console.WriteLine($"CUDA  {gpu.Device} · {gpu.WeightBytes / 1048576.0:F1}{cap} MiB weights{placement}");
+                        var total = gpu.DeviceAssignments + gpu.HostAssignments;
+                        var share = total > 0 ? $" · {100.0 * gpu.DeviceAssignments / total:F1}% of assignments on GPU" : "";
+                        Console.WriteLine($"GPU   {gpu.Experts} resident experts · {gpu.Launches} launches{share}");
+                    }
+                    if (status.Phase != "benchmark")
+                        Console.WriteLine($"{label}   {status.PromptTokens} prompt ({status.CachedTokens} cached) · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
                 }
                 if (!live)
                     return;

@@ -1,0 +1,10 @@
+[
+  "static int SumEven(ReadOnlySpan<int> values)\n{\n    int sum = 0;\n    foreach (int value in values)\n        if (value % 2 == 0) sum += value;\n    return sum;\n}",
+  "from collections import Counter\n\ndef most_common_letter(word):\n    counts = Counter(word.lower())\n    return counts.most_common(1)[0][0]",
+  "SELECT region, SUM(amount) AS total\nFROM sales\nGROUP BY region\nHAVING SUM(amount) > 100\nORDER BY total DESC;",
+  "A train travels 60 miles in 90 minutes. Its average speed in miles per hour is 60 divided by 1.5, which is 40.",
+  "The first three terms are 3, 6, and 12. Each term doubles the previous one, so the next two terms are 24 and 48.",
+  "When I try to run the tests, the command cannot find my project. How can I fix this?\n\nOpen a terminal in the directory containing the project file and run the test command again.",
+  "export function unique<T>(items: readonly T[]): T[] {\n  return Array.from(new Set(items));\n}",
+  "fn main() {\n    let values = vec![1, 2, 3];\n    println!(\"{:?}\", values);\n}"
+]

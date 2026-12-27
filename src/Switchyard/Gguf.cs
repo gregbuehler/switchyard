@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Switchyard;
 
-internal sealed class Gguf : IDisposable
+internal sealed partial class Gguf : IDisposable
 {
     private readonly record struct Tensor(int[] Shape, uint Type, long Offset);
 
@@ -12,7 +12,7 @@ internal sealed class Gguf : IDisposable
     private readonly Dictionary<string, Tensor> tensors = new();
     private readonly long tensorData;
 
-    public Gguf(string path)
+    public Gguf(string path, string? expertMap = null)
     {
         reader = new BinaryReader(File.OpenRead(path));
         try
@@ -24,10 +24,12 @@ internal sealed class Gguf : IDisposable
 
             var position = reader.BaseStream.Position;
             tensorData = (position + alignment - 1) & -(long)alignment;
+            if (expertMap != null)
+                ConfigureExperts(expertMap);
         }
         catch
         {
-            reader.Dispose();
+            Dispose();
             throw;
         }
     }
@@ -51,22 +53,22 @@ internal sealed class Gguf : IDisposable
     // A fused expert tensor is contiguous along the first dimension. Keep
     // file offsets 64-bit even when one matrix fits in a managed array.
     public WeightMatrix ReadExpertMatrix(string name, int columns, int rows, int experts, int expert,
-        bool packed, bool interleave = false)
+        bool packed, bool interleave = false, LayerScratch? scratch = null)
     {
         if (expert < 0 || expert >= experts)
             throw new ArgumentOutOfRangeException(nameof(expert));
         var tensor = Validate(name, [columns, rows, experts]);
         var bytes = EncodedBytes(tensor.Type, columns, (long)columns * rows);
         var slice = tensor with { Offset = checked(tensor.Offset + bytes * expert) };
-        return ReadMatrix(slice, columns, rows, packed, interleave);
+        return ReadMatrix(slice, columns, rows, packed, interleave, scratch);
     }
 
-    private WeightMatrix ReadMatrix(Tensor tensor, int columns, int rows, bool packed, bool interleave)
+    private WeightMatrix ReadMatrix(Tensor tensor, int columns, int rows, bool packed, bool interleave, LayerScratch? scratch = null)
     {
         if (!packed || tensor.Type == 0)
             return new WeightMatrix(columns, rows, ReadFloats(tensor, checked(columns * rows)));
         var length = checked((int)EncodedBytes(tensor.Type, columns, (long)columns * rows));
-        var data = GC.AllocateUninitializedArray<byte>(length);
+        var data = scratch?.Next(length) ?? GC.AllocateUninitializedArray<byte>(length);
         reader.BaseStream.Position = tensorData + tensor.Offset;
         reader.BaseStream.ReadExactly(data);
         return new WeightMatrix(columns, rows, data, tensor.Type, interleave);
@@ -244,5 +246,9 @@ internal sealed class Gguf : IDisposable
         return values;
     }
 
-    public void Dispose() => reader.Dispose();
+    public void Dispose()
+    {
+        donor?.Dispose();
+        reader.Dispose();
+    }
 }

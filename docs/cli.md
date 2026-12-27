@@ -14,7 +14,15 @@
 
 Local `run` works offline without a daemon, even when a service is running. It uses the same generation code as `serve`. Remote `run` uses the [OpenAI-compatible API](http-api.md). It sends the served model ID and history, keeps weights on the server, and reports connection failures without retrying locally.
 
-Use `switchyard remote add my-server https://inference.example` to save a service root under a local name. Accept an explicit service URL with `--remote` as well. Resolve the chat and monitoring paths relative to that root. Network setup and authentication remain open.
+Use `switchyard remote add my-server https://inference.example` to save a service root under a local name. Accept an explicit service URL with `--remote` as well. Resolve the chat and monitoring paths relative to that root. For loopback-only services on another machine, the CLI can forward each connection over SSH.
+
+```sh
+switchyard remote add desktop.local ssh+http://user@desktop.local:8080
+switchyard top --remote desktop.local
+switchyard status --remote desktop.local --json
+```
+
+The URL port is the Switchyard port on the remote loopback interface. The client runs OpenSSH in batch mode using the existing SSH configuration, host keys and credentials. Confirm ordinary key-based SSH and TCP forwarding work first. No persistent tunnel or listening port on the client is needed. The same remote works with `run --remote`. Omit the username to use the SSH configuration.
 
 ## Find and run a model
 
@@ -93,6 +101,7 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | --- | --- | --- |
 | `--threads N` | Up to 4 | Limit the workers for matrix products and attention to 1 through the logical processor count visible to .NET. Small workloads use fewer workers. |
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
+| `--expert-map FILE` | Off | Read the [selected MoE layers](mixed-precision.md) from a second pinned GGUF. Even `plan` hashes both files. |
 | `--weights packed` | Packed | Keep Q8_0, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
 | `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
@@ -106,6 +115,8 @@ For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
 ## Benchmark diagnostics
+
+For [mixed-precision experiments](mixed-precision.md), use `bench MODEL --expert-map REF --expert-sweep TEXTS --report OUT`. Add `--compare-maps MAP1,MAP2` to score whole selections against the reference on held-out text. Both modes run on CPU.
 
 On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps. Each window reports the 95th percentile and maximum token gap. For greedy completions, `Tokens` compares every measured token ID with the warm-up and reports the first mismatch, including a length difference.
 
@@ -135,7 +146,9 @@ When serving an altered target, require a distinct model ID such as `switchyard 
 
 ## Watch a service
 
-Start the host with `serve --monitor`. The view refreshes once a second and exits on Ctrl+C. It shows CPU and RAM usage, prompt cache counters and, when enabled, CUDA device, resident weight bytes, expert count and kernel launches. Device-wide GPU utilization, interactive settings, stale-data warnings and reconnection are planned.
+Start the host with `serve --monitor`. The view refreshes once a second and exits on Ctrl+C. It shows process CPU and RAM usage, execution settings and prompt cache counters. The CUDA view includes the device, resident weights and budget, placement policy, expert count, kernel launches and the cumulative share of expert assignments on GPU. That share measures routing decisions over the process lifetime. It does not measure GPU busy time. The live view retries lost connections. Device-wide GPU utilization, interactive settings and stale-data warnings are planned.
+
+For a benchmark, use `bench --monitor` with an optional `--port N` (default 8080). This exposes only the status endpoint on loopback for the lifetime of the benchmark. It identifies the current task, run or [mixed-precision calibration](mixed-precision.md) step. A service and a benchmark need separate ports if running concurrently. Draft benchmarks do not support monitoring.
 
 `switchyard top` observes a local service. `switchyard top --remote my-server` shows the same view from another machine. Neither command starts a server or loads a model. Use `switchyard status --remote my-server --json` for a single machine-readable snapshot.
 
@@ -183,7 +196,7 @@ For experiments, include the target's active layers, loop range and pass count, 
 
 ### Status snapshots
 
-Propose a Switchyard-specific `GET /switchyard/v1/status` for both `top` and `status`. Keep monitoring optional and separately authorized. Chat clients need only the [public inference endpoints](http-api.md#public-surface).
+`top` and `status` read `GET /switchyard/v1/status` when monitoring is enabled. Chat clients need only the [public inference endpoints](http-api.md#public-surface).
 
 - The service publishes a bounded snapshot with an instance ID, sample time, interval, model ID, phase, slot usage, resource counters, and token rates. For an allowlist of operational settings, include requested values, effective values, and adjustment reasons. Exclude prompts, completions, tool data, file paths, credentials, and raw configuration.
 - Sample on the server independently of viewers. Compute live rates over the measured interval and reset them at phase changes. Reading a snapshot must work while the generation slot is busy. Avoid synchronizing GPU work or running inference for a poll.

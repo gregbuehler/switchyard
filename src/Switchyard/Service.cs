@@ -31,8 +31,7 @@ internal static class Service
         await app.WaitForShutdownAsync();
     }
 
-    public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
-        int promptCacheEntries = 16)
+    internal static WebApplicationBuilder Loopback(int port)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
@@ -44,6 +43,13 @@ internal static class Service
             server.Listen(IPAddress.Loopback, port);
             server.Limits.MaxRequestBodySize = 64 * 1024;
         });
+        return builder;
+    }
+
+    public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
+        int promptCacheEntries = 16)
+    {
+        var builder = Loopback(port);
         var cache = model.CreatePromptCache(promptCacheTokens, promptCacheEntries);
         var activity = new ActivitySnapshot(id, model.ContextLength);
         if (monitor)
@@ -52,6 +58,7 @@ internal static class Service
         if (monitor)
             app.MapGet("/switchyard/v1/status", () => activity.Read() with
             {
+                CpuSettings = model.Cpu.ToString(),
                 PromptCache = cache?.Stats,
                 Cuda = model.Cuda?.Stats
             });

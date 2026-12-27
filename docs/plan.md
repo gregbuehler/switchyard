@@ -68,7 +68,7 @@ Run initial prompts, decode, and short follow-up prompts on held-out tasks. Incl
 
 Keep the [inference controls](inference-options.md) outside the first HTTP release criteria. Introduce them in `plan` and `bench` first. Keep the default execution path as a reproducible control for each artifact and backend.
 
-**Mixed precision.** The [expert precision experiment](mixed-precision.md) proposes starting with four Q6_K layers among Q4_K experts. Validate single-file controls, quality and memory at fixed placement before retuning residency.
+**Mixed precision.** The [expert precision experiment](mixed-precision.md) supports pinned layer maps, CPU sensitivity sweeps and comparisons against held-out prefixes. Check quality and elapsed time on larger workloads before tuning CUDA residency for a new map.
 
 **Multi-token verification.** The [external draft benchmark](inference-options.md#multi-token-prediction-and-external-drafts) checks greedy proposals in causal batches and compares all emitted IDs with ordinary target decoding. Use `--batch-size 1` for the serial control. The [Qwen regression test](../tests/Switchyard.Tests/QwenTests.cs) forces a rejection and compares subsequent tokens and final logits with the baseline. Reuse that verifier for a checkpoint with trained multi-token prediction heads once its architecture, tensors and token offsets have reference tests.
 

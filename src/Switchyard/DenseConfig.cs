@@ -1,7 +1,7 @@
 namespace Switchyard;
 
 // The loader and the metadata-only planner must agree on all projection shapes.
-internal sealed class DenseConfig
+internal sealed record DenseConfig
 {
     public bool IsQwen3 { get; }
     public int Depth { get; }
@@ -119,7 +119,7 @@ internal sealed class DenseConfig
                 else
                 {
                     total += file.StorageBytes(prefix + "ffn_gate_inp.weight", false, Width, ExpertCount);
-                    var expertBytes = LayerExpertBytes(file, prefix, cpu);
+                    var expertBytes = LayerExpertBytes(file.ExpertSource(id), prefix, cpu);
                     hasPackedProduct |= expertBytes < 3L * Width * Hidden * ExpertCount * sizeof(float);
                     total += expertBytes;
                 }
@@ -136,7 +136,7 @@ internal sealed class DenseConfig
     }
 
     public long ExpertBytes(Gguf file, LayerPlan plan, CpuOptions cpu) =>
-        ExpertCount == 0 ? 0 : plan.Layers.Sum(i => LayerExpertBytes(file, $"blk.{i}.", cpu));
+        ExpertCount == 0 ? 0 : plan.Layers.Sum(i => LayerExpertBytes(file.ExpertSource(i), $"blk.{i}.", cpu));
 
     private long LayerExpertBytes(Gguf file, string prefix, CpuOptions cpu) => checked(
         file.StorageBytes(prefix + "ffn_gate_exps.weight", cpu.Packed, Width, Hidden, ExpertCount) +

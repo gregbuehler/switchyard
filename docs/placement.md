@@ -2,7 +2,7 @@
 
 When only part of an MoE model fits on the GPU, the router still selects the same number of experts. Switchyard runs the resident experts on CUDA and the remaining selections on CPU. Placement decides which complete gate, up and down groups to keep on the device. It leaves the router, attention over KV, and a full copy of the model in host memory. See [CUDA execution](cuda.md) for hardware requirements and kernel details.
 
-Precision determines the stored weights and the size of each slot. Residency determines which device evaluates an expert. The [mixed-precision proposal](mixed-precision.md) would select encodings before placement and keep them fixed across exchanges.
+Precision determines the stored weights and the size of each slot. Residency determines which device evaluates an expert. An optional [expert map](mixed-precision.md) selects encodings before placement and keeps them fixed across exchanges.
 
 ## Compare placements on a CPU
 

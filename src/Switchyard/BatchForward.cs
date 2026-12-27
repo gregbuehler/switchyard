@@ -35,6 +35,7 @@ internal sealed partial class DenseModel
             }
         }
 
+        public Action<int, int, Lane>? ObserveExperts { get; init; }
         private float[][] verificationLogits = [];
 
         public float[][] ScoreBlock(ReadOnlySpan<int> inputs, int start, CancellationToken cancellation)
@@ -89,7 +90,12 @@ internal sealed partial class DenseModel
                     if (layer.Router == null)
                         Run(Stage.Down);
                     else
+                    {
                         EvaluateExperts(layer, lanes.AsSpan(0, batchLength), start, cancellation);
+                        if (ObserveExperts != null)
+                            for (var t = 0; t < batchLength; t++)
+                                ObserveExperts(layer.Id, start + t, lanes[t]);
+                    }
                 }
             }
             for (var t = 0; t < batchLength; t++)

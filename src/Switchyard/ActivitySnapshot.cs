@@ -6,7 +6,7 @@ namespace Switchyard;
 internal sealed record ServiceStatus(Guid InstanceId, string Model, int ContextLength, string Phase,
     int PromptTokens, int CompletionTokens, double? FirstTokenMs, double? DecodeTokensPerSecond,
     long ResidentBytes, double? CpuPercent, DateTimeOffset SampledAt, int CachedTokens = 0,
-    PromptCacheStats? PromptCache = null, CudaStats? Cuda = null);
+    PromptCacheStats? PromptCache = null, CudaStats? Cuda = null, string? Benchmark = null, string? CpuSettings = null);
 
 // The sampler reads process counters independently of request and observer frequency.
 internal sealed class ActivitySnapshot(string model, int context) : BackgroundService

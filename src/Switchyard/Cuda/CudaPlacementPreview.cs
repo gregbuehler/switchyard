@@ -19,8 +19,8 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
 
         static long Align(long size) => checked(size + 255) & ~255L;
         long Matrix(string name, int width, int height) => Align(file.StorageBytes(name, cpu.Packed, width, height));
-        long Expert(string name, int width, int height) =>
-            Align(file.StorageBytes(name, cpu.Packed, width, height, config.ExpertCount) / config.ExpertCount);
+        long Expert(Gguf source, string name, int width, int height) =>
+            Align(source.StorageBytes(name, cpu.Packed, width, height, config.ExpertCount) / config.ExpertCount);
 
         var expertBytes = new long[plan.Layers.Length];
         checked
@@ -41,9 +41,12 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
                     Reserve(Matrix(prefix + "ffn_down.weight", config.Hidden, config.Width));
                 }
                 else
-                    expertBytes[i] = Expert(prefix + "ffn_gate_exps.weight", config.Width, config.Hidden) +
-                        Expert(prefix + "ffn_up_exps.weight", config.Width, config.Hidden) +
-                        Expert(prefix + "ffn_down_exps.weight", config.Hidden, config.Width);
+                {
+                    var source = file.ExpertSource(plan.Layers[i]);
+                    expertBytes[i] = Expert(source, prefix + "ffn_gate_exps.weight", config.Width, config.Hidden) +
+                        Expert(source, prefix + "ffn_up_exps.weight", config.Width, config.Hidden) +
+                        Expert(source, prefix + "ffn_down_exps.weight", config.Hidden, config.Width);
+                }
             }
         }
 

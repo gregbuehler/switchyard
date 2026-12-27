@@ -6,10 +6,14 @@ namespace Switchyard.Tests;
 // Attention contributes zero. A, B and C select experts 0, 1 and 2 respectively.
 internal static class MoeFixture
 {
+    internal sealed record KLayers(uint[] Types, float Router = 0.25f, int Eos = 258, float Head = 1);
+
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
-        string[]? generated = null, int width = 32, string? floatProjection = null)
+        string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null)
     {
         const int experts = 3;
+        if (layers != null)
+            width = expertWidth = 256;
         var vocab = generated == null ? 259 : 261 + generated.Length;
         var tensors = new List<(string Name, int[] Shape, float[] Data, bool Packed)>();
         void Add(string name, int[] shape, float[] data) =>
@@ -21,7 +25,7 @@ internal static class MoeFixture
         for (var i = 0; i < 6; i++)
         {
             embeddings[('A' + i) * width + i % 3] = 1;
-            output[('A' + i) * width + i] = 1;
+            output[('A' + i) * width + i] = layers?.Head ?? 1;
             if (floatProjection != null)
             {
                 // Keep FP32 and rounded input values distinct in mixed tests.
@@ -54,7 +58,7 @@ internal static class MoeFixture
         var down = new float[gate.Length];
         for (var id = 0; id < experts; id++)
         {
-            router[id * width + id] = 0.25f;
+            router[id * width + id] = layers?.Router ?? 0.25f;
             var start = id * width * width;
             for (var input = 0; input < experts; input++)
             {
@@ -76,6 +80,23 @@ internal static class MoeFixture
         Add("blk.0.ffn_up_exps", [width, width, experts], up);
         Add("blk.0.ffn_down_exps", [width, width, experts], down);
 
+        // Independently assemble single-file K-quant controls for expert maps.
+        var encoded = new Dictionary<string, WeightMatrix>();
+        if (layers != null)
+        {
+            var block = tensors.Where(t => t.Name.StartsWith("blk.0.", StringComparison.Ordinal)).ToArray();
+            for (var i = 1; i < layers.Types.Length; i++)
+                foreach (var t in block)
+                    tensors.Add((t.Name.Replace("blk.0.", $"blk.{i}."), t.Shape, t.Data, t.Packed));
+            for (var i = 0; i < layers.Types.Length; i++)
+            {
+                var seed = i * 3;
+                foreach (var projection in new[] { "gate", "up", "down" })
+                    encoded[$"blk.{i}.ffn_{projection}_exps.weight"] =
+                        CudaProbe.Matrix(layers.Types[i], width, width * experts, ++seed);
+            }
+        }
+
         using var writer = new BinaryWriter(File.Create(path));
         void Text(string value)
         {
@@ -91,7 +112,7 @@ internal static class MoeFixture
         writer.Write(22L);
         Field("general.architecture", 8); Text("qwen3moe");
         UInt("qwen3moe.context_length", generated == null ? 256 : 4096);
-        UInt("qwen3moe.block_count", 1);
+        UInt("qwen3moe.block_count", layers?.Types.Length ?? 1);
         UInt("qwen3moe.embedding_length", width);
         UInt("qwen3moe.feed_forward_length", width * 2);
         UInt("qwen3moe.expert_feed_forward_length", expertWidth);
@@ -104,7 +125,7 @@ internal static class MoeFixture
         Field("tokenizer.ggml.model", 8); Text("gpt2");
         Field("tokenizer.ggml.pre", 8); Text("qwen2");
         UInt("tokenizer.ggml.bos_token_id", 256);
-        UInt("tokenizer.ggml.eos_token_id", 258);
+        UInt("tokenizer.ggml.eos_token_id", layers?.Eos ?? 258);
         Field("tokenizer.ggml.add_bos_token", 7); writer.Write(false);
         Field("tokenizer.ggml.tokens", 9); writer.Write(8); writer.Write((long)vocab);
         var extra = 256;
@@ -138,15 +159,21 @@ internal static class MoeFixture
             writer.Write(tensor.Shape.Length);
             foreach (var dimension in tensor.Shape)
                 writer.Write((long)dimension);
-            writer.Write(tensor.Packed ? 8 : 0);
+            encoded.TryGetValue(tensor.Name, out var matrix);
+            writer.Write(matrix?.Type ?? (tensor.Packed ? 8u : 0u));
             writer.Write(offset);
-            offset += tensor.Packed ? tensor.Data.Length / 32 * 34 : tensor.Data.Length * 4;
+            offset += matrix != null ? matrix.RawBytes.Length : tensor.Packed ? tensor.Data.Length / 32 * 34 : tensor.Data.Length * 4;
             offset = (offset + 31) & ~31L;
         }
         foreach (var tensor in tensors)
         {
             while (writer.BaseStream.Position % 32 != 0)
                 writer.Write((byte)0);
+            if (encoded.TryGetValue(tensor.Name, out var matrix))
+            {
+                writer.Write(matrix.RawBytes);
+                continue;
+            }
             if (!tensor.Packed)
             {
                 foreach (var value in tensor.Data)

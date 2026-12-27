@@ -171,6 +171,56 @@ public class CudaTests
     }
 
     [CudaFact]
+    public void MixedExpertMapMatchesSingleFileUnderPartialResidency()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var basePath = Path.Combine(dir.FullName, "base.gguf");
+            var donor = Path.Combine(dir.FullName, "donor.gguf");
+            var control = Path.Combine(dir.FullName, "control.gguf");
+            var map = Path.Combine(dir.FullName, "layers.json");
+            MoeFixture.Write(basePath, layers: new([12, 12]));
+            MoeFixture.Write(donor, layers: new([14, 14], Head: 2));
+            MoeFixture.Write(control, layers: new([12, 14]));
+            static string Digest(string path) =>
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+            File.WriteAllText(map, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 1,
+                baseSha256 = Digest(basePath),
+                donorSha256 = Digest(donor),
+                donor = "donor.gguf",
+                donorLayers = new[] { 1 }
+            }));
+
+            using var mixed = new Gguf(basePath, map);
+            using var file = new Gguf(control);
+            var cpu = new CpuOptions(threads: 1, quantize: true);
+            var config = new DenseConfig(mixed);
+            var plan = LayerPlan.Create(config.Depth);
+            var all = CudaPlacementPreview.Create(mixed, config, plan, cpu, new(WeightLimit: long.MaxValue));
+            var cap = new CudaOptions(WeightLimit: all.SharedBytes + 300 * 1024, Graphs: true);
+            var preview = CudaPlacementPreview.Create(mixed, config, plan, cpu, cap);
+            using var expected = new DenseModel(file, cpu: cpu, cuda: cap);
+            using var actual = new DenseModel(mixed, cpu: cpu, cuda: cap);
+            Assert.Equal(2, actual.Cuda!.Stats.Experts);
+            Assert.Equal(preview.SharedBytes + preview.ExpertBytes, actual.Cuda.WeightBytes);
+            var a = expected.CreateSession("ABCAA", 5);
+            var b = actual.CreateSession("ABCAA", 5);
+            a.Prefill(default);
+            b.Prefill(default);
+            while (a.FinishReason == null)
+            {
+                Assert.Equal(a.Decode(default), b.Decode(default));
+                Assert.Equal(a.LastLogits.ToArray(), b.LastLogits.ToArray());
+            }
+            Assert.True(actual.Cuda.Stats is { GraphReplays: > 0, DeviceAssignments: > 0, HostAssignments: > 0 });
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [CudaFact]
     public void AdaptiveExchangeIsBetweenCompletedRequests()
     {
         var path = Path.GetTempFileName();

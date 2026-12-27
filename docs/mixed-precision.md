@@ -1,13 +1,62 @@
 # Mixed-precision MoE inference
 
-**Proposal.** Can Switchyard retain most of the quality of Q6_K experts at a cost closer to Q4_K? Start with one fixed precision per routed layer, selected offline. Switching expert weights changes the inference target. It requires a separate model identity and quality checks. There is no multi-file loader, precision map or serving flag today.
+**Experimental, opt-in.** Use `--expert-map FILE` with a local Qwen3MoE `plan`, `bench`, `run` or `serve`. Switchyard takes all routed gate, up and down matrices in each selected layer from the donor GGUF. The base supplies the remaining experts and all shared weights, routers, tokenizer and chat template. Top-k, activation precision, KV and placement remain separate choices. Without a map Switchyard opens only the requested GGUF.
 
-## First experiment
+## Try a map
 
-1. Verify both exports came from the same checkpoint revision and conversion lineage. Record source digests and check architecture, active layer IDs, expert order, tokenizer, special IDs, tensor names, dimensions, layouts and individual tensor types. Matching shapes or router fingerprints alone cannot prove expert identity. Reject an incompatible pair before allocating weights.
-2. Keep the base tokenizer, template, embeddings, attention, norms, routers and output head fixed. Keep native top-k, activation mode and KV precision identical. Choose the gate, up and down tensors for **all experts in one layer** together. A file name such as Q4_K_M describes a mixture. Inspect every selected tensor.
-3. Resolve an immutable map from each tensor name to a source file, tensor descriptor and packed byte count. Have planning and loading consume the same map. [Gguf.ReadExpertMatrix](../src/Switchyard/Gguf.cs) already reads one expert slice at a time. [DenseModel.LoadExperts](../src/Switchyard/DenseModel.cs) currently reads all slices from one file. Open both files and read only selected slices, accounting for both exports on disk and only selected weights in RAM.
-4. Test all-base, all-donor-experts and one-layer maps against independently assembled single-file controls on the same backend. The donor control must contain the base's shared weights. An unmodified donor export is valid only when those shared weights are identical. Check planned bytes against allocations and compare logits and greedy IDs at fixed prefixes. Include both file digests and the resolved map in model and cache identity.
+The [reference map](../tests/mixed-precision/reference.json) pairs the [GGML Q4_K_M base](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/ef85c7f175f00be8af4e1de0c14e59ce7e5d0db3/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf) with the [LM Studio Q6_K donor](https://huggingface.co/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/1f4ceb1041258b3fbfe59e1175d1321c6b41863b/Qwen3-Coder-30B-A3B-Instruct-Q6_K.gguf). Put both files under `models/` with the published filenames. The pair needs 43.09 GB on disk. The [four-layer map](../tests/mixed-precision/four.json) selects layers 2, 4, 6 and 46, counting from zero.
+
+```sh
+model=models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+t=tests/mixed-precision
+switchyard plan "$model" --expert-map "$t/four.json" --cuda-mib 6144
+switchyard run "$model" "Write a C# iterator." --chat --expert-map "$t/four.json"
+switchyard serve "$model" --model-id coder --expert-map "$t/four.json" --monitor
+```
+
+The [loader](../src/Switchyard/ExpertMap.cs) reads a version 1 JSON object. The required fields are `version`, `baseSha256`, `donorSha256`, `donor` (relative paths resolve beside the map) and `donorLayers` (unique original layer IDs). An empty list keeps every base expert. Selecting every layer still retains the base's shared weights. The CLI appends a stable `-mix-…` suffix to the model ID, including a custom `--model-id`. Both digests and the sorted selection contribute to that suffix. Discover the served ID with `/v1/models`. Each service instance owns its own prompt cache. Skip, loop and draft modes cannot be combined with a map.
+
+Opening a map checks the normalized configuration, tensor names, shapes and bounds, supported encodings, tokenizer inputs and router digest. It streams both entire files to verify SHA-256 before allocating model weights, even for `plan`. This costs tens of seconds on the test host. After verification, [loading](../src/Switchyard/DenseModel.cs), host memory estimates and [CUDA placement](../src/Switchyard/Cuda/CudaPlacementPreview.cs) use the same per-layer sources. Only the selected weights need to stay resident in normal inference.
+
+**Source caveat.** Both releases name Qwen3-Coder-30B-A3B-Instruct. Their chat templates and legacy feed-forward sizes differ. Both describe 768-wide routed experts. All 579 tensor names and shapes, active tokenizer settings and 48 routers matched. In a separate check, we decoded four 256-weight blocks per expert matrix (indices 1031, 2442, 3853 and 5264). Across 18,432 pairs, the minimum cosine similarity was 0.9943 and the mean was 0.9972. Shifting the donor expert index by one modulo 128 gave a mean of 0.0019. This supports aligned expert IDs. The exact upstream revision and conversion history remain unverified. Use known compatible exports. Matching routers and file hashes alone cannot establish equivalent expert order.
+
+## Calibrate and compare
+
+Use short JSON arrays of raw texts. Each string starts with fresh KV. The CPU [sweep](../src/Switchyard/ExpertSweep.cs) scores every token after the first against its actual prefix. Starting from the reference, it restores a single layer to base precision, scores all prefixes again and returns that layer to the reference. It reuses packed trial buffers. Allow extra RAM for the trial layer, logits and observations, roughly 1 MiB per scored position for this model. Keep calibration and held-out examples separate. Use a new path for every report and generated map.
+
+```sh
+switchyard bench "$model" --expert-map "$t/reference.json" --expert-sweep "$t/calibration.json" \
+  --threads 8 --activations q8 --monitor --report scores.json
+
+python3 "$t/select_layers.py" "$t/reference.json" scores.json candidate.json --keep 4
+python3 "$t/select_layers.py" "$t/reference.json" scores.json control1.json --keep 4 --seed 41
+python3 "$t/select_layers.py" "$t/reference.json" scores.json control2.json --keep 4 --seed 42
+
+switchyard bench "$model" --expert-map "$t/reference.json" --expert-sweep "$t/heldout.json" \
+  --compare-maps candidate.json,control1.json,control2.json \
+  --threads 8 --activations q8 --monitor --report comparison.json
+
+switchyard bench "$model" --expert-map candidate.json --tasks tests/qwen-answers.json \
+  --threads 8 --activations q8 --temperature 0 --effort none --max-tokens 32 --report answers.json
+```
+
+The sweep reports mean KL divergence from the reference distribution to the trial distribution, next-token loss and its change in nats per token, argmax changes, routed output RMSE, changed downstream top-k sets, bytes saved, selection counts and summed routing weights. It includes file and corpus hashes and omits raw prompts. The [selector](../tests/mixed-precision/select_layers.py) keeps the layers with the greatest mean KL per byte saved. A seed produces a random control of the same layer count. Equal layer counts imply equal memory only when all promotions cost the same.
+
+`--compare-maps` replaces individual downgrades with whole-map comparisons on identical held-out prefixes. The reference provides the verified GGUFs. All candidate maps must pin those same files and select a subset of the reference layers. The all-base control is included automatically. KL measures closeness to the reference. Lower next-token loss measures better prediction of the supplied text. Test actual answers separately because errors can interact and the reference can be wrong.
+
+## First measurements
+
+The [calibration summary](../tests/mixed-precision/scores-summary.json) covers 47 scored positions across four texts. It preserves per-layer statistics and replaces the long per-expert arrays with counts of distinct experts used. Downgrading layer 46 had the largest effect (mean KL 0.25057), followed by layers 2, 4 and 6. We fixed that selection before the [held-out comparison](../tests/mixed-precision/comparison.json) on eight other texts. The reference uses Q6_K for every expert and the original Q4_K_M shared tensors throughout.
+
+| Expert selection | Host weights, MiB | KL from reference | Next-token loss, nats | Changed argmax out of 262 |
+| --- | ---: | ---: | ---: | ---: |
+| Base Q4_K | 17,149 | 0.08134 | 1.42865 | 18 |
+| Selected 2, 4, 6, 46 | 17,743 | 0.00933 | 1.37751 | 8 |
+| Seed 41, layers 10, 14, 21, 24 | 17,743 | 0.07871 | 1.42797 | 15 |
+| Seed 42, layers 1, 7, 40, 47 | 17,743 | 0.07821 | 1.42032 | 14 |
+| All Q6_K experts | 24,277 | 0 | 1.36634 | 0 |
+
+Four selected layers reduced divergence by 88.5% relative to base and used 6,534 MiB less host weight storage than the reference. Both random controls were much closer to base. These 262 positions form a small exploratory sample with correlated tokens within each example. The results do not establish a general quality gain.
 
 ## Compare equal memory budgets
 
@@ -21,15 +70,9 @@ The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts
 | Q4_K | 144 | 324 | 15.19 |
 | Q3_K, proposed | 110 | 247.5 | 11.60 |
 
-**Start with four promotions.** Promoting four layers from Q4_K to Q6_K costs 594 MiB in host weights. Compare four high-sensitivity layers with several random four-layer maps and the original model. Keeping every other layer at Q4_K sets a lower bound on storage. Reducing the original footprint requires a smaller encoding, such as Q3_K.
+**Four promotions.** Promoting four layers from Q4_K to Q6_K costs 594 MiB in host weights. Keeping every other layer at Q4_K sets a lower bound on storage. Reducing the original footprint requires a smaller encoding, such as Q3_K.
 
-**Then compare with uniform Q5_K.** Using Q6_K for 23 sensitive layers and Q4_K for the other 25 costs 18.523 GiB, exactly 40.5 MiB less than uniform Q5_K. Include a verified Q5_K export with the same shared weights in this comparison. Check both quality and elapsed time at the same device budget.
-
-## Measure sensitivity
-
-Start from the higher-precision expert reference. Substitute one layer's expert tensors at a time while replaying identical prefixes. Measure next-token loss, output-distribution divergence, expert output error and changes in downstream top-k membership. Record activation frequency and router weights separately. A rare expert can matter disproportionately for a language or task. [Saved route counts](placement.md#trace-files) alone cannot measure sensitivity.
-
-Rank downgrades by measured quality cost per byte saved. Re-evaluate combined maps because errors can interact. Freeze the selection and task thresholds before testing held-out code, reasoning, chat and supported tool tasks. Report exact answers or executable checks, truncations, generated tokens and time per successful answer, including failures in elapsed time. Compare the original target and variants using the [evaluation protocol](plan.md#optional-inference-experiments).
+**Possible comparison with uniform Q5_K.** Using Q6_K for 23 sensitive layers and Q4_K for the other 25 costs 18.523 GiB, exactly 40.5 MiB less than uniform Q5_K. Include a verified Q5_K export with the same shared weights in this comparison. Check both quality and elapsed time at the same device budget.
 
 ## Separate precision from placement
 

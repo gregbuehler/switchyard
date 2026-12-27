@@ -68,7 +68,12 @@ public class PlanTests
         {
             var remotes = new Remotes(directory.FullName);
             remotes.Configure(["add", "my-server", "https://host.example/service"]);
+            remotes.Configure(["add", "desktop.local", "ssh+http://worker@desktop.local:8080"]);
             var saved = new Remotes(directory.FullName);
+            Assert.Equal("ssh+http://worker@desktop.local:8080/", saved.Resolve("desktop.local").AbsoluteUri);
+            foreach (var invalid in new[] { "ssh+http://name:password@host:8080", "ssh+http://-option:8080",
+                         "ssh+http://user@host:8080/path", "ssh+http://host", "ssh+http://host:8080?x=1" })
+                Assert.Throws<ArgumentException>(() => saved.Resolve(invalid));
             Assert.Equal("https://host.example/service/v1/models", new Uri(saved.Resolve("my-server"), "v1/models").AbsoluteUri);
             Assert.Throws<ArgumentException>(() => saved.Resolve("https://user:pass@host.example"));
             saved.Configure(["remove", "my-server"]);

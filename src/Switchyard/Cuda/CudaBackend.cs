@@ -16,7 +16,7 @@ internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
 }
 internal sealed record CudaStats(string Device, long WeightBytes, long WorkspaceBytes, int Projections,
     int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments,
-    long GraphReplays, long ExpertReplacements);
+    long GraphReplays, long ExpertReplacements, string? Placement = null, long? Budget = null);
 
 internal sealed partial class WeightMatrix
 {
@@ -41,10 +41,11 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     public long Budget { get; private set; }
     public long WorkspaceBytes { get; }
     public string Name { get; private set; } = "";
+    private readonly string placement;
     public CudaStats Stats => new(Name, WeightBytes, WorkspaceBytes, projections, experts,
         Interlocked.Read(ref launches), Interlocked.Read(ref uploads), Interlocked.Read(ref downloads),
         Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments),
-        Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements));
+        Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements), placement, Budget);
 
     public void Routed(int onDevice, int total)
     {
@@ -58,6 +59,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     public CudaBackend(CudaOptions options, int elements)
     {
         options.CheckPlatform();
+        placement = CudaPlacementPlanner.Name(options.Placement);
         capacity = elements;
         WorkspaceBytes = checked(elements * sizeof(float));
         try

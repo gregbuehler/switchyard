@@ -10,7 +10,9 @@ internal sealed class Options
           switchyard inspect <model>
           switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
-          switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--metal-output] [layer options]
+          switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--monitor] [layer options]
+          switchyard bench <model> --expert-map map.json --expert-sweep texts.json [--report scores.json]
+          switchyard bench <model> --expert-map ref.json --expert-sweep heldout.json --compare-maps a.json,b.json
           switchyard bench [model] --tasks cases.json [--effort LEVEL] [--report results.json]
           switchyard bench <target> [prompt] --draft-model <draft> [--draft-tokens N]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
@@ -19,6 +21,8 @@ internal sealed class Options
           switchyard top [--remote name-or-URL]
           switchyard <model.gguf> <prompt> [max-new-tokens]
 
+        For --remote, use a saved name, an HTTP(S) root or ssh+http://user@host:8080.
+        Use bench --monitor [--port N] to follow progress with status or top.
         Use a GGUF path or a name from ./models. Run without a prompt to type
         independent prompts or read stdin. Greedy decoding defaults to 24 tokens.
         Bench defaults to Qwen3-0.6B-Q8_0 in ./models. See README for the download.
@@ -43,6 +47,9 @@ internal sealed class Options
           --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
                                            frequency, balanced, adaptive or rolling placement
           --cuda-routes FILE               required for frequency and balanced, optional for adaptive or rolling
+          --expert-map FILE                load a pinned second GGUF for the listed MoE layers
+          --expert-sweep FILE              CPU bench of donor layers on a JSON array of texts
+          --compare-maps FILE1,FILE2       score whole maps and the base on the sweep texts
           --save-routes FILE               write measured MoE counts to a new file (bench, CPU or CUDA)
           --eval-routes FILE               estimate held-out assignment coverage (plan with --cuda-mib)
           --kernel auto|scalar|neon|avx2    default auto
@@ -67,6 +74,9 @@ internal sealed class Options
     public int PromptCacheEntries { get; private set; } = 16;
     public CudaOptions? Cuda { get; private set; }
     public string? CudaRoutes { get; private set; }
+    public string? ExpertMap { get; private set; }
+    public string? ExpertSweep { get; private set; }
+    public string[]? CompareMaps { get; private set; }
     public string? SaveRoutes { get; private set; }
     public string? EvalRoutes { get; private set; }
 
@@ -164,6 +174,9 @@ internal sealed class Options
                     options.Cuda ??= new CudaOptions();
                     options.CudaRoutes = Value();
                     break;
+                case "--expert-map" when cpuCommand: options.ExpertMap = Value(); break;
+                case "--compare-maps" when options.Command == "bench": options.CompareMaps = Value().Split(','); break;
+                case "--expert-sweep" when options.Command == "bench": options.ExpertSweep = Value(); break;
                 case "--save-routes" when options.Command == "bench": options.SaveRoutes = Value(); break;
                 case "--eval-routes" when options.Command == "plan": options.EvalRoutes = Value(); break;
                 case "--cuda-device" when cpuCommand:
@@ -266,9 +279,9 @@ internal sealed class Options
                         ? passes : throw new ArgumentException("Use at least two iterations.");
                     break;
                 case "--model-id" when options.Command == "serve": options.ModelId = Value(); break;
-                case "--monitor" when options.Command == "serve": options.Monitor = true; break;
+                case "--monitor" when options.Command is "serve" or "bench": options.Monitor = true; break;
                 case "--json" when options.Command == "status": options.Json = true; break;
-                case "--port" when options.Command == "serve":
+                case "--port" when options.Command is "serve" or "bench":
                     options.Port = int.TryParse(Value(), out var port) && port is >= 0 and <= 65535
                         ? port : throw new ArgumentException("Use a port between 0 and 65535.");
                     break;
@@ -297,7 +310,19 @@ internal sealed class Options
             throw new ArgumentException("Choose distinct files for --save-routes and --report.");
         if (options.Cuda != null && options.MetalOutput)
             throw new ArgumentException("Choose either CUDA or Metal.");
-        if (options.Remote != null && (options.Cuda != null || cacheOption ||
+        if (options.Command == "bench" && seen.Contains("--port") && !options.Monitor)
+            throw new ArgumentException("Use --monitor with --port when benchmarking.");
+        if (options.Monitor && options.DraftModel != null)
+            throw new ArgumentException("Draft benchmarks do not publish monitor snapshots.");
+        if (options.ExpertMap != null && (options.Skip != null || options.Loop != null || options.DraftModel != null))
+            throw new ArgumentException("Use --expert-map with the original layer schedule and no draft.");
+        if (options.CompareMaps != null && (options.ExpertSweep == null || options.CompareMaps.Any(string.IsNullOrWhiteSpace)))
+            throw new ArgumentException("Use --compare-maps MAP1,MAP2 with --expert-sweep and a held-out corpus.");
+        if (options.ExpertSweep != null && (options.ExpertMap == null || positional.Count != 1 ||
+            seen.Except(["--expert-sweep", "--compare-maps", "--expert-map", "--report", "--threads", "--kernel",
+                "--activations", "--kv-cache", "--batch-size", "--monitor", "--port"]).Any()))
+            throw new ArgumentException("Use bench MODEL --expert-map MAP --expert-sweep CORPUS with CPU options and optional --report.");
+        if (options.Remote != null && (options.Cuda != null || options.ExpertMap != null || cacheOption ||
             seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size"])))
             throw new ArgumentException("Configure execution options on the server when using --remote.");
         options.Sampling.Validate();
@@ -306,8 +331,8 @@ internal sealed class Options
         if (options.DraftModel != null && (cacheOption || options.Cuda != null || options.Tasks != null || options.Profile || options.MetalOutput ||
             options.Skip != null || options.Loop != null || options.Sampling != new SamplingOptions()))
             throw new ArgumentException("Use --draft-model with a raw greedy CPU benchmark and unmodified layers.");
-        if (options.Command == "bench" && options.Tasks == null && (options.Report != null || options.Thinking != null))
-            throw new ArgumentException("Use --report or --effort with --tasks.");
+        if (options.Command == "bench" && options.Tasks == null && options.ExpertSweep == null && (options.Report != null || options.Thinking != null))
+            throw new ArgumentException("Use --report with --tasks or --expert-sweep, and --effort with --tasks.");
         if (options.Tasks != null && (positional.Count > 1 || seen.Contains("--runs")))
             throw new ArgumentException("Use --tasks without a positional prompt or --runs.");
         if (options.Tasks != null && options.Profile && options.Cuda == null)

@@ -13,10 +13,18 @@ internal sealed class Remotes(string directory)
 
     private static Uri Parse(string address)
     {
-        if (!Uri.TryCreate(address.TrimEnd('/') + "/", UriKind.Absolute, out var uri)
-            || uri.Scheme is not ("http" or "https") || uri.UserInfo != "" || uri.Query != "" || uri.Fragment != "")
-            throw new ArgumentException("Use a service root URL such as http://127.0.0.1:8080.");
-        return uri;
+        if (Uri.TryCreate(address.TrimEnd('/') + "/", UriKind.Absolute, out var uri)
+            && uri.Query == "" && uri.Fragment == "")
+        {
+            if (uri.Scheme is "http" or "https" && uri.UserInfo == "")
+                return uri;
+            if (uri.Scheme == "ssh+http" && uri.AbsolutePath == "/" && uri.Port > 0 &&
+                uri.Host.Length > 0 && uri.Host[0] != '-' && uri.HostNameType != UriHostNameType.Basic &&
+                uri.UserInfo.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
+                !uri.UserInfo.StartsWith('-'))
+                return uri;
+        }
+        throw new ArgumentException("Use a service root such as http://127.0.0.1:8080 or ssh+http://user@host:8080.");
     }
 
     public Uri Resolve(string target)
@@ -36,7 +44,7 @@ internal sealed class Remotes(string directory)
                 foreach (var (name, url) in entries.OrderBy(x => x.Key))
                     Console.WriteLine($"{name}  {url}");
                 return;
-            case ["add", var name, var url] when name.Length > 0 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'):
+            case ["add", var name, var url] when name.Length > 0 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'):
                 if (!entries.TryAdd(name, Parse(url).AbsoluteUri))
                     throw new ArgumentException($"Remote '{name}' already exists.");
                 break;
