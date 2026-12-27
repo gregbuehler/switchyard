@@ -44,6 +44,25 @@ The sweep reports mean KL divergence from the reference distribution to the tria
 
 `--compare-maps` replaces individual downgrades with whole-map comparisons on identical held-out prefixes. The reference provides the verified GGUFs. All candidate maps must pin those same files and select a subset of the reference layers. The all-base control is included automatically. KL measures closeness to the reference. Lower next-token loss measures better prediction of the supplied text. Test actual answers separately because errors can interact and the reference can be wrong.
 
+## Select and pack
+
+Use a shortlist from the sensitivity sweep or the complete reference as the candidate set. Run the following from the repository root, using the two GGUFs above.
+
+```sh
+model=models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+t=tests/mixed-precision
+switchyard bench "$model" --expert-map "$t/four.json" --expert-sweep "$t/calibration.json" \
+  --select-layers 2 --threads 8 --activations q8 --output chosen.json --report selection.json
+switchyard pack "$model" --expert-map chosen.json --output mixed.gguf
+switchyard inspect mixed.gguf
+switchyard bench mixed.gguf --threads 8 --activations q8 --tasks tests/qwen-quality.json \
+  --temperature 0 --effort none --max-tokens 64 --report mixed-answers.json
+```
+
+[Forward selection](../src/Switchyard/ExpertSelection.cs) starts with every base expert. It tries each remaining candidate in combination with all previous winners, resetting KV at each text. Each round keeps the largest positive decrease in calibration loss per additional MiB, breaking ties by lower layer ID. It stops at the requested maximum or when no candidate improves loss. A candidate must increase packed storage. This greedy method can miss a pair that helps only when promoted together. The report lists all trials, added bytes and winners. Use fresh evaluation data before choosing a default.
+
+[Pack](../src/Switchyard/GgufPack.cs) verifies both sources, writes a temporary GGUF v3 alongside the requested output, checks its layout and identity, then renames it without overwriting an existing file. It copies encoded tensors directly and preserves base metadata except for the original file type label. The embedded `switchyard.expert_map` records the selection and source hashes without paths. A standalone file retains the same served ID suffix and requires neither source at runtime. It cannot take another map. Its metadata records provenance only. Check the exported file itself when transporting it. Normal startup reads its header and loads weights without rehashing both source files.
+
 ## First measurements
 
 The [calibration summary](../tests/mixed-precision/scores-summary.json) covers 47 scored positions across four texts. It preserves per-layer statistics and replaces the long per-expert arrays with counts of distinct experts used. Downgrading layer 46 had the largest effect (mean KL 0.25057), followed by layers 2, 4 and 6. We fixed that selection before the [held-out comparison](../tests/mixed-precision/comparison.json) on eight other texts. The reference uses Q6_K for every expert and the original Q4_K_M shared tensors throughout.
@@ -87,6 +106,38 @@ The GPU percentages count expert assignments. With this cap the mixed run held 7
 
 The [CPU fixtures](../tests/Switchyard.Tests/ExpertMapTests.cs) compare all-base, one-layer and all-donor-expert maps against independently assembled single-file controls with the base output head. They check storage, CUDA placement previews, logits and greedy outputs. The [CUDA test](../tests/Switchyard.Tests/CudaTests.cs) also compares a mixed map under partial residency. These controlled tests use small synthetic GGUFs.
 
+## Forward selection results
+
+We used the four-layer shortlist as candidates and replayed the original 47 calibration positions. The [round-by-round report](../tests/mixed-precision/selection.json) records all ten trials. The first two promotions accounted for 95.8% of the calibration loss improvement over the base. The [two-layer map](../tests/mixed-precision/two.json) keeps 2 and 46 at Q6_K for an additional 297 MiB. Both the two- and four-layer exports preserve their source map IDs. Header reads took 0.10–0.11 s on this host. This excludes the one-time packing pass and all weight loads.
+
+| Layer added | Loss after addition, nats/token | Change from previous round |
+| --- | ---: | ---: |
+| Base | 2.54938 | — |
+| 46 | 2.45768 | −0.09171 |
+| 2 | 2.39110 | −0.06658 |
+| 4 | 2.38842 | −0.00268 |
+| 6 | 2.38412 | −0.00430 |
+
+On the earlier 262 positions, the two-layer model scored 1.37133 nats/token compared with 1.37751 for four layers and 1.42865 for base. Those positions were already used to explore subsets. We tested a [new set of 24 tasks](../tests/qwen-quality.json) separately. With the same eight-thread CPU settings as above and a 64-token cap, all three answered the same 17 correctly, truncated two, and spent 203 of 284 generated tokens on failures. The repetition heuristic flagged no tails. Each model ran once. The small timing differences do not establish a speed ranking.
+
+| Target | Weight load, s | Peak working set, MiB | Seconds per success | Tokens per success |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 16.10 | 17,606 | 2.33 | 16.7 |
+| Packed two | 14.46 | 17,904 | 2.27 | 16.7 |
+| Packed four | 14.65 | 18,201 | 2.43 | 16.7 |
+
+### Q6_K decode and placement
+
+For the [same 257-token C# run](sustained-moe.md#reproduce) we kept the 6,144 MiB device weight cap, trace, Q8 activations and eight CPU threads fixed on the Ryzen 7 5800X3D and RTX 3080. Every row below uses the same two-layer GGUF. Each row summarizes three separate process launches, one profiled completion after warm-up per launch. All runs matched their own warm-up IDs and produced identical trimmed text across configurations. A separate base Q4_K check reached 41.80 tokens/s.
+
+| Build and placement | Median decode, tokens/s | Range | Median p95 gap, ms | GPU experts | Sent in 256 steps, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 991d2b1 rolling | 41.04 | 40.99–41.22 | 30.2 | 1,903 | 3,053 |
+| Q6_K specialization, rolling | 41.38 | 40.72–41.52 | 30.0 | 1,903 | 3,053 |
+| Q6_K specialization, [cost](placement.md#measured-costs) | 41.19 | 41.05–41.21 | 30.0 | 1,915 | 3,019 |
+
+An isolated GPU check used eight Q6_K experts, 2,048 input channels, 768 hidden channels, a single Q8-rounded input and synchronized output. We swapped only the embedded PTX between builds. Median time per group fell from 232.07 to 102.94 µs. Each build ran three times, each time taking the median of 31 batches of 100 groups after four warm-up batches. Output bytes matched. Only two layers use that path in the full model. The end-to-end ranges overlap. Measured placement reduced traffic by about 1.1% versus rolling here. Both mixed precision and measured placement remain opt-in.
+
 ## Compare equal memory budgets
 
 The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts per layer and three matrices with 2,048 × 768 weights per expert. All 144 routed tensors use Q4_K. Each layer holds 2,359,296 groups of 256 weights. These estimates use the [GGML block layouts](https://github.com/ggml-org/llama.cpp/blob/b13729/ggml/src/ggml-common.h) and exclude shared weights, KV, alignment, workspace and any device copy.
@@ -105,7 +156,7 @@ The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts
 
 ## Separate precision from placement
 
-First compare on CPU or with a static set of GPU expert IDs feasible for every map. Then retune [placement](placement.md) at the same host and GPU caps. A fixed cap can fit fewer promoted experts. Track actual resident weights, GPU assignment share, transfers, prefill, [sustained decode](sustained-moe.md), p95 gaps and time per success. The current CUDA single-token paths specialize Q8_0 projections and Q4_K experts. Q5_K and Q6_K use general kernels, so storage alone cannot predict speed.
+First compare on CPU or with a static set of GPU expert IDs feasible for every map. Then retune [placement](placement.md) at the same host and GPU caps. A fixed cap can fit fewer promoted experts. Track actual resident weights, GPU assignment share, transfers, prefill, [sustained decode](sustained-moe.md), p95 gaps and time per success. The current CUDA single-token paths specialize Q8_0 projections and Q4_K and Q6_K experts. Q5_K uses general kernels, so storage alone cannot predict speed.
 
 [Rolling placement](../src/Switchyard/Cuda/RollingRouting.cs) exchanges slots within a layer. [Adaptive placement](../src/Switchyard/Cuda/CudaAdaptive.cs) matches total aligned expert sizes across layers. Preserve each expert's precision on both CPU and GPU. Recheck per-layer costs, slot compatibility and [grouped CUDA](../src/Switchyard/Cuda/CudaExecution.cs) input rounding when changing precision.
 

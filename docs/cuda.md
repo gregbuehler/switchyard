@@ -23,7 +23,7 @@ See [CUDA decode measurements](cuda-decode.md) for the current projection and sy
 
 For inputs of at most 64 KiB, a [staging kernel](../src/Switchyard/Cuda/Projection.cu) reads the mapped page-locked buffer directly and can round Q8 activations in the same launch. It copies tile descriptors and rank weights bit for bit. Larger inputs and systems without a mapped device address use asynchronous copies and a separate rounding kernel when needed. Results return via asynchronous copies in both cases. Transfer counters include the logical bytes read by the staging kernel.
 
-The single-token kernels specialize Q8_0 projections and Q4_K expert tiles. Multi-token projections and tiles with multiple assignments use the general kernels. A mixed F32 and quantized projection group still evaluates float matrices with unrounded input.
+The single-token kernels specialize Q8_0 projections and Q4_K or Q6_K expert tiles. The Q6_K path unrolls each 256-weight block as eight groups of 32 and retains the general kernel’s summation order. Multi-token projections and tiles with multiple assignments use the general kernels. A mixed F32 and quantized projection group still evaluates float matrices with unrounded input.
 
 [Pageable weight uploads](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html) can return before the device copy completes. Each [expert exchange](../src/Switchyard/Cuda/CudaAdaptive.cs) records an event on the default stream after the three copies. The nonblocking inference stream [waits on that event](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html) before consuming new weights. The initial bulk upload still synchronizes the context.
 

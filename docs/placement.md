@@ -4,6 +4,25 @@ When only part of an MoE model fits on the GPU, the router still selects the sam
 
 Precision determines the stored weights and the size of each slot. Residency determines which device evaluates an expert. An optional [expert map](mixed-precision.md) selects encodings before placement and keeps them fixed across exchanges.
 
+## Measured costs
+
+`--cuda-placement cost` combines a route trace with CPU and GPU timings for each combination of gate, up and down formats. Generate the trace on an independent workload. Choose a GPU weight cap that holds the shared projections and leaves some experts from each format on each processor. An automatic budget can put every expert on one side. Use the same CPU and CUDA settings at calibration and inference.
+
+```sh
+model=mixed.gguf
+switchyard bench "$model" --threads 8 --activations q8 --cuda-mib 6144 --measure-costs costs.json
+switchyard bench "$model" "Write an iterator in C#" --threads 8 --activations q8 \
+  --runs 1 --max-tokens 64 --save-routes routes.json
+switchyard plan "$model" --threads 8 --activations q8 --cuda-mib 6144 \
+  --cuda-placement cost --cuda-costs costs.json --cuda-routes routes.json
+switchyard serve "$model" --threads 8 --activations q8 --cuda-mib 6144 \
+  --cuda-placement cost --cuda-costs costs.json --cuda-routes routes.json --monitor
+```
+
+The [timing pass](../src/Switchyard/Cuda/ExpertCosts.cs) chooses one representative layer per format with at least top-k CPU experts and top-k GPU experts. It times forced, single-token routes on each side, including scheduling and reduction. Ten warm-ups precede 31 paired samples. It writes median group times in microseconds. Recalibrate after changing the hardware, runtime or kernels. The loader checks router digest, top-k, CPU settings, format coverage and device ordinal. Live CUDA also checks the device name.
+
+The [planner](../src/Switchyard/Cuda/CudaPlacementPlanner.cs) estimates nonnegative time saved per assignment from the median CPU minus GPU time divided by top-k. It first reserves up to top-k slots per layer in rank order, capacity permitting. It prioritizes the remaining slots by observed frequency times predicted savings per aligned byte. Rolling swaps stay within a layer and sort by recent hit gain times that same savings per byte. Mixed CPU/GPU work can overlap, so the estimated savings are a ranking heuristic. Compare real response time and transfer volume with seeded rolling at the same cap.
+
 ## Compare placements on a CPU
 
 Pick a supported MoE GGUF and two disjoint sets of [tasks](cli.md#answer-benchmarks). Use one set to choose experts and reserve the other to test that choice. Match the intended workload's prompt lengths, output limit, sampling, activation precision and [prompt cache](prompt-cache.md). These examples use a sample weight budget of 4096 MiB. Choose a cap that leaves room for some experts after shared projections.

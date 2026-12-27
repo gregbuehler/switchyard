@@ -133,7 +133,7 @@ switchyard serve "$model" --cuda --model-id coder --prompt-cache-mib 256 --monit
 
 The [Qwen3MoE runner](docs/moe.md) groups routed tokens by expert. All weights must fit in host memory. Use `--cuda` for automatic placement, `--cuda-mib N` to cap the GPU weight copy, or omit both for CPU execution. CUDA kernels ship with the executable. See [requirements, measurements and limitations](docs/cuda.md).
 
-Experimental [mixed precision](docs/mixed-precision.md) uses `--expert-map FILE` to take the routed weights of selected layers from a second GGUF. `bench --expert-sweep` measures sensitivity on CPU. A map changes the served model ID and requires both pinned files.
+Experimental [mixed precision](docs/mixed-precision.md) uses `--expert-map FILE` to take the routed weights of selected layers from a second GGUF. `bench --expert-sweep` measures sensitivity on CPU. A map changes the served model ID and requires both pinned files. [Select and pack](docs/mixed-precision.md#select-and-pack) writes one standalone GGUF for deployment. Use the [quality suite](tests/qwen-quality.json) to compare time and generated tokens per success.
 
 The default rotates expert IDs across layers. To try [placement based on routing frequency](docs/placement.md), collect counts on representative prompts and test a separate workload. Use a fresh path for each trace. `--cuda-graphs` independently enables replay of fixed decode projections.
 
@@ -143,7 +143,7 @@ switchyard bench "$model" "Write a C# binary search." --activations q8 --cuda-mi
   --cuda-placement balanced --cuda-routes train.json --profile
 ```
 
-For longer responses, try `--cuda-placement rolling` with or without a trace. Switchyard can move frequently selected experts into existing GPU slots during generation. Use `--profile` to compare transfer costs, latency and the fraction of expert selections handled by the GPU [over time](docs/sustained-moe.md).
+For mixed expert formats, [measure CPU and CUDA costs](docs/placement.md#measured-costs) with `bench --measure-costs FILE` and try `--cuda-placement cost` with a routing trace. For longer responses, try `--cuda-placement rolling` with or without a trace. Switchyard can move frequently selected experts into existing GPU slots during generation. Use `--profile` to compare transfer costs, latency and the fraction of expert selections handled by the GPU [over time](docs/sustained-moe.md).
 
 ### Prompt caching
 

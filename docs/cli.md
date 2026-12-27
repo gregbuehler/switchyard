@@ -89,6 +89,15 @@ For raw prompts an active probability filter without an explicit temperature sel
 
 `bench --tasks cases.json` alternates direct and unrestricted thinking baselines. Use `--effort LEVEL` to benchmark a single policy. Supply a JSON array of `{"prompt":"...","expected":"..."}` for case-sensitive exact comparison after trimming outer whitespace. For regex tasks replace `expected` with nonempty `matches` and `rejects` string arrays. Only the prompt reaches the model. The answer must be a bare .NET pattern of at most 256 characters. Each test uses `Regex.IsMatch` with non-backtracking execution and a 100 ms timeout. Invalid or unsupported patterns fail. See the [examples](../tests/qwen-tasks.json).
 
+The [24-task quality suite](../tests/qwen-quality.json) adds multi-turn instructions, reasoning, code reading and executable expressions. Each case may specify a `category`. For arithmetic programming tasks use `"integerTests":[[2,3,5],[-1,2,1]]` in place of `expected`. Each triple gives x, y and the expected integer result. The [bounded evaluator](../src/Switchyard/IntegerExpression.cs) accepts up to 256 characters and 256 tests, with integer literals, x, y, parentheses, unary minus and the usual `+ - * / %` precedence. It uses checked 32-bit arithmetic and division toward zero. Invalid expressions fail. Neither code checker launches an external process.
+
+```sh
+switchyard bench coder.gguf --tasks tests/qwen-quality.json --effort none --temperature 0 \
+  --max-tokens 64 --threads 8 --activations q8 --report quality.json
+```
+
+The JSON includes a task file hash, results by category and tokens spent on failed attempts. A `repeatedTail` flag means a visible answer ended in at least four repetitions of a period of 1–128 characters spanning at least 48 characters. This heuristic never stops generation or changes scoring. A valid answer can intentionally repeat.
+
 `--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [batched draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs` and a positional prompt. With CUDA, `--profile` adds an expert timing summary to the console and report.
 
 See the [workflow format](workflows.md) to measure multi-turn tasks and tool requests. Direct-only models skip the thinking baseline.
@@ -110,13 +119,13 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 
 [CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
 
-For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive` and `rolling`. `adaptive` updates placement between requests. `rolling` can move experts during a long response. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
+For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive`, `rolling` and [`cost`](placement.md#measured-costs). `adaptive` updates placement between requests. `rolling` can move experts during a long response. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
 ## Benchmark diagnostics
 
-For [mixed-precision experiments](mixed-precision.md), use `bench MODEL --expert-map REF --expert-sweep TEXTS --report OUT`. Add `--compare-maps MAP1,MAP2` to score whole selections against the reference on held-out text. Both modes run on CPU.
+For [mixed-precision experiments](mixed-precision.md), use `bench MODEL --expert-map REF --expert-sweep TEXTS --report OUT`. Add `--compare-maps MAP1,MAP2` to score whole selections against the reference on held-out text. Both modes run on CPU. For [forward selection and export](mixed-precision.md#select-and-pack), use `--select-layers N --output MAP.json` on calibration texts and then `pack MODEL --expert-map MAP.json --output NEW.gguf`.
 
 On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps. Each window reports the 95th percentile and maximum token gap. For greedy completions, `Tokens` compares every measured token ID with the warm-up and reports the first mismatch, including a length difference.
 
