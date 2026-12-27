@@ -1,10 +1,13 @@
 # Switchyard
 
-Switchyard is a C# local inference engine in development for running models across CPUs and GPUs on consumer hardware. The current CPU runner validates GGUF loading and inference on Apple Silicon. See the [design document](docs/design.md) for the headless service and hybrid MoE milestones.
+Switchyard is a C# inference engine for local models. The goal is to serve coding models larger than GPU memory by splitting inference across a CPU and GPU. The current .NET 10 CLI runs a small GGUF model on CPU.
+
+- [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
+- [Implementation plan](docs/plan.md) tracks the steps from the CLI to a Pi tool call on a Ryzen and RTX 3080, with acceptance tests and a benchmark protocol.
 
 ## Apple Silicon smoke run
 
-Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), then run these commands from the repository root:
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), then run the following commands from the repository root.
 
 ```sh
 mkdir -p models
@@ -14,7 +17,7 @@ dotnet run --project src/Switchyard -c Release -- \
   models/stories15M-q8_0.gguf "Once upon a time" 24
 ```
 
-Expected completion:
+The CLI should print this continuation.
 
 ```text
 , there was a little girl named Lily. She loved to play outside in the sunshine. One day,
