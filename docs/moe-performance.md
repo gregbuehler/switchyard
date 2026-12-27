@@ -33,10 +33,10 @@ The prompt `public static int Add(int a, int b)` tokenizes to ten positions. We 
 | Frequency with graphs | 139.6 | 27.14 | 550 | 389.7 |
 | Balanced with graphs | 133.0 | 28.52 | 530 | 390.1 |
 | Balanced | 122.7 | 28.61 | 506 | 390.1 |
-| Adaptive, seeded, with graphs | 117.6 | 27.28 | 538 | 395.2 |
+| Adaptive, seeded, with graphs | 112.8 | 27.37 | 532 | 395.3 |
 | llama.cpp CUDA | 468.1 | 23.76 | — | — |
 
-The prior hybrid count subtracts a one-token completion from the twelve-token run and divides by 44 additional steps including warm-up. The other counts exclude warm-up, prefill and first-token sampling. In the adaptive run, the scheduler replaced 32 experts after each request including warm-up, moving 128 experts across the four requests. The final build also waits for the default stream to finish each replacement before publishing it. The table predates that extra synchronization. It saw the benchmark prompt repeatedly. Its result should not be used as an estimate for a cold, unseen request.
+The prior hybrid count subtracts a one-token completion from the twelve-token run and divides by 44 additional steps including warm-up. The other counts exclude warm-up, prefill and first-token sampling. In the adaptive run, the scheduler replaced 32 experts after each request including warm-up, moving 128 experts across the four requests. This row was remeasured on the [packaged build](https://github.com/gregbuehler/switchyard/commit/5bba005b87e6b06b953a880ecc005a5f3da40e7e), which waits for each replacement upload to finish before publishing it. The scheduler saw the benchmark prompt repeatedly. Its result should not be used as an estimate for a cold, unseen request.
 
 GPU assignment coverage rose from 29.8% with round-robin to 69.9% with balanced placement across the four requests. A CPU trace of the evaluation prompt predicted 70.0% for balanced. The calibration and evaluation prompts are both short C# fragments. The same trace covered only 44.5% on the number sequence below. Lower launch counts alone were a poor predictor of speed. Contiguous placement used the fewest kernels and had fewer mixed layers available for concurrent CPU and GPU work.
 
@@ -59,6 +59,10 @@ One additional 257-token run at 512 context on the peer yielded identical trimme
 - [Expert scheduling](moe.md#cpu-expert-scheduling) prepares each input once and distributes rows or whole groups across persistent workers. Prefill groups positions by expert, including small groups that cannot fill a four-position SIMD batch.
 - The [CUDA backend](cuda.md#profiling-and-graphs) combines QKV, groups expert assignments by layer, fuses gate and up with activation, and reduces fully resident groups on the GPU. Mixed groups retain the CPU rank order. Kernel counts include kernels inside graphs. Graphs are opt-in because the measured gain varied.
 - [Placement policies](placement.md) change residency while keeping all eight router selections. Static traces and request-boundary swaps are optional. No changes to context length, expert count or layer count were needed.
+
+## Service check
+
+The Windows build served the same GGUF with balanced placement, the calibration trace below, CUDA Graphs, a 32 MiB prompt cache and monitoring. A local Chat Completions client sent `Reply with OK.` twice and followed with `Now reply with YES.` using the previous answer in the history. All three responses contained the requested word. The repeat and follow-up each reused twelve positions. Status showed one miss, two hits and 391 graph replays. The service used an ephemeral loopback port.
 
 ## Reproduction
 
