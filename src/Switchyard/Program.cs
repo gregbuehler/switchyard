@@ -83,7 +83,15 @@ static async Task<int> MainAsync(string[] args)
         using var file = new Gguf(path);
         if (options.Chat)
             QwenTurn.RequireTemplate(file);
-        model = new DenseModel(file, cpu: options.Cpu, cuda: options.Cuda);
+        var cuda = options.Cuda;
+        if (cuda != null && cuda.Placement != CudaPlacement.RoundRobin)
+        {
+            var config = new DenseConfig(file);
+            cuda = RoutingTrace.Configure(options, file, config, LayerPlan.Create(config.Depth)).Cuda;
+            if (showLoad)
+                Console.Error.WriteLine($"Expert placement · {CudaPlacementPlanner.Name(cuda!.Placement)}");
+        }
+        model = new DenseModel(file, cpu: options.Cpu, cuda: cuda);
         if (showLoad && model.Cuda != null)
             Console.Error.WriteLine(model.Cuda);
         if (showLoad)

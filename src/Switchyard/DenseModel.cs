@@ -214,12 +214,14 @@ internal sealed partial class DenseModel : IDisposable
         Rotate(state.Key, state.Rotation);
     }
 
-    private static void Activate(Lane state)
+    private static void Activate(Lane state) => Activate(state.Gate, state.Up);
+
+    private static void Activate(Span<float> values, ReadOnlySpan<float> up)
     {
-        for (var j = 0; j < state.Gate.Length; j++)
+        for (var j = 0; j < values.Length; j++)
         {
-            var gate = state.Gate[j];
-            state.Gate[j] = gate / (1 + MathF.Exp(-gate)) * state.Up[j];
+            var gate = values[j];
+            values[j] = gate / (1 + MathF.Exp(-gate)) * up[j];
         }
     }
 

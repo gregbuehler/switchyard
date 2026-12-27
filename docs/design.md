@@ -110,10 +110,10 @@ For example, if **8 GiB** is available for weights and KV after reserving worksp
 
 One expert's three packed matrices occupy 2.53 MiB (`3 × 2,048 × 768 × 144 bytes / 256 weights`). A single decode step selects 384 layer-specific experts, about **972 MiB** of logical weight reads. Uploading every selected expert on demand could therefore move nearly 1 GiB over PCIe per token. A 2,048-element FP32 hidden vector is only 8 KiB, but exchanging it at every layer can introduce 48 synchronization points. [Q4_K block layout](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h)
 
-Compare three placements under the same VRAM cap.
+The [implemented policies](placement.md) keep KV and attention over the cache on CPU. The [first measurements](moe-performance.md) compare round-robin, contiguous expert groups, frequency, balanced and adaptive placement. Extending offload to KV would enable a further comparison under the same VRAM cap.
 
 1. **Contiguous layers.** Split the stack once. Keep each layer's attention, KV, and experts together. This provides a baseline with few device crossings.
 2. **GPU attention and fixed experts.** Reserve GPU space for attention and KV. Fill the remaining budget with frequently selected experts from a calibration trace. Run other experts from host RAM on the CPU. For a mixed layer, send one activation and routing data to the CPU, compute both groups concurrently where possible, and return one weighted partial sum. Measure wait time at the join.
-3. **Adaptive residency.** Use routing traces to estimate reuse and copy costs before building an eviction policy. Compare with fixed placement on held-out prompts. Retain it only if reduced CPU work pays for transfers and synchronization in end-to-end tests.
+3. **Adaptive residency.** Extend the current bounded request-boundary swaps to account for measured copy costs. Compare with fixed placement on held-out prompts. Retain it only if reduced CPU work pays for transfers and synchronization in end-to-end tests.
 
 Prefill can touch most experts in a layer across a batch. Tune it separately from one-token decode. The [benchmark protocol](plan.md#benchmark-protocol) defines the comparison.

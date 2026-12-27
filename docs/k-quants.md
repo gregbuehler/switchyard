@@ -23,6 +23,20 @@ switchyard bench "$model" "Once upon a time" --threads 4 --max-tokens 16 --activ
 - With `--activations q8`, the [CPU kernels](../src/Switchyard/KQuant.cs) unpack signed or affine weights in registers and compute integer dot products with ARM dot-product instructions, AVX2 or a scalar fallback. The input uses Switchyard's existing signed codes with one FP32 scale per 32 values. Supported SIMD paths share unpacking across four prompt positions. K-quant weights stay in their original file layout.
 - `--metal-output` still requires Q8_0 vocabulary weights. A K-quantized vocabulary projection is rejected.
 
+### AVX2 projection measurements
+
+The [AVX2 path](../src/Switchyard/KQuantAvx.cs) processes all eight 32-value groups of one 256-weight block together. Q4_K and Q5_K reuse the sum of each activation group's signed codes for every row and every projection sharing that input. Q6_K removes its code bias before reducing the two halves with separate scales. The largest possible pair magnitude is 2 × 63 × 128 = 16,128, which fits in the signed 16-bit intermediate. Final additions preserve the scalar order, including in the four-position kernel.
+
+On a Ryzen 7 5800X3D running Windows, one thread multiplied a synthetic 768-row, 2,048-column matrix using Q8 activations. Times are median microseconds per call across seven windows of ten calls after 16 warm-ups, with input quantization and packing outside the timer. The baseline is [`10c9788`](https://github.com/gregbuehler/switchyard/tree/10c9788). The four-position column measures all four positions together. These timings isolate matrix multiplication and exclude model loading, routing, attention and sampling.
+
+| Type | One position, baseline → new | Speedup | Four positions, baseline → new | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K | 419.8 → 205.1 µs | 2.05× | 913.6 → 567.2 µs | 1.61× |
+| Q5_K | 467.4 → 215.0 µs | 2.17× | 918.3 → 303.2 µs | 3.03× |
+| Q6_K | 664.5 → 130.7 µs | 5.08× | 844.7 → 384.7 µs | 2.20× |
+
+Single and batched outputs matched the scalar evaluator and the earlier AVX2 implementation exactly at widths 256, 512, 768 and 2,048. The [kernel tests](../tests/Switchyard.Tests/KQuantTests.cs) exercise signed activation extremes, zero minima, several consecutive blocks and irregular row counts. Run `dotnet test -c Release --filter FullyQualifiedName~KQuantTests` on x64 with AVX2 enabled to exercise both AVX2 paths.
+
 ## Verification
 
 The [offline tests](../tests/Switchyard.Tests/KQuantTests.cs) compare all 768 decoded floats per format with frozen results from [ggml's reference dequantizers](https://github.com/ggml-org/llama.cpp/blob/b13729/ggml/src/ggml-quants.c). They exercise expert offsets, truncation, row alignment, mixed projections, independent dot products, uneven batches and scalar execution. The tests and engine have no llama.cpp dependency.

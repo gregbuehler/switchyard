@@ -3,7 +3,8 @@ using static Switchyard.CudaDriver;
 
 namespace Switchyard;
 
-internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null)
+internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
+    CudaPlacement Placement = CudaPlacement.RoundRobin, RoutingTrace? Calibration = null, bool Graphs = false)
 {
     public void CheckPlatform()
     {
@@ -14,7 +15,8 @@ internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null)
     }
 }
 internal sealed record CudaStats(string Device, long WeightBytes, long WorkspaceBytes, int Projections,
-    int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments);
+    int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments,
+    long GraphReplays, long ExpertReplacements);
 
 internal sealed partial class WeightMatrix
 {
@@ -24,7 +26,7 @@ internal sealed partial class WeightMatrix
 
 // One model owns one nonblocking stream, a packed weight arena and fixed
 // scratch space. Context bindings are thread-local, including in Kestrel.
-internal sealed unsafe class CudaBackend : IDisposable
+internal sealed unsafe partial class CudaBackend : IDisposable
 {
     private int device;
     private nint context, stream, module, project, activate, round;
@@ -40,7 +42,8 @@ internal sealed unsafe class CudaBackend : IDisposable
     public string Name { get; private set; } = "";
     public CudaStats Stats => new(Name, WeightBytes, WorkspaceBytes, projections, experts,
         Interlocked.Read(ref launches), Interlocked.Read(ref uploads), Interlocked.Read(ref downloads),
-        Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments));
+        Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments),
+        Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements));
 
     public void Routed(int onDevice, int total)
     {
@@ -75,6 +78,7 @@ internal sealed unsafe class CudaBackend : IDisposable
             Check(cuModuleGetFunction(out activate, module, "activate"));
             Check(cuModuleGetFunction(out round, module, "round_q8"));
             Check(cuStreamCreate(out stream, 1));
+            InitializeGrouped(options.Graphs);
             Check(cuMemAlloc_v2(out scratch, (nuint)WorkspaceBytes));
             Check(cuMemAllocHost_v2(out host, (nuint)WorkspaceBytes));
             Check(cuMemGetInfo_v2(out var free, out _));
@@ -110,7 +114,7 @@ internal sealed unsafe class CudaBackend : IDisposable
             experts++;
     }
 
-    private static long AlignedBytes(WeightMatrix matrix) => (matrix.RawBytes.Length + 255L) & ~255L;
+    internal static long AlignedBytes(WeightMatrix matrix) => (matrix.RawBytes.Length + 255L) & ~255L;
 
     internal void Upload()
     {
@@ -239,6 +243,7 @@ internal sealed unsafe class CudaBackend : IDisposable
         {
             if (stream != 0)
                 cuStreamSynchronize(stream);
+            ReleaseGrouped();
             if (arena != 0)
                 cuMemFree_v2(arena);
             if (scratch != 0)

@@ -7,13 +7,14 @@ namespace Switchyard.Tests;
 internal static class MoeFixture
 {
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
-        string[]? generated = null)
+        string[]? generated = null, int width = 32, string? floatProjection = null)
     {
-        const int width = 32, experts = 3;
+        const int experts = 3;
         var vocab = generated == null ? 259 : 261 + generated.Length;
         var tensors = new List<(string Name, int[] Shape, float[] Data, bool Packed)>();
         void Add(string name, int[] shape, float[] data) =>
-            tensors.Add((name + ".weight", shape, data, packed && shape.Length >= 2 && name != "blk.0.ffn_gate_inp"));
+            tensors.Add((name + ".weight", shape, data, packed && shape.Length >= 2 &&
+                name != "blk.0.ffn_gate_inp" && name != $"blk.0.ffn_{floatProjection}_exps"));
 
         var embeddings = new float[width * vocab];
         var output = new float[width * vocab];
@@ -21,6 +22,12 @@ internal static class MoeFixture
         {
             embeddings[('A' + i) * width + i % 3] = 1;
             output[('A' + i) * width + i] = 1;
+            if (floatProjection != null)
+            {
+                // Keep FP32 and rounded input values distinct in mixed tests.
+                embeddings[('A' + i) * width + width - 1] = 0.25f;
+                output[('A' + i) * width + width - 1 - i] = 0.5f;
+            }
         }
         if (generated != null)
         {
@@ -55,6 +62,14 @@ internal static class MoeFixture
                 up[start + input] = (input + 1) * 0.25f;
             }
             down[start + (id + 3) * width] = 1;
+            if (floatProjection != null)
+            {
+                // Include nonzero products in the last row partition as well.
+                var row = width - 1 - id;
+                gate[start + row * width + width - 1] = 0.5f;
+                up[start + row * width + width - 1] = (id + 1) * 0.25f;
+                down[start + row * width + row] = 0.75f;
+            }
         }
         Add("blk.0.ffn_gate_inp", [width, experts], router);
         Add("blk.0.ffn_gate_exps", [width, width, experts], gate);

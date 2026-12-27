@@ -4,7 +4,7 @@ Research snapshot · 26 December 2026 · [Runtime design](design.md) · [Impleme
 
 **First experiment for Switchyard.** Keep a fixed pool of frequently used experts on the GPU across requests. Run the remaining selected experts on the CPU during decode and short tool returns. For a long prompt, test whether enough tokens use each missing expert to justify uploading its weights once. Measure the crossover for each machine, tensor format, and model.
 
-This is a survey of documented implementations and published results. Switchyard has yet to benchmark these policies. The focus is interactive inference with the original router decisions and packed weights.
+This is a survey of documented implementations and published results. Since this survey, Switchyard has [benchmarked five placement policies](moe-performance.md) with the full Coder model. The focus is interactive inference with the original router decisions and packed weights.
 
 ## Engines worth comparing
 

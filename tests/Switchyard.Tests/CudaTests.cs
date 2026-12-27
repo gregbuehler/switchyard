@@ -22,6 +22,76 @@ public class CudaTests
         finally { File.Delete(path); }
     }
 
+    [CudaFact]
+    public void GroupedPrefillAndGraphReplayMatchReference()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            foreach (var mixed in new string?[] { null, "gate", "up", "down" })
+            {
+                MoeFixture.Write(path, floatProjection: mixed);
+                using var file = new Gguf(path);
+                var options = new CpuOptions(threads: 1, quantize: true);
+                using var cpu = new DenseModel(file, cpu: options);
+                using var gpu = new DenseModel(file, cpu: options, cuda: new CudaOptions(Graphs: true));
+                gpu.Cuda!.Profiling = true;
+                foreach (var input in new[] { "ABACABCCCABAA", "CABCBA" })
+                {
+                    var expected = cpu.CreateSession(input, 5);
+                    var actual = gpu.CreateSession(input, 5);
+                    expected.Prefill(default);
+                    var before = gpu.Cuda.Stats.Launches;
+                    actual.Prefill(default);
+                    // QKV, attention output, two expert projections, up
+                    // to four rounding kernels and the rank reduction.
+                    Assert.InRange(gpu.Cuda.Stats.Launches - before, 5L, 9L);
+                    while (expected.FinishReason == null)
+                    {
+                        Assert.Equal(expected.Decode(default), actual.Decode(default));
+                        for (int i = 0; i < actual.LastLogits.Length; i++)
+                            Assert.InRange(Math.Abs(expected.LastLogits[i] - actual.LastLogits[i]), 0, 0.0001f);
+                    }
+                }
+                Assert.True(gpu.Cuda.Stats is { GraphReplays: > 0, DeviceAssignments: > 0, HostAssignments: 0 });
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    [CudaFact]
+    public void AdaptiveExchangeIsBetweenCompletedRequests()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path, active: 1);
+            using var file = new Gguf(path);
+            using var model = new DenseModel(file, cuda: new CudaOptions(WeightLimit: 18 * 1024,
+                Placement: CudaPlacement.Adaptive, Graphs: true));
+            var gpu = model.Cuda!;
+            var bytes = gpu.WeightBytes;
+            Assert.Equal(1, gpu.Stats.Experts);
+            var cancelled = model.CreateSession("BBBBB", 2);
+            cancelled.Prefill(default);
+            Assert.Throws<OperationCanceledException>(() => cancelled.Decode(new CancellationToken(true)));
+            Assert.Equal(0L, gpu.Stats.ExpertReplacements);
+            var first = model.CreateSession("CC", 1);
+            first.Prefill(default);
+            Assert.Equal(0L, gpu.Stats.ExpertReplacements);
+            var expected = first.Decode(default);
+            Assert.Equal(1L, gpu.Stats.ExpertReplacements);
+            var assigned = gpu.Stats.DeviceAssignments;
+            var next = model.CreateSession("CC", 1);
+            next.Prefill(default);
+            Assert.Equal(expected, next.Decode(default));
+            Assert.Equal(assigned + 2, gpu.Stats.DeviceAssignments);
+            Assert.Equal(bytes, gpu.WeightBytes);
+            Assert.Equal(1L, gpu.Stats.ExpertReplacements);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public void CudaIsLocalAndExplicit()
     {

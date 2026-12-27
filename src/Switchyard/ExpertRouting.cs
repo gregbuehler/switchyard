@@ -53,7 +53,6 @@ internal sealed partial class DenseModel
     {
         private readonly int[] ends = new int[model.expertCount];
         private readonly Assignment[] assignments = new Assignment[checked(model.Cpu.BatchSize * model.expertsUsed)];
-        public CpuMatVec[] Products { get; } = new CpuMatVec[model.Cpu.BatchSize];
 
         // Counting sort by expert. Routing rank is kept with each token so the
         // final reduction order is independent of grouping and device placement.
@@ -85,6 +84,7 @@ internal sealed partial class DenseModel
     private sealed partial class State
     {
         private ExpertGroups? expertGroups;
+        private ExpertSchedule? schedule;
 
         public void EvaluateExperts(Layer layer, ReadOnlySpan<Lane> tokens, int start, CancellationToken cancellation)
         {
@@ -93,6 +93,7 @@ internal sealed partial class DenseModel
                 var lane = tokens[t];
                 ExpertRouting.Select(lane.RouterScores, lane.Choices);
                 owner.OnRoute?.Invoke(layer.Id, start + t, lane.Choices);
+                Observations?.Observe(layer.Id, start + t, lane.Choices);
             }
 
             var groups = expertGroups ??= new ExpertGroups(owner);
@@ -100,16 +101,50 @@ internal sealed partial class DenseModel
             if (owner.Cuda is { } gpu)
             {
                 using var scope = gpu.Enter();
+                var hasDeviceWork = false;
+                foreach (var lane in tokens)
+                {
+                    foreach (var choice in lane.Choices)
+                        if (layer.Experts[choice.Id].Resident)
+                        {
+                            hasDeviceWork = true;
+                            break;
+                        }
+                    if (hasDeviceWork)
+                        break;
+                }
+                if (!hasDeviceWork)
+                {
+                    gpu.Routed(0, tokens.Length * owner.expertsUsed);
+                    CpuExperts(layer, tokens, groups, cancellation);
+                    ReduceExperts(tokens);
+                    return;
+                }
+                var begin = gpu.BeginExperts();
+                long submitted = 0, wait = 0;
+                int selected;
+                bool full;
                 try
                 {
-                    EnqueueExperts(gpu, layer, tokens, groups, cancellation);
-                    CpuExperts(layer, tokens, groups, cancellation);
+                    selected = EnqueueExperts(gpu, layer, tokens, groups, cancellation);
+                    submitted = gpu.Submitted();
+                    full = selected == tokens.Length * owner.expertsUsed;
+                    if (!full)
+                        CpuExperts(layer, tokens, groups, cancellation);
                 }
                 finally
                 {
+                    if (gpu.Profiling)
+                        wait = System.Diagnostics.Stopwatch.GetTimestamp();
                     gpu.Finish();
                 }
-                CollectExperts(gpu, layer, tokens, groups);
+                if (selected > 0)
+                {
+                    gpu.RecordTimes(begin, submitted, wait, !full);
+                    CollectExperts(gpu, layer, tokens, groups, full);
+                    if (full)
+                        return;
+                }
             }
             else
                 CpuExperts(layer, tokens, groups, cancellation);
@@ -119,30 +154,8 @@ internal sealed partial class DenseModel
 
         private void CpuExperts(Layer layer, ReadOnlySpan<Lane> tokens, ExpertGroups groups, CancellationToken cancellation)
         {
-            for (var id = 0; id < layer.Experts.Length; id++)
-            {
-                var group = groups.For(id);
-                if (group.IsEmpty || layer.Experts[id].Gate.Device != null)
-                    continue;
-                cancellation.ThrowIfCancellationRequested();
-                var expert = layer.Experts[id];
-                for (var i = 0; i < group.Length; i++)
-                {
-                    var lane = tokens[group[i].Token];
-                    groups.Products[i] = lane.MatVec;
-                    lane.MatVec.Prepare(lane.Normalized, new(expert.Gate, lane.Gate), new(expert.Up, lane.Up));
-                }
-                CpuMatVec.ProjectBatch(groups.Products, group.Length);
-                foreach (var assignment in group)
-                {
-                    var lane = tokens[assignment.Token];
-                    Activate(lane);
-                    var slice = lane.ExpertOutputs.AsMemory(assignment.Rank * owner.width, owner.width);
-                    lane.MatVec.Prepare(lane.Gate, new CpuMatVec.Projection(expert.Down, slice));
-                }
-                CpuMatVec.ProjectBatch(groups.Products, group.Length);
-            }
-
+            schedule ??= new ExpertSchedule(owner);
+            schedule.Run(layer, tokens, groups, cancellation);
         }
 
         private void ReduceExperts(ReadOnlySpan<Lane> tokens)

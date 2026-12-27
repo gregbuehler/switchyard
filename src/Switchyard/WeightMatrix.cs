@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
@@ -119,14 +120,14 @@ internal sealed partial class WeightMatrix
     }
 
     internal void MultiplyFour(int first, ReadOnlySpan<CpuKernels.Quartet> inputs,
-        Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+        Span<float> a, Span<float> b, Span<float> c, Span<float> d, ReadOnlySpan<Vector128<int>> sums = default)
     {
         if (blocks == null || inputs.Length != Columns / Block || first < 0 || first > Rows - a.Length || first % RowGroup != 0 ||
             a.Length % RowGroup != 0 || a.Length != b.Length || a.Length != c.Length || a.Length != d.Length)
             throw new ArgumentException("Invalid four-way projection.");
         var data = blocks.AsSpan(first * Stride, a.Length * Stride);
         if (Type != 8)
-            KQuant.MultiplyFour(Type, data, inputs, a, b, c, d);
+            KQuant.MultiplyFour(Type, data, inputs, a, b, c, d, sums);
         else if (RowGroup == NeonRows && Dp.IsSupported)
             CpuKernels.FourNeon(data, inputs, a, b, c, d);
         else if (RowGroup == 1 && Avx2.IsSupported)
@@ -136,7 +137,7 @@ internal sealed partial class WeightMatrix
     }
 
     public void MultiplyRows(CpuKernel kernel, int first, Span<float> result, ReadOnlySpan<float> input,
-        ReadOnlySpan<sbyte> quantized, ReadOnlySpan<float> scales)
+        ReadOnlySpan<sbyte> quantized, ReadOnlySpan<float> scales, ReadOnlySpan<int> sums = default)
     {
         if (input.Length != Columns || first < 0 || first > Rows - result.Length)
             throw new ArgumentException("Invalid matrix product dimensions.");
@@ -149,7 +150,7 @@ internal sealed partial class WeightMatrix
                 throw new ArgumentException("Invalid Q8 activation dimensions.");
 
             if (Type != 8)
-                KQuant.Multiply(Type, kernel, data, input, quantized, scales, result);
+                KQuant.Multiply(Type, kernel, data, input, quantized, scales, result, sums);
             else if (RowGroup == NeonRows)
             {
                 if (kernel != CpuKernel.Neon || !AdvSimd.Arm64.IsSupported ||

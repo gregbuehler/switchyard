@@ -47,5 +47,15 @@ internal static unsafe class CudaDriver
     [DllImport(Library)]
     internal static extern int cuLaunchKernel(nint function, uint gx, uint gy, uint gz,
         uint bx, uint by, uint bz, uint sharedBytes, nint stream, void** args, void** extra);
+    [DllImport(Library)] internal static extern int cuEventCreate(out nint handle, uint flags);
+    [DllImport(Library)] internal static extern int cuEventRecord(nint handle, nint stream);
+    [DllImport(Library)] internal static extern int cuEventElapsedTime(out float ms, nint start, nint stop);
+    [DllImport(Library)] internal static extern int cuEventDestroy_v2(nint handle);
+    [DllImport(Library)] internal static extern int cuStreamBeginCapture_v2(nint stream, int mode);
+    [DllImport(Library)] internal static extern int cuStreamEndCapture(nint stream, out nint graph);
+    [DllImport(Library)] internal static extern int cuGraphInstantiateWithFlags(out nint exec, nint graph, ulong flags);
+    [DllImport(Library)] internal static extern int cuGraphLaunch(nint exec, nint stream);
+    [DllImport(Library)] internal static extern int cuGraphDestroy(nint graph);
+    [DllImport(Library)] internal static extern int cuGraphExecDestroy(nint exec);
     [DllImport(Library)] private static extern int cuGetErrorString(int status, out nint message);
 }

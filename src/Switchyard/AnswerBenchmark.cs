@@ -18,7 +18,7 @@ internal static class AnswerBenchmark
         double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false,
         int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0);
 
-    public static void Run(DenseModel model, string name, Options options, double loadMs)
+    public static void Run(DenseModel model, string name, Options options, double loadMs, Action? afterWarmup = null)
     {
         var cases = Parse(File.ReadAllText(options.Tasks!));
         if (!model.SupportsTools && cases.Any(c => Turns(c).Any(t => t.Tool != null)))
@@ -42,6 +42,7 @@ internal static class AnswerBenchmark
             Measure(model, new Case("Reply with OK.", "OK"), Mode(enabled), Math.Min(limit, 8), sampling);
         }
 
+        afterWarmup?.Invoke();
         // Alternate which mode goes first. Keep tests out of the prompt and
         // record only counters and verdicts, never model text or reasoning.
         for (var i = 0; i < cases.Length; i++)
@@ -59,6 +60,9 @@ internal static class AnswerBenchmark
         }
         foreach (var (enabled, attempts) in results)
             Console.WriteLine($"Thinking {(enabled ? "on " : "off")}  {Summary(attempts)}");
+        var cudaTiming = options.Profile ? model.Cuda?.TimingSummary : null;
+        if (cudaTiming != null)
+            Console.WriteLine(cudaTiming);
         var peakBytes = PeakBytes();
         Console.WriteLine(peakBytes > 0 ? $"Peak RSS      {peakBytes / 1048576.0:F1} MiB" : "Peak RSS      unavailable");
         if (report != null)
@@ -71,6 +75,8 @@ internal static class AnswerBenchmark
                 cpu = model.Cpu.ToString(),
                 metalOutput = model.Metal?.Device,
                 cuda = model.Cuda?.Stats,
+                cudaPlacement = options.Cuda == null ? null : CudaPlacementPlanner.Name(options.Cuda.Placement),
+                cudaTiming,
                 options.Skip,
                 options.Loop,
                 options.Iterations,

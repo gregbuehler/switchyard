@@ -152,6 +152,8 @@ internal sealed partial class DenseModel
                 text = FilterStops(text);
             if (parser?.Calls.Length > 0)
                 FinishReason = "tool_calls";
+            if (FinishReason != null && state.Observations?.EndRequest() is { } trace)
+                model.adaptive!.Update(model, trace);
             return (token, text);
         }
 

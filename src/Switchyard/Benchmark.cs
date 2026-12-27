@@ -29,10 +29,16 @@ internal static class Benchmark
             Console.WriteLine($"Experts       {config.ExpertsUsed} of {config.ExpertCount} per token per layer · {config.Hidden} hidden");
             Console.WriteLine($"Weights       {(bytes - routed) / 1048576.0:F2} MiB shared · {routed / 1048576.0:F2} MiB routed · {routed / 1048576.0 * config.ExpertsUsed / config.ExpertCount:F2} MiB routed per token");
         }
-        if (options.Cuda is { } cuda)
+        var (cuda, capture, evaluation) = RoutingTrace.Configure(options, file, config, plan);
+        if (cuda != null)
         {
             var budget = cuda.WeightLimit is long cap ? $"{cap / 1048576} MiB weight cap" : "automatic weight budget";
-            Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · CPU retains all weights · host KV");
+            var policy = CudaPlacementPlanner.Name(cuda.Placement);
+            var graphs = cuda.Graphs ? " · CUDA graphs" : "";
+            Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · {policy}{graphs} · CPU retains all weights · host KV");
+            if (options.Command == "plan" && cuda.WeightLimit != null)
+                CudaPlacementPreview.Create(file, config, plan, options.Cpu, cuda)
+                    .Print(config, plan, cuda.Calibration, evaluation);
         }
         var capacity = options.CacheTokens(cache, config.Context);
         if (capacity > 0)
@@ -46,11 +52,14 @@ internal static class Benchmark
             QwenTurn.RequireTemplate(file);
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
-        using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput, options.Cuda);
+        using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput, cuda);
         var loadMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Load          {loadMs:F1} ms after reading metadata");
         if (model.Cuda != null)
+        {
+            model.Cuda.Profiling = options.Profile;
             Console.WriteLine(model.Cuda);
+        }
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
         if (options.DraftModel != null)
@@ -58,9 +67,26 @@ internal static class Benchmark
             DraftBenchmark.Run(file, model, prompt, options);
             return;
         }
+        void StartCapture()
+        {
+            if (capture != null)
+                model.OnRoute += capture.Observe;
+        }
+
+        void SaveCapture()
+        {
+            if (capture == null)
+                return;
+            if (capture.Selections == 0)
+                throw new InvalidDataException("No fresh MoE assignments in measured runs. Try --prompt-cache 0 or generate more tokens.");
+            capture.Save(options.SaveRoutes!);
+            Console.WriteLine($"Calibration   {capture.Selections} measured assignments saved to {options.SaveRoutes}");
+        }
+
         if (options.Tasks != null)
         {
-            AnswerBenchmark.Run(model, Path.GetFileName(path), options, loadMs);
+            AnswerBenchmark.Run(model, Path.GetFileName(path), options, loadMs, StartCapture);
+            SaveCapture();
             return;
         }
 
@@ -69,7 +95,7 @@ internal static class Benchmark
         var routes = new HashSet<(int Layer, int Expert)>();
         long selections = 0;
         if (config.ExpertCount > 0 && options.Profile)
-            model.OnRoute = (layer, _, choices) =>
+            model.OnRoute += (layer, _, choices) =>
             {
                 selections += choices.Length;
                 foreach (var choice in choices)
@@ -82,8 +108,11 @@ internal static class Benchmark
         var speeds = new double[runs];
         var gaps = new List<double>();
         var sample = new StringBuilder();
+        long timedKernels = 0, timedSteps = 0;
         for (var i = -1; i < times.Length; i++)
         {
+            if (i == 0)
+                StartCapture();
             var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
             clock.Restart();
             var session = model.CreateSession(prompt, options.Limit, sampling: sampling);
@@ -94,6 +123,7 @@ internal static class Benchmark
             var firstTime = clock.Elapsed;
             session.Profile = profile;
             var previous = firstTime;
+            var startLaunches = profile == null ? null : model.Cuda?.Stats.Launches;
             if (i == -1)
                 sample.Append(first.Text);
             while (session.FinishReason == null)
@@ -109,6 +139,11 @@ internal static class Benchmark
                 previous = now;
                 if (i == -1)
                     sample.Append(token.Text);
+            }
+            if (startLaunches is long before)
+            {
+                timedKernels += model.Cuda!.Stats.Launches - before;
+                timedSteps += session.CompletionTokens - 1;
             }
             var total = previous;
             if (i == -1)
@@ -137,7 +172,8 @@ internal static class Benchmark
         var ms = Median(prefillTimes);
         var rate = fresh == 0 || ms <= 0 ? "" : $" · {fresh * 1000 / ms:F1} tok/s";
         Console.WriteLine($"Prefill       {ms:F1} ms · {fresh} evaluated · {cached} cached{rate}");
-        if (model.OnRoute != null)
+        SaveCapture();
+        if (config.ExpertCount > 0 && options.Profile)
             Console.WriteLine($"Routing       {selections} selections · {routes.Count} distinct layer/expert pairs including warm-up");
         if (model.Cuda?.Stats is { } stats)
         {
@@ -145,6 +181,10 @@ internal static class Benchmark
             if (stats.DeviceAssignments + stats.HostAssignments > 0)
                 Console.WriteLine($"Expert work   {stats.DeviceAssignments} GPU · {stats.HostAssignments} CPU token/expert pairs including warm-up");
         }
+        if (timedSteps > 0)
+            Console.WriteLine($"CUDA decode   {(double)timedKernels / timedSteps:F1} kernel launches per step over {timedSteps} measured steps");
+        if (options.Profile && model.Cuda is { } device)
+            Console.WriteLine(device.TimingSummary);
         if (gaps.Count > 0)
         {
             gaps.Sort();

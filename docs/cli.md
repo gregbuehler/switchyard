@@ -81,7 +81,7 @@ For raw prompts an active probability filter without an explicit temperature sel
 
 `bench --tasks cases.json` alternates direct and unrestricted thinking baselines. Use `--effort LEVEL` to benchmark a single policy. Supply a JSON array of `{"prompt":"...","expected":"..."}` for case-sensitive exact comparison after trimming outer whitespace. For regex tasks replace `expected` with nonempty `matches` and `rejects` string arrays. Only the prompt reaches the model. The answer must be a bare .NET pattern of at most 256 characters. Each test uses `Regex.IsMatch` with non-backtracking execution and a 100 ms timeout. Invalid or unsupported patterns fail. See the [examples](../tests/qwen-tasks.json).
 
-`--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [batched draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs`, a positional prompt and `--profile`.
+`--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [batched draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs` and a positional prompt. With CUDA, `--profile` adds an expert timing summary to the console and report.
 
 See the [workflow format](workflows.md) to measure multi-turn tasks and tool requests. Direct-only models skip the thinking baseline.
 
@@ -99,13 +99,15 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
 | `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
 
-[CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` reads metadata without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
+[CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
+
+For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced` and `adaptive`. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
 ## Benchmark diagnostics
 
-`--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps.
+On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps.
 
 `--metal-output` requires an [optional Apple silicon build](../README.md#experimental-metal-projection) and packed Q8_0 vocabulary weights. It runs that projection on Metal for each sample, with the rest of the model on CPU. Unsupported configurations fail explicitly. Both flags are limited to `bench`.
 

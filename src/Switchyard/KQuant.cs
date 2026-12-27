@@ -11,7 +11,7 @@ namespace Switchyard;
 // Q4_K and Q5_K use an affine transform per 32 values. Q6_K uses two
 // independent signed scales per 32 values. Keep these groups aligned with
 // the existing Q8 input blocks, so projections share activation quantization.
-internal static class KQuant
+internal static partial class KQuant
 {
     public const int Block = 256;
     private const int Groups = Block / WeightMatrix.Block;
@@ -137,8 +137,39 @@ internal static class KQuant
         (Vector128.ConvertToSingle(d) * scale - offset).CopyTo(output[12..]);
     }
 
+    // Q4_K and Q5_K subtract a minimum per input group. Its dot product
+    // needs only the sum of the 32 codes, shared by every output row.
+    internal static void SumCodes(ReadOnlySpan<sbyte> codes, Span<int> sums)
+    {
+        if (codes.Length % WeightMatrix.Block != 0 || sums.Length != codes.Length / WeightMatrix.Block)
+            throw new ArgumentException("Invalid Q8 sum dimensions.");
+        ref var x = ref MemoryMarshal.GetReference(codes);
+        for (var i = 0; i < sums.Length; i++)
+        {
+            var offset = (nuint)i * WeightMatrix.Block;
+            if (Avx2.IsSupported)
+            {
+                var pairs = Avx2.MultiplyAddAdjacent(Vector256.Create((byte)1), Vector256.LoadUnsafe(ref x, offset));
+                sums[i] = Vector256.Sum(Avx2.MultiplyAddAdjacent(pairs, Vector256.Create((short)1)));
+            }
+            else if (Dp.IsSupported)
+            {
+                var ones = Vector128.Create((sbyte)1);
+                var lo = Dp.DotProduct(Vector128<int>.Zero, ones, Vector128.LoadUnsafe(ref x, offset));
+                sums[i] = Vector128.Sum(Dp.DotProduct(lo, ones, Vector128.LoadUnsafe(ref x, offset + 16)));
+            }
+            else
+            {
+                var sum = 0;
+                foreach (var code in codes.Slice(i * WeightMatrix.Block, WeightMatrix.Block))
+                    sum += code;
+                sums[i] = sum;
+            }
+        }
+    }
+
     public static void Multiply(uint type, CpuKernel kernel, ReadOnlySpan<byte> data, ReadOnlySpan<float> input,
-        ReadOnlySpan<sbyte> codes, ReadOnlySpan<float> scales, Span<float> result)
+        ReadOnlySpan<sbyte> codes, ReadOnlySpan<float> scales, Span<float> result, ReadOnlySpan<int> sums = default)
     {
         var bytes = BlockBytes(type);
         var stride = input.Length / Block * bytes;
@@ -163,8 +194,14 @@ internal static class KQuant
             return;
         }
 
-        if (codes.Length % Block != 0 || scales.Length != codes.Length / WeightMatrix.Block)
+        if (codes.Length != input.Length || codes.Length % Block != 0 || scales.Length != codes.Length / WeightMatrix.Block ||
+            !sums.IsEmpty && sums.Length != scales.Length || data.Length != (long)stride * result.Length)
             throw new ArgumentException("Invalid Q8 activation dimensions.");
+        if (kernel == CpuKernel.Avx2 && Avx2.IsSupported && !sums.IsEmpty)
+        {
+            MultiplyAvx(type, data, new Lane(codes, scales, sums, result));
+            return;
+        }
         ref var x = ref MemoryMarshal.GetReference(codes);
         for (var row = 0; row < result.Length; row++)
         {
@@ -179,7 +216,9 @@ internal static class KQuant
                     var offset = (nuint)j * WeightMatrix.Block;
                     var activation = new CpuKernels.Activation(Vector128.LoadUnsafe(ref x, offset),
                         Vector128.LoadUnsafe(ref x, offset + 16));
-                    sum += kernel == CpuKernel.Scalar ? ScalarProduct(w, activation, scales[j]) : Product(w, activation, scales[j]);
+                    sum += kernel == CpuKernel.Scalar || sums.IsEmpty
+                        ? ScalarProduct(w, activation, scales[j])
+                        : Product(w, activation, scales[j], sums[j]);
                 }
             }
             result[row] = sum;
@@ -187,7 +226,7 @@ internal static class KQuant
     }
 
     public static void MultiplyFour(uint type, ReadOnlySpan<byte> data, ReadOnlySpan<CpuKernels.Quartet> inputs,
-        Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+        Span<float> a, Span<float> b, Span<float> c, Span<float> d, ReadOnlySpan<Vector128<int>> sums = default)
     {
         var bytes = BlockBytes(type);
         var stride = inputs.Length / Groups * bytes;
@@ -202,10 +241,21 @@ internal static class KQuant
                 {
                     var w = block.Unpack(group);
                     ref readonly var x = ref inputs[j];
-                    sa += Product(w, x.A, x.Scales[0]);
-                    sb += Product(w, x.B, x.Scales[1]);
-                    sc += Product(w, x.C, x.Scales[2]);
-                    sd += Product(w, x.D, x.Scales[3]);
+                    var totals = sums.IsEmpty ? Vector128<int>.Zero : sums[j];
+                    if (sums.IsEmpty && type != 14)
+                    {
+                        sa += ScalarProduct(w, x.A, x.Scales[0]);
+                        sb += ScalarProduct(w, x.B, x.Scales[1]);
+                        sc += ScalarProduct(w, x.C, x.Scales[2]);
+                        sd += ScalarProduct(w, x.D, x.Scales[3]);
+                    }
+                    else
+                    {
+                        sa += Product(w, x.A, x.Scales[0], totals[0]);
+                        sb += Product(w, x.B, x.Scales[1], totals[1]);
+                        sc += Product(w, x.C, x.Scales[2], totals[2]);
+                        sd += Product(w, x.D, x.Scales[3], totals[3]);
+                    }
                 }
             }
             a[row] = sa;
@@ -216,11 +266,10 @@ internal static class KQuant
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float Product(Group w, CpuKernels.Activation x, float scale)
+    private static float Product(Group w, CpuKernels.Activation x, float scale, int total)
     {
         // The two halves of an affine group share a scale. Accumulate
         // both dot products as int32 before reducing to scalar FP32.
-        var ones = Vector128.Create((sbyte)1);
         if (Dp.IsSupported)
         {
             var lo = Dp.DotProduct(Vector128<int>.Zero, w.Lo, x.Lo);
@@ -230,19 +279,7 @@ internal static class KQuant
                 return (w.ScaleLo * Vector128.Sum(lo) + w.ScaleHi * Vector128.Sum(hi)) * scale;
             }
             var dot = Dp.DotProduct(lo, w.Hi, x.Hi);
-            var total = Dp.DotProduct(Dp.DotProduct(Vector128<int>.Zero, ones, x.Lo), ones, x.Hi);
-            return (w.ScaleLo * Vector128.Sum(dot) - w.Min * Vector128.Sum(total)) * scale;
-        }
-        if (Avx2.IsSupported)
-        {
-            var a = Avx2.ConvertToVector256Int16(x.Lo);
-            var b = Avx2.ConvertToVector256Int16(x.Hi);
-            var lo = Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(w.Lo), a);
-            var hi = Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(w.Hi), b);
-            if (w.Min == 0)
-                return (w.ScaleLo * Vector256.Sum(lo) + w.ScaleHi * Vector256.Sum(hi)) * scale;
-            var total = Avx2.MultiplyAddAdjacent(Vector256.Create((short)1), a + b);
-            return (w.ScaleLo * Vector256.Sum(lo + hi) - w.Min * Vector256.Sum(total)) * scale;
+            return (w.ScaleLo * Vector128.Sum(dot) - w.Min * total) * scale;
         }
         return ScalarProduct(w, x, scale);
     }

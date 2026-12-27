@@ -7,6 +7,7 @@ Switchyard is a C# inference engine for local models. Run dense and mixture-of-e
 - [Optional inference controls](docs/inference-options.md) explains which experiments change model behavior and how to verify cheaper drafts with the full model.
 - [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
+- [MoE performance](docs/moe-performance.md) compares prefill, sustained decode and time per correct answer across CPU and CUDA placements.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
 ## CPU smoke run
@@ -113,6 +114,14 @@ switchyard serve "$model" --cuda --model-id coder --prompt-cache-mib 256 --monit
 ```
 
 The [Qwen3MoE runner](docs/moe.md) groups routed tokens by expert. All weights must fit in host memory. Use `--cuda` for automatic placement, `--cuda-mib N` to cap the GPU weight copy, or omit both for CPU execution. CUDA kernels ship with the executable. See [requirements, measurements and limitations](docs/cuda.md).
+
+The default rotates expert IDs across layers. To try [placement based on routing frequency](docs/placement.md), collect counts on representative prompts and test a separate workload. Use a fresh path for each trace. `--cuda-graphs` independently enables replay of fixed decode projections.
+
+```sh
+switchyard bench "$model" "Write a C# iterator for even numbers." --activations q8 --runs 1 --save-routes train.json
+switchyard bench "$model" "Write a C# binary search." --activations q8 --cuda-mib 4096 \
+  --cuda-placement balanced --cuda-routes train.json --profile
+```
 
 ### Prompt caching
 

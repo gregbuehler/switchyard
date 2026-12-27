@@ -6,11 +6,13 @@ internal sealed partial class DenseModel
 
     private CudaBackend LoadCuda(CudaOptions options)
     {
-        // Space for one projection group, or every routed input and output
-        // in a batch plus a reusable pair of intermediate expert vectors.
+        // Sparse batches use one tile per four assignments to the same
+        // expert, at worst one per assignment. Allow distinct float and
+        // rounded inputs and an output slot for every routed contribution.
         var elements = checked(Math.Max(Tokenizer.Count + width,
             Cpu.BatchSize * Math.Max(Math.Max(width + queryWidth + 2 * kvWidth, queryWidth + width),
-                2 * width * Math.Max(1, expertsUsed) + 2 * hiddenWidth)));
+                expertCount == 0 ? 2 * (width + hiddenWidth) :
+                2 * width + expertsUsed * (CudaBackend.TileFloats + 1 + width + hiddenWidth))));
         var device = new CudaBackend(options, elements);
         try
         {
@@ -26,13 +28,18 @@ internal sealed partial class DenseModel
                     device.Reserve(false, dense.Down);
                 }
             }
-            // Round-robin across layers before taking another expert per layer.
-            for (var id = 0; id < expertCount; id++)
-                foreach (var layer in layers)
+            if (expertCount > 0)
+            {
+                var ids = layers.Select(l => l.Id).ToArray();
+                var costs = layers.Select(l => ExpertSize(l.Experts[0])).ToArray();
+                foreach (var (index, id) in CudaPlacementPlanner.Order(options, ids, expertCount, costs))
                 {
-                    var e = layer.Experts[id];
+                    var e = layers[index].Experts[id];
                     device.Reserve(true, e.Gate, e.Up, e.Down);
                 }
+                if (options.Placement == CudaPlacement.Adaptive)
+                    adaptive = new AdaptivePlacement(options, ids, expertCount, costs);
+            }
             device.Upload();
             return device;
         }
@@ -86,39 +93,86 @@ internal sealed partial class DenseModel
 
     private sealed partial class State
     {
-        // The stream owns a scratch interval for every active expert output.
-        // The CPU can process nonresident experts until the final reduction.
-        private void EnqueueExperts(CudaBackend gpu, Layer layer, ReadOnlySpan<Lane> tokens,
+        private int expertResult;
+
+        private int EnqueueExperts(CudaBackend gpu, Layer layer, ReadOnlySpan<Lane> tokens,
             ExpertGroups groups, CancellationToken cancellation)
         {
-            var work = tokens.Length * owner.expertsUsed * owner.width;
-            var offset = 0;
+            var width = owner.width;
+            var ranks = owner.expertsUsed;
+            int selected = 0, tiles = 0;
+            for (var id = 0; id < layer.Experts.Length; id++)
+                if (layer.Experts[id].Resident)
+                {
+                    var count = groups.For(id).Length;
+                    selected += count;
+                    tiles += (count + 3) / 4;
+                }
+            gpu.Routed(selected, tokens.Length * ranks);
+            if (selected == 0)
+                return 0;
+            if (tiles > 65535)
+                throw new NotSupportedException("Too many CUDA tiles. Use a smaller --batch-size.");
+            var full = selected == tokens.Length * ranks;
+            int tile = 0, slot = 0;
+            Span<int> indices = stackalloc int[4];
+            Span<int> slots = stackalloc int[4];
             for (var id = 0; id < layer.Experts.Length; id++)
             {
                 var group = groups.For(id);
-                var expert = layer.Experts[id];
-                if (group.IsEmpty || expert.Gate.Device == null)
+                var e = layer.Experts[id];
+                if (group.IsEmpty || !e.Resident)
                     continue;
                 cancellation.ThrowIfCancellationRequested();
-                var n = group.Length;
-                var elements = n * owner.width;
-                for (var i = 0; i < n; i++)
+                for (var j = 0; j < group.Length; j += 4)
                 {
-                    var lane = tokens[group[i].Token];
-                    lane.Normalized.CopyTo(gpu.Host(offset + i * owner.width, owner.width));
+                    var n = Math.Min(4, group.Length - j);
+                    for (var k = 0; k < n; k++)
+                    {
+                        var (t, rank) = group[j + k];
+                        indices[k] = t;
+                        slots[k] = full ? t * ranks + rank : slot++;
+                    }
+                    gpu.SetTile(tile++, e.Gate, e.Up, e.Down, indices[..n], slots[..n]);
                 }
-                owner.EnqueueFeedForward(gpu, expert, offset, work, n);
-                offset += elements;
             }
-            gpu.Routed(offset / owner.width, tokens.Length * owner.expertsUsed);
+
+            var offset = tiles * CudaBackend.TileFloats;
+            if (full)
+            {
+                var weights = gpu.Host(offset, selected);
+                for (var t = 0; t < tokens.Length; t++)
+                    for (var r = 0; r < ranks; r++)
+                        weights[t * ranks + r] = tokens[t].Choices[r].Weight;
+                offset += selected;
+            }
+            for (var t = 0; t < tokens.Length; t++)
+                tokens[t].Normalized.CopyTo(gpu.Host(offset + t * width, width));
+
+            // Expert slices in a layer share the parent tensor's encoding.
+            var format = layer.Experts[0];
+            var q = owner.Cpu.Quantize;
+            expertResult = gpu.RunTiles(tiles, tokens.Length, ranks, selected, width, owner.hiddenWidth,
+                q && format.Gate.Packed, q && format.Up.Packed, q && format.Down.Packed);
+            return selected;
         }
 
-        private void CollectExperts(CudaBackend gpu, Layer layer, ReadOnlySpan<Lane> tokens, ExpertGroups groups)
+        private void CollectExperts(CudaBackend gpu, Layer layer, ReadOnlySpan<Lane> tokens, ExpertGroups groups, bool full)
         {
-            var offset = tokens.Length * owner.expertsUsed * owner.width;
+            var offset = expertResult;
+            if (full)
+            {
+                foreach (var token in tokens)
+                {
+                    gpu.Host(offset, owner.width).CopyTo(token.Projected);
+                    offset += owner.width;
+                }
+                return;
+            }
+
             for (var id = 0; id < layer.Experts.Length; id++)
             {
-                if (layer.Experts[id].Gate.Device == null)
+                if (!layer.Experts[id].Resident)
                     continue;
                 foreach (var (token, rank) in groups.For(id))
                 {
@@ -137,35 +191,17 @@ internal sealed partial class CpuMatVec
         using var scope = device.Enter();
         var n = batch == null ? 1 : batchCount;
         var width = input.Length;
-        var elements = checked(n * width);
         for (var t = 0; t < n; t++)
             (batch?[t] ?? this).input.CopyTo(device.Host(t * width, width));
         try
         {
-            device.Copy(0, elements, true);
-            var offset = elements;
-            // Float siblings need the unrounded input before a packed sibling
-            // can quantize it in-place. Keep fixed output offsets in both passes.
-            for (var pass = 0; pass < (quantized ? 2 : 1); pass++)
-            {
-                if (pass == 1)
-                    device.Round(0, elements);
-                offset = elements;
-                for (var i = 0; i < count; i++)
-                {
-                    var matrix = group[i].Matrix;
-                    if ((quantized && matrix.Packed) == (pass == 1))
-                        device.Multiply(matrix, 0, offset, n);
-                    offset += n * matrix.Rows;
-                }
-            }
-            device.Copy(elements, offset - elements, false);
+            device.Project(group.AsSpan(0, count), quantized, width, n);
         }
         finally
         {
             device.Finish();
         }
-        var result = elements;
+        var result = checked(n * width);
         for (var i = 0; i < count; i++)
         {
             var rows = group[i].Matrix.Rows;

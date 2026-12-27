@@ -1,6 +1,6 @@
 # Switchyard implementation plan
 
-The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed placement by projection and expert. Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
+The first release targets the [HTTP contract](http-api.md), including function calls on capable models. The CPU host supports streaming, prompt reuse, hybrid-template Qwen3 tools and [Qwen3MoE](moe.md). The [experimental CUDA path](cuda.md) supports fixed and adaptive [expert placement](placement.md). Remaining release checks include Linux GPU validation, longer-context quality and Coder's XML tool format.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
@@ -52,7 +52,7 @@ The [packed loader](k-quants.md) supports Q8_0, Q4_K, Q5_K and Q6_K with malform
 
 ## 4. Add CUDA on Windows and Linux
 
-The [CUDA backend](cuda.md) can keep groups of projections and whole experts on one GPU. It submits device work before computing CPU experts and waits before the weighted sum. Windows checks cover dense Qwen3, the mixed MoE fixture and all 48 layers of [Coder with partial GPU residency](cuda.md#full-model-on-windows). Test Linux with an actual NVIDIA driver, compare contiguous layers against the current placement and trace transfer overlap.
+The [CUDA backend](cuda.md) can keep groups of projections and whole experts on one GPU. It submits device work before computing CPU experts and waits before the weighted sum. Windows checks cover dense Qwen3, the mixed MoE fixture and all 48 layers of [Coder with partial GPU residency](cuda.md#full-model-on-windows). The [Windows benchmarks](moe-performance.md) include contiguous placement, held-out routing counts, a CUDA peer and mixed-layer timing. Test Linux with an actual NVIDIA driver and collect a hardware timeline to separate kernel execution from transfer time.
 
 **Pass when** both operating systems run the same CUDA path and pass the numerical and API checks. Exercise partial residency with a model that exceeds usable device memory or with an explicit memory cap. Compare both placements under the same cap. Capture a trace of a mixed layer showing CPU work, GPU work, transfers, and synchronization.
 
@@ -60,7 +60,7 @@ The [CUDA backend](cuda.md) can keep groups of projections and whole experts on 
 
 Run initial prompts, decode, and short follow-up prompts on held-out tasks. Include an agent tool return with a long shared prefix. Check the answer and measure the follow-up latency and total task time. Compare with the same message history replayed directly over HTTP to separate client and tool time from inference.
 
-**Measured workloads.** Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
+**Measured workloads.** [Coder measurements](moe-performance.md) cover five expert placement policies and compare time per correct answer with the previous engine. Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.
 

@@ -30,7 +30,7 @@ internal sealed class Options
           --temperature 0..2   --top-k N   --top-p P   --min-p P   --repeat-penalty R   --seed N
           --rng dotnet|mt19937              sampling random stream (default dotnet)
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
-        CPU options for local run, serve, plan and bench
+        Local execution options for run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
           --batch-size N                   prompt tokens per batch (1 to 128, default 32)
           --prompt-cache N                 total retained prefix tokens (0 disables)
@@ -39,8 +39,14 @@ internal sealed class Options
           --cuda                           offload projections to NVIDIA (experimental)
           --cuda-device N                  select device ordinal (default 0, implies --cuda)
           --cuda-mib N                     cap resident weight MiB (implies --cuda)
+          --cuda-graphs                    replay eligible decode projections (implies --cuda)
+          --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
+                                           frequency, balanced or adaptive expert placement
+          --cuda-routes FILE               required for frequency and balanced, optional for adaptive
+          --save-routes FILE               write measured MoE counts to a new file (bench, CPU or CUDA)
+          --eval-routes FILE               estimate held-out assignment coverage (plan with --cuda-mib)
           --kernel auto|scalar|neon|avx2    default auto
-          --weights packed|f32              keep Q8_0 packed by default
+          --weights packed|f32              keep quantized weights packed by default
           --activations f32|q8              Q8 is approximate and requires packed weights
           --kv-cache f32|f16                store prior keys and values in FP32 (default) or FP16
         Experimental layer options for plan and bench only, numbered from zero
@@ -60,6 +66,9 @@ internal sealed class Options
     public int? PromptCacheMiB { get; private set; }
     public int PromptCacheEntries { get; private set; } = 16;
     public CudaOptions? Cuda { get; private set; }
+    public string? CudaRoutes { get; private set; }
+    public string? SaveRoutes { get; private set; }
+    public string? EvalRoutes { get; private set; }
 
     public int CacheTokens(long bytesPerToken, int context, bool interactiveChat = false)
     {
@@ -145,6 +154,18 @@ internal sealed class Options
             {
                 case "--batch-size" when cpuCommand: batchSize = Integer(); break;
                 case "--cuda" when cpuCommand: options.Cuda ??= new(); break;
+                case "--cuda-graphs" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { Graphs = true };
+                    break;
+                case "--cuda-placement" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { Placement = CudaPlacementPlanner.Parse(Value()) };
+                    break;
+                case "--cuda-routes" when cpuCommand:
+                    options.Cuda ??= new CudaOptions();
+                    options.CudaRoutes = Value();
+                    break;
+                case "--save-routes" when options.Command == "bench": options.SaveRoutes = Value(); break;
+                case "--eval-routes" when options.Command == "plan": options.EvalRoutes = Value(); break;
                 case "--cuda-device" when cpuCommand:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Device = Integer() };
                     if (options.Cuda.Device < 0)
@@ -263,11 +284,22 @@ internal sealed class Options
             throw new ArgumentException("Choose either --prompt-cache or --prompt-cache-mib.");
         if (seen.Contains("--prompt-cache-entries") && options.PromptCacheTokens == null && options.PromptCacheMiB == null)
             throw new ArgumentException("Set a token or MiB budget with --prompt-cache-entries.");
+        if (options.Cuda?.Placement is (CudaPlacement.Frequency or CudaPlacement.Balanced) && options.CudaRoutes == null)
+            throw new ArgumentException("Frequency and balanced placement require --cuda-routes FILE.");
+        if (options.CudaRoutes != null && options.Cuda?.Placement is (CudaPlacement.RoundRobin or CudaPlacement.Contiguous))
+            throw new ArgumentException("Use --cuda-routes with frequency, balanced or adaptive placement.");
+        if (options.EvalRoutes != null && options.Cuda?.WeightLimit == null)
+            throw new ArgumentException("Use --eval-routes with an explicit --cuda-mib budget.");
+        if (options.SaveRoutes != null && options.DraftModel != null)
+            throw new ArgumentException("Draft benchmarks cannot record routing calibration.");
+        if (options.SaveRoutes != null && options.Report != null &&
+            Path.GetFullPath(options.SaveRoutes) == Path.GetFullPath(options.Report))
+            throw new ArgumentException("Choose distinct files for --save-routes and --report.");
         if (options.Cuda != null && options.MetalOutput)
             throw new ArgumentException("Choose either CUDA or Metal.");
         if (options.Remote != null && (options.Cuda != null || cacheOption ||
             seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size"])))
-            throw new ArgumentException("Configure CPU options on the server when using --remote.");
+            throw new ArgumentException("Configure execution options on the server when using --remote.");
         options.Sampling.Validate();
         if (options.DraftModel == null && seen.Contains("--draft-tokens"))
             throw new ArgumentException("--draft-tokens requires --draft-model.");
@@ -276,8 +308,10 @@ internal sealed class Options
             throw new ArgumentException("Use --draft-model with a raw greedy CPU benchmark and unmodified layers.");
         if (options.Command == "bench" && options.Tasks == null && (options.Report != null || options.Thinking != null))
             throw new ArgumentException("Use --report or --effort with --tasks.");
-        if (options.Tasks != null && (positional.Count > 1 || options.Profile || seen.Contains("--runs")))
-            throw new ArgumentException("Use --tasks without a positional prompt, --runs or --profile.");
+        if (options.Tasks != null && (positional.Count > 1 || seen.Contains("--runs")))
+            throw new ArgumentException("Use --tasks without a positional prompt or --runs.");
+        if (options.Tasks != null && options.Profile && options.Cuda == null)
+            throw new ArgumentException("Task profiling requires CUDA.");
         options.Chat |= options.Thinking != null;
         // A request with no explicit limit can shrink to fit after tokenizing
         // its history. Task comparisons require the same cap on every case.

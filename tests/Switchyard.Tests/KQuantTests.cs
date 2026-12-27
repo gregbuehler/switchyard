@@ -151,6 +151,80 @@ public class KQuantTests
                 Assert.Equal(expected[t][w], actual[t][w]);
     }
 
+    [Fact]
+    public void ActivationSumsUseSignedCodesAndDoNotCrossGroups()
+    {
+        var codes = new sbyte[96];
+        codes.AsSpan(0, 32).Fill(-128);
+        codes.AsSpan(32, 32).Fill(127);
+        for (var i = 64; i < codes.Length; i++)
+            codes[i] = (sbyte)(i - 80);
+        var sums = new int[3];
+        KQuant.SumCodes(codes, sums);
+        Assert.Equal([-4096, 4064, -16], sums);
+        Assert.Throws<ArgumentException>(() => KQuant.SumCodes(codes, new int[2]));
+        Assert.Throws<ArgumentException>(() => KQuant.SumCodes(codes.AsSpan(0, 95), sums));
+    }
+
+    [Theory]
+    [InlineData(12u)]
+    [InlineData(13u)]
+    [InlineData(14u)]
+    public void NativeKernelsMatchScalarAcrossSuperblocksAndExtremeInputs(uint type)
+    {
+        const int width = 768, rows = 41;
+        var random = new Random(1234);
+        var bytes = KQuant.BlockBytes(type);
+        var data = Blocks(type, bytes, width / KQuant.Block * rows);
+        for (var p = 0; p < data.Length; p += bytes)
+        {
+            var value = (Half)(random.NextSingle() * 0.003f);
+            var offset = type == 14 ? 208 : 0;
+            BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + offset), value);
+            if (type != 14)
+            {
+                // Include zero minima. The reference uses two separately
+                // scaled half-products in these groups, even for Q4 and Q5.
+                if (p / bytes % 3 == 0)
+                    BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + 2), (Half)0);
+                else
+                    data[p + 8] &= 0xc0;
+            }
+        }
+
+        var input = new float[width];
+        var codes = new sbyte[4][];
+        var scales = new float[4][];
+        var sums = new int[4][];
+        var expected = new float[4][];
+        var actual = new float[4][];
+        for (var lane = 0; lane < 4; lane++)
+        {
+            codes[lane] = new sbyte[width];
+            random.NextBytes(MemoryMarshal.AsBytes(codes[lane].AsSpan()));
+            codes[lane].AsSpan(0, 32).Fill(lane % 2 == 0 ? (sbyte)-128 : (sbyte)127);
+            scales[lane] = Enumerable.Range(0, width / 32).Select(_ => random.NextSingle() * 0.02f).ToArray();
+            sums[lane] = new int[scales[lane].Length];
+            expected[lane] = new float[rows];
+            actual[lane] = new float[rows];
+            KQuant.SumCodes(codes[lane], sums[lane]);
+            KQuant.Multiply(type, CpuKernel.Scalar, data, input, codes[lane], scales[lane], expected[lane]);
+            KQuant.Multiply(type, CpuOptions.Native, data, input, codes[lane], scales[lane], actual[lane], sums[lane]);
+            Assert.Equal(expected[lane], actual[lane]);
+            Array.Fill(actual[lane], float.NaN);
+        }
+
+        if (CpuOptions.Native == CpuKernel.Avx2)
+        {
+            KQuant.Lane Lane(int i) => new(codes[i], scales[i], sums[i], actual[i]);
+            KQuant.MultiplyFourAvx(type, data, Lane(0), Lane(1), Lane(2), Lane(3));
+            for (var i = 0; i < 4; i++)
+                Assert.Equal(expected[i], actual[i]);
+            Assert.Throws<ArgumentException>(() => KQuant.MultiplyFourAvx(type, data.AsSpan(1),
+                Lane(0), Lane(1), Lane(2), Lane(3)));
+        }
+    }
+
     private static byte[] Blocks(uint type, int bytes, int count)
     {
         var data = new byte[bytes * count];
