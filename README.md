@@ -60,6 +60,19 @@ The server listens on loopback without authentication and handles one generation
 
 Compatibility depends on the tensor layout and tokenizer. Supported types are `F32`, `Q8_0` and [`Q3_K` through `Q6_K`](docs/architecture/k-quants.md).
 
+## Performance vs. llama.cpp
+
+Both engines generated 257 tokens from the same 37-token C# prompt. Each row compares **decode speed** on the same GGUF, excluding load time and prompt processing.
+
+| Model and hardware | Switchyard (tok/s) | llama.cpp b13729 (tok/s) |
+| --- | --- | --- |
+| [Qwen3-0.6B Q8_0 · M1 Pro CPU](docs/benchmarks/llama-cpp.md#m1-pro-cpu) | 63.19 default · 108.87 Q8 activations | 94.09 FP32 KV · 98.24 FP16 KV |
+| [Qwen3-Coder 30B Q4_K_M · RTX 3080 + Ryzen 7 5800X3D](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 26.05 round-robin · 35.78 rolling | 30.16 fixed split |
+
+On the Mac, `--activations q8` matched llama.cpp’s text after trimming whitespace. The default FP32 output differed. The earlier Windows runs used about 6 GiB of GPU weights per engine and Q8 activations in Switchyard.
+
+Results are medians of eight Mac runs or three Windows runs, except round-robin (one run). Switchyard includes sampling in decode time. llama.cpp times it separately. [Methods and raw CPU timings](docs/benchmarks/llama-cpp.md)
+
 ## Explore further
 
 - **Run a larger model.** Set a [GPU memory budget](docs/guides/cuda.md) and choose [which experts stay on the GPU](docs/guides/placement.md).

@@ -13,6 +13,7 @@ Measure the time to a useful result. A model that generates fewer tokens can fin
 
 ## Focused measurements
 
+- The [llama.cpp comparison](llama-cpp.md) covers CPU and partial GPU placement on the same C# prompt.
 - [Expert precision comparisons](expert-precision.md) track memory, quality, calibration and held-out results across several mixed-precision exports.
 - [Cache reuse](cache-reuse.md) measures alternating conversations and prompt-only caching.
 - [Early Windows CUDA measurements](cuda-windows.md) record the original partial-residency baseline.
