@@ -15,6 +15,8 @@ The model ID names a configured model. The host owns paths, device selection, me
 
 The proposed [service monitor](cli.md#watch-a-service) uses a separate, optional Switchyard endpoint outside `/v1`. Remote chat works with monitoring disabled.
 
+The host owns [inference controls](inference-options.md). Give an altered target its own model ID and verify each advertised capability again. Verified drafting is transparent to the caller. Reject engine-specific controls in chat requests. Only committed tokens count toward generated usage or enter text decoding, stop matching, and tool-call parsing. A rejected proposal can never trigger a client tool.
+
 ## Text chat
 
 ```json
@@ -85,7 +87,7 @@ Support one call per turn as the minimum. Preserve distinct IDs and ordering whe
 
 ## Response and failure semantics
 
-Use a stable `id`, `created`, `model` and choice index `0` throughout the response. Usage counts the rendered input and sampled output tokens, including tool tokens. Report `prompt_tokens`, `completion_tokens` and `total_tokens`.
+Use a stable `id`, `created`, `model` and choice index `0` throughout the response. Usage counts the rendered input once and committed output tokens, including tool tokens. Report `prompt_tokens`, `completion_tokens` and `total_tokens`.
 
 - **JSON** — Default to `stream: false`. Return `object: "chat.completion"` with `choices[0].message`, `finish_reason` and top-level `usage`.
 - **Streaming** — Send `text/event-stream` events as `data: <JSON>` followed by a blank line. Use `object: "chat.completion.chunk"`, start with the assistant role, and emit `delta.content` as complete UTF-8 text becomes available. Emit validated calls in `delta.tool_calls` with a zero-based call index, ID, type, name, and arguments.

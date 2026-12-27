@@ -67,6 +67,20 @@ Run initial prompts, decode, and short follow-up prompts on held-out tasks. Incl
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.
 
+## Optional inference experiments
+
+Keep the [inference controls](inference-options.md) outside the first HTTP release criteria. Introduce them in `plan` and `bench` first. Keep the default execution path as a reproducible control for each artifact and backend.
+
+1. **After the CPU reference works**, check that an unchanged block schedule reproduces the original token IDs. Use a small dense model for skip and loop mechanics. Compare looped cache contents and logits at each prefix across serial, chunked, and fresh evaluation. Verify that a repeated block shares weights and retains one KV entry per position. Check allocated bytes against the plan.
+2. **After stage 3**, sweep one change at a time on the same held-out tasks. For Coder, start with eight, seven, and six experts. Separately test a single skipped block and one repeated range. Check router ranking and renormalization against a scalar reference. Score any collapsed GGUF as a separate artifact.
+3. **Once the target can score several positions together**, test greedy self-speculation with two proposed tokens, then vary the length. On the same backend require identical emitted token IDs to ordinary greedy decode. Force first and middle mismatches, full acceptance, EOS, length limits, cross-round stops, and cancellation. Check the next logits after rollback. Reject a draft containing a complete tool call and verify that its bytes and usage never escape.
+4. **After stage 4**, compare unrestricted and GPU-resident drafting at the same draft length, expert count, context, and memory cap. Record proposed, accepted, and committed counts, verification time, repair time, distinct expert bytes touched, CPU work, and link traffic. Test both high and low expert reuse. Include the second KV cache in peak memory.
+5. **Before sampled speculation**, verify the acceptance and correction probabilities on small distributions with shared and disjoint support. Check empirical token frequencies against the target under temperature and top-p. Exercise ordinary decode fallback and report it in [status](cli.md#watch-a-service).
+
+**Decision for unchanged targets.** Follow the [benchmark protocol](#benchmark-protocol). Compare end-to-end latency, first token, p95 token gaps, committed tokens per second, and peak memory. Recommend drafting only where repeatable gains cover setup and verification costs. Include disabling speculation as a candidate.
+
+**Decision for altered targets.** Choose task thresholds before measuring. Freeze the plan after calibration. Report changes from the original model in held-out text loss, coding test pass rate, valid tool calls, argument accuracy, and completed tool loops alongside latency and memory. Recheck each advertised [API capability](http-api.md#acceptance-tests). Publish the tradeoff under a separate model ID. Keep a faster but lower-scoring variant out of automatic tuning for the original target.
+
 ## Execution checks
 
 Choose the check by the [execution profile](design.md#execution-profiles). The GGUFs below provide reproducible comparisons. Additional models can exercise the same checks.

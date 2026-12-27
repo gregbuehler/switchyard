@@ -45,6 +45,12 @@ During single-token decode, every selected expert receives one token. The useful
 - **Revisit concurrency later.** Longer contexts consume KV space, and batching increases the union of selected experts. A useful batch size can shrink with context length. Evaluate elastic cache sizing when Switchyard supports multiple active requests. [BigRabbit, December 2026 preprint](https://arxiv.org/abs/2612.22935)
 - **Separate quality tradeoffs.** LightMoE redirects some missing experts to similar ones. APRO-MoE keeps low-precision versions in memory and fetches refinements. Either would need task-quality evaluation alongside timing. Keep both outside the reference execution path. [LightMoE, Findings of ACL 2026](https://aclanthology.org/2026.findings-acl.1062/) · [APRO-MoE, December 2026 preprint](https://arxiv.org/abs/2612.16084)
 
+### Use resident experts to draft tokens
+
+A fixed GPU pool could also propose tokens while the full model checks them. At batch size one on a 96 GB GPU, [RIVET, Table 1](https://arxiv.org/html/2612.01990v1) reports a 1.33× mean speedup for a six-expert draft and 1.40× for its adaptive method on Qwen3-30B-A3B. The layer-skipping Draft & Verify baseline ran at 0.70×. These results motivate a fixed expert-count control. The checkpoint and hardware differ from the Coder offload experiment.
+
+[SpecMoE](https://arxiv.org/html/2604.10152v1) explores reusing resident experts to defer weight transfers. When Switchyard executes misses on CPU, the relevant cost includes the CPU work and time spent waiting for it. Measure how many **distinct** experts the target needs for a whole proposal block. Compare [verified drafts](inference-options.md#verify-a-cheaper-draft) with ordinary decode at the same memory cap, including any experts displaced by the extra KV cache.
+
 ## First measurements
 
 1. **Calculate capacity.** Subtract dense weights, KV at the requested context, scratch, transfers, and safety margin from usable device memory. Report the fraction of routed expert bytes that fits. Check host residency separately. Include CPU-only and fully GPU-resident controls where feasible.

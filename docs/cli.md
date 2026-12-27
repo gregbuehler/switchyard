@@ -24,6 +24,24 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 - **Grow the library.** Add aliases for existing files without copying weights. Later, support explicit `search` and `pull` from Hugging Face with quantization selection, resumable downloads, and digest verification. Keep downloads opt-in.
 - **Plan a run.** As placement support develops, use `hardware` to list available devices and `plan` to preview a model's memory requirements before loading it. Use `bench` to measure a plan and `tune` to compare alternatives under the [benchmark protocol](plan.md#benchmark-protocol).
 
+## Inference controls
+
+Use `plan` to preview an experiment, then compare it against an unmodified `bench` run. These examples assume a model that normally selects eight experts.
+
+```sh
+switchyard bench coder
+switchyard plan coder --experts 6
+switchyard bench coder --experts 6
+switchyard bench coder --skip-layers 22,23
+switchyard bench coder --loop-layers 22-24 --iterations 2
+switchyard bench coder --speculative self --draft-experts 6 --draft-tokens 2
+switchyard bench coder --speculative resident --draft-experts 4
+```
+
+Print the effective target and draft separately. Mark any altered target as **experimental**. Offer the same controls for local `run` and `serve` after the [evaluation checks](plan.md#optional-inference-experiments). Keep `tune` within the selected target and enabled draft modes. See [defaults and combinations](inference-options.md).
+
+When serving an altered target, require a distinct model ID such as `switchyard serve coder --experts 6 --model-id coder-k6`. A remote client selects it with `switchyard run coder-k6 --remote my-server`. Reject local execution flags on remote requests. Verified drafting retains the target's ID.
+
 ## Watch a service
 
 `switchyard top` observes a local service. `switchyard top --remote my-server` shows the same view from another machine. Neither command starts a server or loads a model. Use `switchyard status --remote my-server --json` for a single machine-readable snapshot.
@@ -61,11 +79,14 @@ Placement      auto              GPU attention, fixed expert split
 
 Settings are read-only. Show a reason when the planner changes a requested setting. Press **c** again to return to utilization. Quitting the monitor leaves inference running.
 
+For experiments, include the target's active layers, loop range and pass count, and routed expert count in the settings view. Show the requested and effective draft mode, expert count, proposal limit, and any reason for falling back to ordinary decode. For example, a sampled request can bypass a greedy-only verifier.
+
 ### Reading the numbers
 
-- Show loading, warming up, idle, prefill, and decode as distinct states. Separate active measurements from the last completed phase. Time to first token runs from server acceptance to the first sampled token. It excludes client transport.
+- Show loading, warming up, idle, prefill, and decode as distinct states. Separate active measurements from the last completed phase. Time to first token runs from server acceptance to the first committed output token. It excludes client transport.
 - Label service CPU as a fraction of available CPU capacity and RAM as process resident bytes. Distinguish device-wide GPU activity from memory allocated by Switchyard against its budget. Count a shared physical memory pool once. Hide inapplicable rows on CPU-only or dense runs. Show unavailable counters as `—`.
 - Separate **residency** (fraction of expert weight bytes held on the GPU) from **work** (fraction of routed expert selections executed there during the sample). A placement can keep 42% of the weights on the GPU and still serve 78% of selections there. These fractions help evaluate placement alongside token rate and transfer traffic.
+- During speculation show accepted proposals over total proposals, committed tokens per round, and draft and verification times. Count only committed output in decode throughput. Keep draft routes separate from target routes so a resident draft cannot inflate the target's GPU share.
 
 ### Status snapshots
 

@@ -19,8 +19,8 @@ The standalone CLI and HTTP host share one generation loop. Model weights persis
 | Lifetime | Owner | Responsibilities |
 | --- | --- | --- |
 | Model | Loader and model implementation | Validate GGUF metadata and tensor shapes, own the weight storage, tokenizer, chat format, and stop token IDs. |
-| Model | Execution plan | Assign weights and operations to devices, reserve memory for the configured context, and own device buffers and transfer resources. |
-| Request | Generation session | Own token position, key/value (KV) cache, scratch space, sampling state, incremental text decoder, and cancellation. |
+| Model | Execution plan | Resolve target and optional draft operations, assign weights and operations to devices, reserve memory for the configured context, and own device buffers and transfer resources. |
+| Request | Generation session | Own token position, target and optional draft key/value (KV) caches, scratch space, sampling state, incremental text decoder, and cancellation. |
 | Invocation | CLI or HTTP adapter | Translate input, consume incremental output, and format the final stop reason and usage. |
 
 **Load once.** Read the tensor directory before allocating weights. Validate block sizes, offsets, bounds, and required tensors with checked 64-bit arithmetic. Resolve the architecture and a feasible device plan before loading. Keep large weights packed in mapped or bounded storage. A backend can unpack tiles into reusable scratch. Use the existing expanded FP32 path as a small-model reference.
@@ -53,6 +53,12 @@ The current [Llama forward pass](../src/Switchyard/LlamaModel.cs) derives head w
 Both [reference GGUFs](plan.md#reference-artifacts) use the `gpt2` tokenizer family with the `qwen2` pre-tokenizer. Implement byte-level BPE using the file's merge ranks, special tokens, and BOS/EOS settings. Select a tested chat formatter for each model and compare rendered prompts with its published template. The 0.6B model shares its embedding and output matrix. Coder supplies a separate output matrix.
 
 **Routing belongs to the model.** For Coder, the router scores 128 experts, selects the top eight, and renormalizes their probabilities. Each selected expert applies gate, up, and down projections. Combine the weighted outputs once before the residual addition. Placement determines where those exact experts run. A cache miss must preserve the selected experts and their weights. [Qwen3 MoE implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
+
+## Optional inference controls
+
+Resolve the target before choosing devices. The default preserves the original layers and routing. A user can explicitly select a different target by reducing the expert count, skipping blocks, or repeating a range with damped updates. Treat layer collapse as a new model artifact. Keep all of these choices outside automatic placement.
+
+Speculative decoding can use a cheaper path through the same weights. Even when the draft uses only GPU-resident experts, the target checks proposals with its full routing policy. Only committed tokens reach clients. The [inference options proposal](inference-options.md) covers plan validation, cache ownership, rollback, and quality checks.
 
 ## Execution profiles
 
