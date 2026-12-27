@@ -13,7 +13,7 @@ public sealed class ServiceTests : IAsyncLifetime
     private readonly WebApplication app;
     private readonly HttpClient client = new();
 
-    public ServiceTests() => app = Service.Create(model, "fixture", 0, monitor: true);
+    public ServiceTests() => app = Service.Create(model, "fixture", 0, monitor: true, promptCacheTokens: 16);
 
     public async Task InitializeAsync()
     {
@@ -53,12 +53,61 @@ public sealed class ServiceTests : IAsyncLifetime
         var streamed = await remote.Complete("fixture", [new ChatMessage("user", "C")], 3,
             new SamplingOptions(Temperature: 1, TopK: 1, Seed: 7), default, writer.Write, default);
         Assert.Equal(3, streamed.Tokens);
+        Assert.Equal(2, streamed.Cached);
         Assert.Null(streamed.Thinking);
         Assert.Equal("length", streamed.Reason);
         Assert.Equal("CCC", writer.ToString());
         var status = await client.GetFromJsonAsync<ServiceStatus>("switchyard/v1/status");
         Assert.Equal("idle", status!.Phase);
         Assert.Equal(3, status.CompletionTokens);
+        Assert.Equal(2, status.CachedTokens);
+    }
+
+    [Fact]
+    public async Task CacheKeyAndBypassControlReuseAcrossRequests()
+    {
+        async Task<int> Cached(string key, bool enabled = true)
+        {
+            using var response = await client.PostAsJsonAsync(Endpoint, new
+            {
+                model = "fixture",
+                messages = new[] { new { role = "user", content = "C" } },
+                max_tokens = 3,
+                prompt_cache_key = key,
+                cache_prompt = enabled
+            });
+            var json = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonElement>();
+            var usage = json.GetProperty("usage");
+            Assert.Equal(2, usage.GetProperty("prompt_tokens").GetInt32());
+            Assert.Equal(5, usage.GetProperty("total_tokens").GetInt32());
+            return usage.GetProperty("prompt_tokens_details").GetProperty("cached_tokens").GetInt32();
+        }
+
+        Assert.Equal(0, await Cached("first"));
+        Assert.Equal(2, await Cached("first"));
+        Assert.Equal(0, await Cached("first", false));
+        Assert.Equal(0, await Cached("second", false));
+        Assert.Equal(2, await Cached("first"));
+        Assert.Equal(0, await Cached("second"));
+        Assert.Equal(0, await Cached("first"));
+    }
+
+    [Fact]
+    public async Task ClientCannotEnableCacheOnDefaultHost()
+    {
+        await using var host = Service.Create(model, "fixture", 0, monitor: false);
+        await host.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(host.Urls.Single()) };
+        using var response = await http.PostAsJsonAsync(Endpoint, new
+        {
+            model = "fixture",
+            messages = new[] { new { role = "user", content = "C" } },
+            max_tokens = 1,
+            cache_prompt = true
+        });
+        var json = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(json.GetProperty("usage").TryGetProperty("prompt_tokens_details", out _));
+        await host.StopAsync();
     }
 
     [Fact]
@@ -93,6 +142,7 @@ public sealed class ServiceTests : IAsyncLifetime
 
     [Theory]
     [InlineData("{", 400, "invalid_request")]
+    [InlineData("""{"model":"fixture","messages":[{"role":"user","content":"A"}],"rng":"bad"}""", 400, "invalid_request")]
     [InlineData("""{"model":"absent"}""", 404, "model_not_found")]
     [InlineData("""{"model":"fixture","messages":[]}""", 400, "invalid_request")]
     [InlineData("""{"model":"fixture","messages":[{"role":"user","content":"A"}],"stream":true,"max_tokens":127}""", 400, "context_length_exceeded")]

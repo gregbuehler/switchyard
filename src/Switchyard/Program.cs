@@ -91,11 +91,15 @@ static async Task<int> MainAsync(string[] args)
     using var loadedModel = model;
     if (options.Command == "serve")
     {
-        await Service.Run(model!, name, options.Port, options.Monitor);
+        await Service.Run(model!, name, options.Port, options.Monitor, options.PromptCacheTokens ?? 0);
         return 0;
     }
 
     var interactive = options.Prompt == null && !Console.IsInputRedirected;
+    var chatLoop = interactive && options.Chat;
+    var cache = model?.CreatePromptCache(options.PromptCacheTokens ??
+        (chatLoop ? (int)Math.Min(512, 128L * 1024 * 1024 / model.KvBytesPerToken) : 0));
+    var cacheKey = chatLoop && remote != null ? Guid.NewGuid().ToString("N") : null;
     var history = new List<ChatMessage>();
     var stats = options.Stats;
     if (interactive)
@@ -116,6 +120,9 @@ static async Task<int> MainAsync(string[] args)
                 case "": continue;
                 case "/clear" when options.Chat:
                     history.Clear();
+                    cache?.Clear();
+                    if (cacheKey != null)
+                        cacheKey = Guid.NewGuid().ToString("N");
                     Console.Error.WriteLine("Chat cleared.");
                     continue;
                 case "/help":
@@ -150,7 +157,7 @@ static async Task<int> MainAsync(string[] args)
         {
             var timer = Stopwatch.StartNew();
             int count;
-            int? thinkingTokens;
+            int? thinkingTokens, cachedTokens;
             string reason;
             var unfinished = false;
             var answer = interactive && options.Chat ? new StringBuilder() : null;
@@ -166,15 +173,16 @@ static async Task<int> MainAsync(string[] args)
             var user = new ChatMessage("user", prompt);
             ChatMessage[] messages = [.. history, user];
             if (remote != null)
-                (count, thinkingTokens, reason) = await remote.Complete(name, messages, options.Limit, options.Sampling,
-                    options.Chat && options.Thinking == null ? new Reasoning(false) : options.Reasoning, Write, cancel.Token);
+                (count, thinkingTokens, cachedTokens, reason) = await remote.Complete(name, messages, options.Limit, options.Sampling,
+                    options.Chat && options.Thinking == null ? new Reasoning(false) : options.Reasoning, Write, cancel.Token, cacheKey);
             else
             {
                 var session = options.Chat
                     ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit, cancellation: cancel.Token)
                     : model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
                         legacy: options.Command == "legacy", sampling: options.Sampling.Resolve());
-                session.Prefill(cancel.Token);
+                session.Prefill(cancel.Token, cache);
+                cachedTokens = cache == null ? null : session.CachedTokens;
                 while (session.FinishReason == null)
                     Write(session.Decode(cancel.Token).Text);
                 count = session.CompletionTokens;
@@ -194,6 +202,8 @@ static async Task<int> MainAsync(string[] args)
             {
                 var first = firstAnswerMs is double ms ? $"{ms:F0} ms to first answer text" : "no answer text";
                 var usage = thinkingTokens == null ? "" : $" · {thinkingTokens} in thinking block · {first}";
+                if (cachedTokens != null)
+                    usage += $" · {cachedTokens} prompt tokens cached";
                 Console.Error.WriteLine($"{count} tokens{usage} · {timer.Elapsed.TotalMilliseconds:F0} ms including prompt");
             }
         }

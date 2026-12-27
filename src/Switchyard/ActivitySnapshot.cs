@@ -5,7 +5,7 @@ namespace Switchyard;
 
 internal sealed record ServiceStatus(Guid InstanceId, string Model, int ContextLength, string Phase,
     int PromptTokens, int CompletionTokens, double? FirstTokenMs, double? DecodeTokensPerSecond,
-    long ResidentBytes, double? CpuPercent, DateTimeOffset SampledAt);
+    long ResidentBytes, double? CpuPercent, DateTimeOffset SampledAt, int CachedTokens = 0);
 
 // The sampler reads process counters independently of request and observer frequency.
 internal sealed class ActivitySnapshot(string model, int context) : BackgroundService
@@ -13,7 +13,7 @@ internal sealed class ActivitySnapshot(string model, int context) : BackgroundSe
     private readonly Lock gate = new();
     private readonly Guid instance = Guid.NewGuid();
     private string phase = "idle";
-    private int prompt, generated;
+    private int prompt, generated, cached;
     private long start, first, last, resident;
     private double? cpu;
     private DateTimeOffset sampledAt;
@@ -26,7 +26,7 @@ internal sealed class ActivitySnapshot(string model, int context) : BackgroundSe
                 return false;
             start = Stopwatch.GetTimestamp();
             first = last = 0;
-            prompt = generated = 0;
+            prompt = generated = cached = 0;
             phase = "tokenizing";
             return true;
         }
@@ -41,12 +41,13 @@ internal sealed class ActivitySnapshot(string model, int context) : BackgroundSe
         }
     }
 
-    public void Decoded(int tokens)
+    public void Decoded(int tokens, int cachedTokens = 0)
     {
         lock (gate)
         {
             phase = "decode";
             generated = tokens;
+            cached = cachedTokens;
             last = Stopwatch.GetTimestamp();
             if (tokens == 1)
                 first = last;
@@ -65,7 +66,7 @@ internal sealed class ActivitySnapshot(string model, int context) : BackgroundSe
             return new(instance, model, context, phase, prompt, generated,
                 first > 0 ? Stopwatch.GetElapsedTime(start, first).TotalMilliseconds : null,
                 last > first ? (generated - 1) / Stopwatch.GetElapsedTime(first, last).TotalSeconds : null,
-                resident, cpu, sampledAt);
+                resident, cpu, sampledAt, cached);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

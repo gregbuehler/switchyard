@@ -40,6 +40,15 @@ public class DraftTests
     }
 
     [Fact]
+    public void VerificationRejectsSamplingEvenWhenCalledOutsideTheCli()
+    {
+        using var model = TestModel.Load();
+        var session = model.CreateSession("C", 8, sampling: new SamplingOptions(Temperature: 1).Resolve());
+        session.Prefill(default);
+        Assert.Throws<InvalidOperationException>(() => session.Verify([261], [], default));
+    }
+
+    [Fact]
     public void ProbeIsExclusiveToGreedyBenchmarks()
     {
         Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--draft-tokens", "3"]));

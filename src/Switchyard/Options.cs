@@ -28,9 +28,12 @@ internal sealed class Options
         Task runs compare both modes by default. Raw bench uses --runs 5.
         Run and bench sampling options (chat uses Qwen3 presets, 0 temperature is greedy)
           --temperature 0..2   --top-k N   --top-p P   --min-p P   --repeat-penalty R   --seed N
+          --rng dotnet|mt19937              sampling random stream (default dotnet)
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
         CPU options for local run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
+          --batch-size N                   prompt tokens per batch (1 to 128, default 32)
+          --prompt-cache N                 retain up to N prefix tokens in RAM (0 disables)
           --kernel auto|scalar|neon|avx2    default auto
           --weights packed|f32              keep Q8_0 packed by default
           --activations f32|q8              Q8 is approximate and requires packed weights
@@ -48,6 +51,7 @@ internal sealed class Options
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
+    public int? PromptCacheTokens { get; private set; }
     public Reasoning Reasoning { get; private set; }
     public bool? Thinking => Reasoning.Mode;
     public bool Chat { get; private set; }
@@ -91,6 +95,7 @@ internal sealed class Options
         var packed = true;
         var quantize = false;
         var halfCache = false;
+        var batchSize = CpuOptions.DefaultBatchSize;
         var cpuCommand = options.Command is "run" or "serve" or "plan" or "bench";
         var seen = new HashSet<string>();
         for (var i = 1; i < args.Length; i++)
@@ -119,11 +124,18 @@ internal sealed class Options
             var sampling = options.Sampling;
             switch (flag)
             {
+                case "--batch-size" when cpuCommand: batchSize = Integer(); break;
+                case "--prompt-cache" when cpuCommand:
+                    options.PromptCacheTokens = Integer();
+                    if (options.PromptCacheTokens < 0)
+                        throw new ArgumentException("Use a nonnegative prompt cache size in tokens.");
+                    break;
                 case "--temperature" when generation: options.Sampling = sampling with { Temperature = Number() }; break;
                 case "--top-k" when generation: options.Sampling = sampling with { TopK = Integer() }; break;
                 case "--top-p" when generation: options.Sampling = sampling with { TopP = Number() }; break;
                 case "--min-p" when generation: options.Sampling = sampling with { MinP = Number() }; break;
                 case "--repeat-penalty" when generation: options.Sampling = sampling with { RepetitionPenalty = Number() }; break;
+                case "--rng" when generation: options.Sampling = sampling with { Rng = Value() }; break;
                 case "--seed" when generation: options.Sampling = sampling with { Seed = Integer() }; break;
                 case "--chat" when options.Command == "run": options.Chat = true; break;
                 case "--effort" when generation: options.Reasoning = options.Reasoning with { Effort = Value() }; break;
@@ -206,7 +218,9 @@ internal sealed class Options
             }
         }
 
-        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache"]))
+        if (options.PromptCacheTokens != null && (options.Tasks != null || options.DraftModel != null))
+            throw new ArgumentException("Use --prompt-cache with a raw benchmark, plan, local run or service.");
+        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size", "--prompt-cache"]))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
         options.Sampling.Validate();
         if (options.DraftModel == null && seen.Contains("--draft-tokens"))
@@ -224,7 +238,7 @@ internal sealed class Options
         if (options.Tasks != null)
             options.Limit ??= DenseModel.ChatLimit;
         options.Reasoning.Limit(options.Limit ?? DenseModel.ChatLimit);
-        options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache);
+        options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache, batchSize);
         if (options.MetalOutput && !packed)
             throw new ArgumentException("--metal-output requires packed Q8_0 vocabulary weights.");
         if (options.Command is "status" or "top")

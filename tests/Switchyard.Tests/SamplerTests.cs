@@ -19,7 +19,27 @@ public class SamplerTests
         Assert.Equal(0, new SamplingOptions(Temperature: 0).Resolve(true).Temperature);
     }
 
+    [Fact]
+    public void ReferenceStreamMatchesCppDiscreteDistributionAcrossStateRefresh()
+    {
+        var options = Options.Parse(["run", "--rng", "mt19937", "--seed", "42", "--temperature", "1"]).Sampling;
+        var sampler = Create(options, 4);
+        float[] logits = [MathF.Log(4), MathF.Log(3), MathF.Log(2), 0];
+        // std::mt19937(42) and std::discrete_distribution<int>{4, 3, 2, 1} on libc++.
+        int[] expected = [2, 0, 2, 1, 1, 0, 1, 0, 0, 1, 0, 2, 3, 0, 3, 1];
+        foreach (var id in expected)
+            Assert.Equal(id, sampler.Next(logits));
+
+        var rng = new Mt19937(42);
+        Assert.Equal(0.796542984287846, rng.NextDouble());
+        for (var i = 1; i < 324; i++)
+            rng.NextDouble();
+        Assert.Equal(0.51669625867038627, rng.NextDouble());
+        Assert.Equal(0.65711133175946235, rng.NextDouble());
+    }
+
     [Theory]
+    [InlineData("--rng", "other")]
     [InlineData("--temperature", "-1")]
     [InlineData("--temperature", "NaN")]
     [InlineData("--temperature", "2.1")]

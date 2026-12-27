@@ -13,8 +13,8 @@ internal sealed class RequestError(string message, string code = "invalid_reques
 
 internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messages,
     int? MaxCompletionTokens, int? MaxTokens, double? Temperature, double? TopP, int? N,
-    int? TopK, double? MinP, double? RepetitionPenalty, int? Seed, bool? EnableThinking, string? ReasoningEffort,
-    bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store,
+    int? TopK, double? MinP, double? RepetitionPenalty, int? Seed, string? Rng, bool? EnableThinking, string? ReasoningEffort,
+    bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store, bool? CachePrompt, string? PromptCacheKey,
     JsonElement Stop, JsonElement Tools, JsonElement ToolChoice)
 {
     public sealed record Message(string? Role, JsonElement Content, JsonElement ToolCalls, string? ToolCallId);
@@ -62,7 +62,7 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
         if (!model.SupportsChat && Messages is not [{ Role: "user" }])
             throw new RequestError("This model accepts exactly one user message.", param: "messages");
         var messages = Messages.Select(m => new ChatMessage(m!.Role!, ReadText(m.Content))).ToArray();
-        var sampling = new SamplingOptions(Temperature, TopK, TopP, MinP, RepetitionPenalty ?? 1, Seed);
+        var sampling = new SamplingOptions(Temperature, TopK, TopP, MinP, RepetitionPenalty ?? 1, Seed, Rng);
         var stops = ReadStops();
         var limit = MaxCompletionTokens ?? MaxTokens;
         try

@@ -98,12 +98,17 @@ internal sealed partial class DenseModel : IDisposable
     public bool SupportsChat { get; }
     public int ContextLength { get; }
 
-    private void Forward(State state, int token, int position, CancellationToken cancellation)
+    private void Embed(Lane state, int token, int position)
     {
         embeddings.ReadRow(token, state.X);
         // All query and key heads, including replay passes, use the same angles.
         for (var i = 0; i < ropeFrequencies.Length; i++)
             state.Rotation[i] = MathF.SinCos(position * ropeFrequencies[i]);
+    }
+
+    private void Forward(State state, int token, int position, CancellationToken cancellation)
+    {
+        Embed(state, token, position);
         if (loop == null)
             RunLayers(state, position, 0, layers.Length, cancellation);
         else
@@ -132,13 +137,7 @@ internal sealed partial class DenseModel : IDisposable
             var cache = state.Cache[i];
             state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
                 new(layer.Key, state.Key), new(layer.Value, state.Value));
-            if (layer.QueryNorm != null && layer.KeyNorm != null)
-            {
-                NormalizeHeads(state.Query, layer.QueryNorm);
-                NormalizeHeads(state.Key, layer.KeyNorm);
-            }
-            Rotate(state.Query, state.Rotation);
-            Rotate(state.Key, state.Rotation);
+            TransformHeads(state, layer);
             state.Profile?.Projections();
             if (!replay)
                 cache.Commit(position, state.Key, state.Value);
@@ -150,14 +149,30 @@ internal sealed partial class DenseModel : IDisposable
 
             Normalize(state.X, layer.FeedForwardNorm, state.Normalized);
             state.MatVec.Project(state.Normalized, new(layer.Gate, state.Gate), new(layer.Up, state.Up));
-            for (var j = 0; j < hiddenWidth; j++)
-            {
-                var gate = state.Gate[j];
-                state.Gate[j] = gate / (1 + MathF.Exp(-gate)) * state.Up[j];
-            }
+            Activate(state);
             state.MatVec.Multiply(state.Gate, layer.Down, state.Projected);
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();
+        }
+    }
+
+    private void TransformHeads(Lane state, Layer layer)
+    {
+        if (layer.QueryNorm != null && layer.KeyNorm != null)
+        {
+            NormalizeHeads(state.Query, layer.QueryNorm);
+            NormalizeHeads(state.Key, layer.KeyNorm);
+        }
+        Rotate(state.Query, state.Rotation);
+        Rotate(state.Key, state.Rotation);
+    }
+
+    private static void Activate(Lane state)
+    {
+        for (var j = 0; j < state.Gate.Length; j++)
+        {
+            var gate = state.Gate[j];
+            state.Gate[j] = gate / (1 + MathF.Exp(-gate)) * state.Up[j];
         }
     }
 
@@ -214,9 +229,8 @@ internal sealed partial class DenseModel : IDisposable
             target[i] += residual[i];
     }
 
-    private sealed class State(DenseModel model, int positions)
+    private class Lane(DenseModel model)
     {
-        public DecodeProfile? Profile { get; set; }
         public CpuMatVec MatVec { get; } = new(model.Cpu,
             Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)), model.workers);
         public (float Sin, float Cos)[] Rotation { get; } = new (float, float)[model.ropeFrequencies.Length];
@@ -227,10 +241,16 @@ internal sealed partial class DenseModel : IDisposable
         public float[] Projected { get; } = new float[model.width];
         public float[] Gate { get; } = new float[model.hiddenWidth];
         public float[] Up { get; } = new float[model.hiddenWidth];
-        public float[] Logits { get; } = new float[model.Tokenizer.Count];
-        public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
         public float[] Key { get; } = new float[model.kvWidth];
         public float[] Value { get; } = new float[model.kvWidth];
+    }
+
+    private sealed partial class State(DenseModel model, int positions) : Lane(model)
+    {
+        private readonly DenseModel owner = model;
+        public DecodeProfile? Profile { get; set; }
+        public float[] Logits { get; } = new float[model.Tokenizer.Count];
+        public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
         public KvCache[] Cache { get; } = model.layers
             .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.HalfCache, model.kvHeads)).ToArray();
 
@@ -246,8 +266,8 @@ internal sealed partial class DenseModel : IDisposable
         {
             currentCache = cache;
             position = tokenPosition;
-            var workers = model.workers;
-            chunks = (long)model.queryWidth * position >= 8192L * workers.Count
+            var workers = owner.workers;
+            chunks = (long)owner.queryWidth * position >= 8192L * workers.Count
                 ? Math.Min(jobs, workers.Count) : 1;
             if (chunks == 1)
                 ProcessHeads(0);
@@ -261,16 +281,21 @@ internal sealed partial class DenseModel : IDisposable
                 return;
             var first = (int)((long)jobs * index / chunks);
             var end = (int)((long)jobs * (index + 1) / chunks);
-            var width = model.headWidth;
-            var queries = width * model.headsPerJob;
-            var scoreSpace = scores.AsSpan(index * positions * model.headsPerJob, (position + 1) * model.headsPerJob);
+            AttendHeads(this, currentCache, position, index, first, end);
+        }
+
+        private void AttendHeads(Lane lane, KvCache cache, int tokenPosition, int index, int first, int end)
+        {
+            var width = owner.headWidth;
+            var queries = width * owner.headsPerJob;
+            var scoreSpace = scores.AsSpan(index * positions * owner.headsPerJob, (tokenPosition + 1) * owner.headsPerJob);
             var tile = history.AsSpan(index * width * HistoryTile, width * HistoryTile);
             for (var job = first; job < end; job++)
             {
-                var head = job / (jobs / model.kvHeads);
-                AttendGroup(currentCache, head, position, Query.AsSpan(job * queries, queries),
-                    Key.AsSpan(head * width, width), Value.AsSpan(head * width, width),
-                    Attention.AsSpan(job * queries, queries), scoreSpace, tile);
+                var head = job / (jobs / owner.kvHeads);
+                AttendGroup(cache, head, tokenPosition, lane.Query.AsSpan(job * queries, queries),
+                    lane.Key.AsSpan(head * width, width), lane.Value.AsSpan(head * width, width),
+                    lane.Attention.AsSpan(job * queries, queries), scoreSpace, tile);
             }
         }
     }

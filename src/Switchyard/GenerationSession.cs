@@ -53,6 +53,7 @@ internal sealed partial class DenseModel
         private readonly ITokenDecoder decoder;
         private readonly string[] stops;
         private readonly Sampler sampler;
+        private readonly bool greedy;
         public QwenTurn? Turn { get; }
         private string pending = "";
         private int position;
@@ -66,12 +67,14 @@ internal sealed partial class DenseModel
             this.stops = stops;
             if (chat is { } reasoning)
                 Turn = new QwenTurn((QwenTokenizer)model.Tokenizer, reasoning.Limit(limit));
+            greedy = sampling.Temperature == 0 && sampling.RepetitionPenalty == 1;
             sampler = new Sampler(sampling, model.Tokenizer.Count, prompt);
             state = new State(model, prompt.Count + limit - 1);
             decoder = model.Tokenizer.CreateDecoder();
         }
 
         public int PromptTokens => prompt.Count;
+        public int CachedTokens { get; private set; }
         internal IReadOnlyList<int> PromptIds => prompt;
         internal int Remaining => limit - CompletionTokens;
         public int CompletionTokens { get; private set; }
@@ -79,16 +82,18 @@ internal sealed partial class DenseModel
         internal ReadOnlySpan<float> LastLogits => state.Logits;
         internal DecodeProfile? Profile { set => state.Profile = value; }
 
-        public void Prefill(CancellationToken cancellation)
+        public void Prefill(CancellationToken cancellation, PromptCache? cache = null, string? cacheKey = null)
         {
             if (position != 0)
                 throw new InvalidOperationException("This session has already been started.");
 
-            foreach (var id in prompt)
-            {
-                model.Forward(state, id, position, cancellation);
-                position++;
-            }
+            cancellation.ThrowIfCancellationRequested();
+            CachedTokens = cache?.Restore(model, cacheKey, prompt, state.Cache, state.X, cancellation) ?? 0;
+            state.Prefill(prompt, CachedTokens, PromptTokens, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (cache != null && CachedTokens < Math.Min(PromptTokens, cache.Capacity))
+                cache.Store(cacheKey, prompt, state.Cache, state.X, cancellation);
+            position = PromptTokens;
         }
 
         // Consume the last prompt activation first. Later steps consume the previous sample.
@@ -114,6 +119,11 @@ internal sealed partial class DenseModel
                 token = sampler.Next(state.Logits);
             }
 
+            return Commit(token);
+        }
+
+        private (int Id, string Text) Commit(int token)
+        {
             nextInput = token;
             CompletionTokens++;
             if (model.Tokenizer.IsEnd(token))
@@ -125,6 +135,51 @@ internal sealed partial class DenseModel
             if (Turn != null)
                 text = Turn.Accept(text, model.Tokenizer.IsEnd(token));
             return (token, stops.Length == 0 ? text : FilterStops(text));
+        }
+
+        // Greedy benchmark only. Score tentative inputs in parallel but advance
+        // the logical KV cursor only through the first correction or bonus.
+        internal int Verify(ReadOnlySpan<int> proposals, List<int> tokens, CancellationToken cancellation)
+        {
+            if (!greedy || Turn != null || model.Metal != null || model.loop != null || position < PromptTokens)
+                throw new InvalidOperationException("Verification requires a prefilled greedy raw CPU target.");
+            Span<int> inputs = stackalloc int[Math.Min(8, model.Cpu.BatchSize)];
+            var matched = 0;
+            while (FinishReason == null)
+            {
+                var count = Math.Min(inputs.Length, Math.Min(Remaining, proposals.Length - matched + 1));
+                // The first sample comes directly from the prompt activation.
+                if (CompletionTokens == 0 || count == 1)
+                {
+                    var token = Decode(cancellation).Id;
+                    tokens.Add(token);
+                    if (matched == proposals.Length || proposals[matched] != token)
+                        break;
+                    matched++;
+                    continue;
+                }
+
+                inputs[0] = nextInput;
+                proposals.Slice(matched, count - 1).CopyTo(inputs[1..]);
+                var scores = state.ScoreBlock(inputs[..count], position, cancellation);
+                for (var i = 0; i < count; i++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    position++;
+                    var token = sampler.Next(scores[i]);
+                    Commit(token);
+                    tokens.Add(token);
+                    var accepted = matched < proposals.Length && proposals[matched] == token;
+                    if (accepted)
+                        matched++;
+                    if (!accepted || FinishReason != null)
+                    {
+                        scores[i].CopyTo(state.Logits, 0);
+                        return matched;
+                    }
+                }
+            }
+            return matched;
         }
 
         private string FilterStops(string text)

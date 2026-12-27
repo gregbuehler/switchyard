@@ -19,6 +19,67 @@ public class QwenTests
     }
 
     [QwenFact]
+    public void BatchedAndCachedSuffixesPreserveFullVocabularyAndSampling()
+    {
+        using var file = new Gguf(ModelPath);
+        foreach (var half in new[] { false, true })
+        {
+            using var serial = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 1));
+            using var batched = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 5));
+            var cache = batched.CreatePromptCache(32);
+            const string initial = "Once upon a time in a quiet village";
+            Compare(initial, 0);
+            Compare(initial, 8);
+            Compare(initial + " there lived a small bird.", 8);
+            Compare("Once upon a time", 3);
+            Compare("Once upon a different day", 3);
+
+            void Compare(string prompt, int hits)
+            {
+                var sampling = new SamplingOptions(0.7, 20, 0.8, Seed: 42).Resolve();
+                var expected = serial.CreateSession(prompt, 3, sampling: sampling);
+                var actual = batched.CreateSession(prompt, 3, sampling: sampling);
+                expected.Prefill(default);
+                actual.Prefill(default, cache);
+                Assert.Equal(hits, actual.CachedTokens);
+                while (expected.FinishReason == null)
+                {
+                    Assert.Equal(expected.Decode(default), actual.Decode(default));
+                    Assert.True(expected.LastLogits.SequenceEqual(actual.LastLogits));
+                }
+                Assert.Equal(expected.FinishReason, actual.FinishReason);
+            }
+        }
+    }
+
+    [QwenFact]
+    public void RejectedSpeculationCannotLeakTentativeKvIntoLaterTokens()
+    {
+        using var file = new Gguf(ModelPath);
+        using var model = new DenseModel(file, cpu: new CpuOptions(quantize: true, halfCache: true));
+        var baseline = model.CreateSession("Once upon a time", 16);
+        var target = model.CreateSession("Once upon a time", 16);
+        baseline.Prefill(default);
+        target.Prefill(default);
+        var expected = new List<int>();
+        while (baseline.FinishReason == null)
+            expected.Add(baseline.Decode(default).Id);
+        Assert.Equal(16, expected.Count);
+
+        var actual = new List<int>();
+        var guesses = expected.Take(8).ToArray();
+        guesses[2]++;
+        Assert.Equal(2, target.Verify(guesses, actual, default));
+        Assert.Equal(3, actual.Count);
+        Assert.Equal(10, target.Verify(expected.Skip(3).Take(10).ToArray(), actual, default));
+        Assert.Equal(14, actual.Count);
+        Assert.Equal(2, target.Verify(expected.Skip(14).ToArray(), actual, default));
+        Assert.Equal(expected, actual);
+        Assert.True(baseline.LastLogits.SequenceEqual(target.LastLogits));
+        Assert.Equal(baseline.FinishReason, target.FinishReason);
+    }
+
+    [QwenFact]
     public void ByteLevelBpeMatchesPublishedTokenizer()
     {
         using var file = new Gguf(ModelPath);
@@ -58,7 +119,7 @@ public class QwenTests
     {
         using var file = new Gguf(ModelPath);
         using var model = new DenseModel(file);
-        await using var app = Service.Create(model, "chat", 0, monitor: false);
+        await using var app = Service.Create(model, "chat", 0, monitor: false, promptCacheTokens: 256);
         await app.StartAsync();
         var uri = new Uri(app.Urls.Single());
         using var client = new HttpClient { BaseAddress = uri };
@@ -68,7 +129,7 @@ public class QwenTests
             new("assistant", "OK"), new("user", "What is my cat's name?")
         ];
         const string path = "v1/chat/completions";
-        var sampling = new SamplingOptions(.6, 12, .95, .01, 1.05, 42);
+        var sampling = new SamplingOptions(.6, 12, .95, .01, 1.05, 42, "mt19937");
         var local = model.CreateChat(messages, new Reasoning(false), sampling, 12);
         local.Prefill(default);
         var answer = new StringBuilder();
@@ -81,6 +142,7 @@ public class QwenTests
             messages,
             temperature = sampling.Temperature,
             seed = sampling.Seed,
+            rng = sampling.Rng,
             top_k = sampling.TopK,
             top_p = sampling.TopP,
             min_p = sampling.MinP,
@@ -100,6 +162,7 @@ public class QwenTests
         Assert.Equal(local.FinishReason, stream.Reason);
         Assert.Equal(local.CompletionTokens, stream.Tokens);
         Assert.Equal(0, stream.Thinking);
+        Assert.Equal(local.PromptTokens, stream.Cached);
         var effort = new Reasoning(Effort: "low");
         var capped = model.CreateChat(messages, effort, new SamplingOptions(Temperature: 0), 32);
         capped.Prefill(default);
@@ -119,6 +182,7 @@ public class QwenTests
         stream = await remote.Complete("chat", messages, 32, new SamplingOptions(Temperature: 0), effort, output.Write, default);
         Assert.Equal(answer.ToString(), output.ToString());
         Assert.Equal(8, stream.Thinking);
+        Assert.InRange(stream.Cached!.Value, 1, local.PromptTokens - 1);
         Assert.Equal(capped.CompletionTokens, stream.Tokens);
         var invalid = await client.PostAsJsonAsync(path, new { model = "chat", messages, reasoning_effort = "huge", stream = true });
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalid.StatusCode);

@@ -3,10 +3,12 @@ namespace Switchyard;
 // A null option inherits the profile for this request. Explicit zero temperature
 // always selects the maximum logit, including when filters are configured.
 internal sealed record SamplingOptions(double? Temperature = null, int? TopK = null,
-    double? TopP = null, double? MinP = null, double RepetitionPenalty = 1, int? Seed = null)
+    double? TopP = null, double? MinP = null, double RepetitionPenalty = 1, int? Seed = null, string? Rng = null)
 {
     public void Validate()
     {
+        if (Rng is not (null or "dotnet" or "mt19937"))
+            throw new ArgumentException("Expected rng to be dotnet or mt19937.", "rng");
         if (Temperature is double t && !(t >= 0 && t <= 2))
             throw new ArgumentException("Expected temperature in [0, 2].", "temperature");
         if (TopK is < 0)
@@ -25,21 +27,21 @@ internal sealed record SamplingOptions(double? Temperature = null, int? TopK = n
         var raw = TopK > 0 || TopP < 1 || MinP > 0 ? 1 : 0;
         return new Sampling(Temperature ?? (thinking switch { true => 0.6, false => 0.7, null => raw }),
             TopK ?? (thinking.HasValue ? 20 : 0), TopP ?? (thinking switch { true => 0.95, false => 0.8, null => 1 }),
-            MinP ?? 0, RepetitionPenalty, Seed);
+            MinP ?? 0, RepetitionPenalty, Seed, Rng ?? "dotnet");
     }
 }
 
-internal sealed record Sampling(double Temperature, int TopK, double TopP, double MinP, double RepetitionPenalty, int? Seed)
+internal sealed record Sampling(double Temperature, int TopK, double TopP, double MinP, double RepetitionPenalty, int? Seed, string Rng = "dotnet")
 {
     public static readonly Sampling Greedy = new(0, 0, 1, 0, 1, null);
     public override string ToString() => Temperature == 0 && RepetitionPenalty == 1 ? "greedy" :
-        FormattableString.Invariant($"temperature {Temperature} · top-k {TopK} · top-p {TopP} · min-p {MinP} · repeat {RepetitionPenalty} · seed {Seed?.ToString() ?? "random"}");
+        FormattableString.Invariant($"temperature {Temperature} · top-k {TopK} · top-p {TopP} · min-p {MinP} · repeat {RepetitionPenalty} · seed {Seed?.ToString() ?? "random"} · {Rng}");
 }
 
 internal sealed class Sampler
 {
     private readonly Sampling settings;
-    private readonly Random? random;
+    private readonly Func<double>? random;
     private readonly bool[]? seen;
     private readonly (double Score, int Id)[] candidates;
     private readonly PriorityQueue<int, (double Score, int Tie)>? best;
@@ -57,7 +59,9 @@ internal sealed class Sampler
         candidates = [];
         if (settings.Temperature == 0 || settings.TopK == 1)
             return;
-        random = settings.Seed is int seed ? new Random(seed) : Random.Shared;
+        random = settings.Rng == "mt19937"
+            ? new Mt19937(settings.Seed ?? Random.Shared.Next()).NextDouble
+            : (settings.Seed is int seed ? new Random(seed) : Random.Shared).NextDouble;
         if (settings.TopK > 0 && settings.TopK < vocabulary)
         {
             best = new(settings.TopK);
@@ -162,7 +166,7 @@ internal sealed class Sampler
         var threshold = settings.TopP * total;
         while (count > 1 && candidates[count - 2].Score >= threshold)
             count--;
-        var draw = random!.NextDouble() * candidates[count - 1].Score;
+        var draw = random!() * candidates[count - 1].Score;
         for (var i = 0; i < count - 1; i++)
             if (draw < candidates[i].Score)
                 return candidates[i].Id;

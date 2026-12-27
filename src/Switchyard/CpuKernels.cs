@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -310,6 +311,141 @@ internal static class CpuKernels
         var dot = Dp.DotProduct(Vector128<int>.Zero, a, lo);
         dot = Dp.DotProduct(dot, b, hi);
         return AdvSimd.FusedMultiplyAdd(sum, Vector128.ConvertToSingle(dot), Vector128.Create(scale));
+    }
+
+    internal readonly record struct Activation(Vector128<sbyte> Lo, Vector128<sbyte> Hi);
+    internal readonly record struct Quartet(Activation A, Activation B, Activation C, Activation D, Vector128<float> Scales);
+
+    // One weight load feeds four independent tokens. Keep the same grouping
+    // of integer products and floating-point sums as single-token decoding.
+    public static void FourNeon(ReadOnlySpan<byte> data, ReadOnlySpan<Quartet> inputs,
+        Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+    {
+        var stride = inputs.Length * BlockBytes;
+        ref var raw = ref MemoryMarshal.GetReference(data);
+        ref var input = ref MemoryMarshal.GetReference(inputs);
+        for (var row = 0; row < a.Length; row += 4)
+        {
+            var lane = row % NeonRows;
+            ref var start = ref Unsafe.Add(ref raw, (row - lane) * stride + lane * BlockBytes);
+            var s00 = Vector128<float>.Zero;
+            var s01 = Vector128<float>.Zero;
+            var s02 = Vector128<float>.Zero;
+            var s03 = Vector128<float>.Zero;
+            var s10 = Vector128<float>.Zero;
+            var s11 = Vector128<float>.Zero;
+            var s12 = Vector128<float>.Zero;
+            var s13 = Vector128<float>.Zero;
+            var s20 = Vector128<float>.Zero;
+            var s21 = Vector128<float>.Zero;
+            var s22 = Vector128<float>.Zero;
+            var s23 = Vector128<float>.Zero;
+            var s30 = Vector128<float>.Zero;
+            var s31 = Vector128<float>.Zero;
+            var s32 = Vector128<float>.Zero;
+            var s33 = Vector128<float>.Zero;
+            for (int j = 0, p = 0; j < inputs.Length; j++, p += NeonRows * BlockBytes)
+            {
+                ref var x = ref Unsafe.Add(ref input, j);
+                ref var w0 = ref Unsafe.Add(ref start, p);
+                var scale0 = x.Scales * Scales[Unsafe.ReadUnaligned<ushort>(ref w0)];
+                var lo0 = Vector128.LoadUnsafe(ref w0, 2).AsSByte();
+                var hi0 = Vector128.LoadUnsafe(ref w0, 18).AsSByte();
+                s00 = NeonDot(s00, lo0, hi0, scale0, x.A, 0);
+                s01 = NeonDot(s01, lo0, hi0, scale0, x.B, 1);
+                s02 = NeonDot(s02, lo0, hi0, scale0, x.C, 2);
+                s03 = NeonDot(s03, lo0, hi0, scale0, x.D, 3);
+                ref var w1 = ref Unsafe.Add(ref start, p + BlockBytes);
+                var scale1 = x.Scales * Scales[Unsafe.ReadUnaligned<ushort>(ref w1)];
+                var lo1 = Vector128.LoadUnsafe(ref w1, 2).AsSByte();
+                var hi1 = Vector128.LoadUnsafe(ref w1, 18).AsSByte();
+                s10 = NeonDot(s10, lo1, hi1, scale1, x.A, 0);
+                s11 = NeonDot(s11, lo1, hi1, scale1, x.B, 1);
+                s12 = NeonDot(s12, lo1, hi1, scale1, x.C, 2);
+                s13 = NeonDot(s13, lo1, hi1, scale1, x.D, 3);
+                ref var w2 = ref Unsafe.Add(ref start, p + 2 * BlockBytes);
+                var scale2 = x.Scales * Scales[Unsafe.ReadUnaligned<ushort>(ref w2)];
+                var lo2 = Vector128.LoadUnsafe(ref w2, 2).AsSByte();
+                var hi2 = Vector128.LoadUnsafe(ref w2, 18).AsSByte();
+                s20 = NeonDot(s20, lo2, hi2, scale2, x.A, 0);
+                s21 = NeonDot(s21, lo2, hi2, scale2, x.B, 1);
+                s22 = NeonDot(s22, lo2, hi2, scale2, x.C, 2);
+                s23 = NeonDot(s23, lo2, hi2, scale2, x.D, 3);
+                ref var w3 = ref Unsafe.Add(ref start, p + 3 * BlockBytes);
+                var scale3 = x.Scales * Scales[Unsafe.ReadUnaligned<ushort>(ref w3)];
+                var lo3 = Vector128.LoadUnsafe(ref w3, 2).AsSByte();
+                var hi3 = Vector128.LoadUnsafe(ref w3, 18).AsSByte();
+                s30 = NeonDot(s30, lo3, hi3, scale3, x.A, 0);
+                s31 = NeonDot(s31, lo3, hi3, scale3, x.B, 1);
+                s32 = NeonDot(s32, lo3, hi3, scale3, x.C, 2);
+                s33 = NeonDot(s33, lo3, hi3, scale3, x.D, 3);
+            }
+            a[row] = Vector128.Sum(s00);
+            b[row] = Vector128.Sum(s01);
+            c[row] = Vector128.Sum(s02);
+            d[row] = Vector128.Sum(s03);
+            a[row + 1] = Vector128.Sum(s10);
+            b[row + 1] = Vector128.Sum(s11);
+            c[row + 1] = Vector128.Sum(s12);
+            d[row + 1] = Vector128.Sum(s13);
+            a[row + 2] = Vector128.Sum(s20);
+            b[row + 2] = Vector128.Sum(s21);
+            c[row + 2] = Vector128.Sum(s22);
+            d[row + 2] = Vector128.Sum(s23);
+            a[row + 3] = Vector128.Sum(s30);
+            b[row + 3] = Vector128.Sum(s31);
+            c[row + 3] = Vector128.Sum(s32);
+            d[row + 3] = Vector128.Sum(s33);
+        }
+    }
+
+    public static void FourAvx(ReadOnlySpan<byte> data, ReadOnlySpan<Quartet> inputs,
+        Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+    {
+        var stride = inputs.Length * BlockBytes;
+        ref var raw = ref MemoryMarshal.GetReference(data);
+        for (var row = 0; row < a.Length; row++)
+        {
+            ref var start = ref Unsafe.Add(ref raw, row * stride);
+            var s0 = Vector256<float>.Zero;
+            var s1 = s0;
+            var s2 = s0;
+            var s3 = s0;
+            for (int j = 0, p = 0; j < inputs.Length; j++, p += BlockBytes)
+            {
+                ref readonly var x = ref inputs[j];
+                ref var w = ref Unsafe.Add(ref start, p);
+                var scales = x.Scales * Scales[Unsafe.ReadUnaligned<ushort>(ref w)];
+                var lo = Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref w, 2).AsSByte());
+                var hi = Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref w, 18).AsSByte());
+                s0 = AvxDot(s0, lo, hi, scales[0], x.A);
+                s1 = AvxDot(s1, lo, hi, scales[1], x.B);
+                s2 = AvxDot(s2, lo, hi, scales[2], x.C);
+                s3 = AvxDot(s3, lo, hi, scales[3], x.D);
+            }
+            a[row] = Vector256.Sum(s0);
+            b[row] = Vector256.Sum(s1);
+            c[row] = Vector256.Sum(s2);
+            d[row] = Vector256.Sum(s3);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> NeonDot(Vector128<float> sum, Vector128<sbyte> lo, Vector128<sbyte> hi,
+        Vector128<float> scales, Activation x, [ConstantExpected(Max = 3)] byte lane)
+    {
+        var dot = Dp.DotProduct(Vector128<int>.Zero, lo, x.Lo);
+        dot = Dp.DotProduct(dot, hi, x.Hi);
+        return AdvSimd.Arm64.FusedMultiplyAddBySelectedScalar(sum, Vector128.ConvertToSingle(dot), scales, lane);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> AvxDot(Vector256<float> sum, Vector256<short> lo, Vector256<short> hi,
+        float scale, Activation x)
+    {
+        var dot = Avx2.MultiplyAddAdjacent(lo, Avx2.ConvertToVector256Int16(x.Lo)) +
+            Avx2.MultiplyAddAdjacent(hi, Avx2.ConvertToVector256Int16(x.Hi));
+        return Vector256.MultiplyAddEstimate(Avx.ConvertToVector256Single(dot), Vector256.Create(scale), sum);
     }
 
     private static float QuantizedAvx(ReadOnlySpan<byte> row, ReadOnlySpan<sbyte> input, ReadOnlySpan<float> scales)

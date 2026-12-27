@@ -23,6 +23,17 @@ The [service monitor](cli.md#watch-a-service) uses a separate, optional `GET /sw
 
 The host owns [inference controls](inference-options.md). Give an altered target its own model ID and verify each advertised capability again. Verified drafting is transparent to the caller. Reject engine-specific controls in chat requests. Only committed tokens count toward generated usage or enter text decoding, stop matching, and tool-call parsing. A rejected proposal can never trigger a client tool.
 
+## Prompt caching
+
+`serve --prompt-cache 1024` keeps up to 1,024 tokens of the last eligible rendered prompt in RAM, bounded by the model context. The default is off. Keep sending complete messages. A hit saves prefill work and leaves context limits, stop handling, sampling and output budgets unchanged.
+
+- The optional string `prompt_cache_key` restricts reuse to a matching key. Omitted keys share one default namespace. Switching keys replaces the single entry on successful prefill.
+- Set `"cache_prompt": false` to bypass lookup and replacement. True permits reuse only when enabled on the host. The `store` option concerns persistent storage and does not control this cache.
+- With caching enabled, `usage.prompt_tokens_details.cached_tokens` counts reused positions, including zero on a miss or bypass. `prompt_tokens` and `total_tokens` include cached positions. Streaming requests receive the same fields in the final usage chunk with `stream_options.include_usage`.
+- The snapshot contains matching token IDs, their KV state and the final activation of a fully retained prompt. Generated answers and random state stay private to the request. A completed prefill can remain cached after a disconnect during decoding.
+
+Enable this feature only for trusted callers. Keys are client-supplied and provide no access control. Latency and hit counts can reveal whether a prefix was recently used. Restarting the host clears the entry.
+
 ## Text chat
 
 ```json
@@ -41,7 +52,7 @@ The host owns [inference controls](inference-options.md). Give an altered target
 
 - Require `model` and a nonempty `messages` array. Qwen3 accepts one optional leading `system` or `developer` instruction, followed by alternating `user` and `assistant` messages ending with a user. Developer maps to system. Accept strings and ordered arrays of text parts. Preserve whitespace and render the model's template once. Prior assistant messages contribute only the answer after any closing `</think>`. Reject embedded Qwen role and end markers. The caller supplies prior turns on each request.
 - Accept a positive integer `max_completion_tokens` or the legacy `max_tokens`. Reject requests supplying both. Count the rendered prompt, including tool schemas, against the effective context. Reject explicit limits that cannot fit. If omitted, use the smaller of the configured output default and remaining context. Reject a prompt that leaves no output space.
-- For greedy tests use `temperature: 0`. Accept `temperature` from 0 to 2, `top_p` in (0, 1], and a signed 32-bit `seed`. Switchyard extensions `top_k`, `min_p` and `repetition_penalty` use the [CLI ranges and profiles](cli.md#sampling). Direct chat defaults to temperature 0.7, top-p 0.8 and top-k 20. Thinking uses 0.6, 0.95 and 20. Raw completion defaults to greedy.
+- For greedy tests use `temperature: 0`. Accept `temperature` from 0 to 2, `top_p` in (0, 1], and a signed 32-bit `seed`. Switchyard extensions `top_k`, `min_p`, `rng` and `repetition_penalty` use the [CLI ranges and profiles](cli.md#sampling). Direct chat defaults to temperature 0.7, top-p 0.8 and top-k 20. Thinking uses 0.6, 0.95 and 20. Raw completion defaults to greedy.
 - Accept `stop` as one nonempty string or a list of up to four. Withhold possible stop prefixes across token boundaries so the matched sequence never appears in the output.
 - Accept `n: 1` and `store: false`. Treat null optional settings as omitted. Reject unsupported generation controls explicitly. Responses API, Anthropic Messages, multimodal input, and persistent conversation storage are separate extensions.
 

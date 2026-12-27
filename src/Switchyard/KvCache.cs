@@ -42,6 +42,31 @@ internal sealed class KvCache
     // [head, position, channel] keeps successive tokens of a head contiguous.
     public int HeadOffset(int head) => head * headStride;
 
+    // Head-major caches may have different position capacities. Copy the
+    // stored representation directly, without rounding half values again.
+    public void CopyPrefixTo(KvCache target, int count)
+    {
+        if (target.width != width || target.headWidth != headWidth || (target.keys == null) != (keys == null)
+            || count < 0 || count > Math.Min(headStride, target.headStride) / headWidth)
+            throw new ArgumentException("Incompatible KV prefix.");
+        var size = count * headWidth;
+        for (var head = 0; head < width / headWidth; head++)
+        {
+            var src = HeadOffset(head);
+            var dst = target.HeadOffset(head);
+            if (keys != null)
+            {
+                keys.AsSpan(src, size).CopyTo(target.keys.AsSpan(dst, size));
+                values.AsSpan(src, size).CopyTo(target.values.AsSpan(dst, size));
+            }
+            else
+            {
+                halfKeys.AsSpan(src, size).CopyTo(target.halfKeys.AsSpan(dst, size));
+                halfValues.AsSpan(src, size).CopyTo(target.halfValues.AsSpan(dst, size));
+            }
+        }
+    }
+
     public void Commit(int position, ReadOnlySpan<float> key, ReadOnlySpan<float> value)
     {
         if ((uint)position >= headStride / headWidth || key.Length != width || value.Length != width)

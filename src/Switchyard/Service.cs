@@ -12,20 +12,25 @@ namespace Switchyard;
 
 internal static class Service
 {
-    public static async Task Run(DenseModel model, string id, int port, bool monitor)
+    public static async Task Run(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0)
     {
+        if (promptCacheTokens > 0)
+        {
+            var capacity = Math.Min(promptCacheTokens, model.ContextLength);
+            Console.Error.WriteLine($"Prompt cache · {capacity} tokens · up to {checked(model.KvBytesPerToken * capacity) / 1048576.0:F2} MiB additional KV");
+        }
         // Exercise the loaded weights before publishing the endpoint.
         var warmup = model.CreateSession("a", 1);
         warmup.Prefill(default);
         warmup.Decode(default);
 
-        await using var app = Create(model, id, port, monitor);
+        await using var app = Create(model, id, port, monitor, promptCacheTokens);
         await app.StartAsync();
         Console.Error.WriteLine($"Serving {id} at {app.Urls.Single()}");
         await app.WaitForShutdownAsync();
     }
 
-    public static WebApplication Create(DenseModel model, string id, int port, bool monitor)
+    public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
@@ -37,6 +42,7 @@ internal static class Service
             server.Listen(IPAddress.Loopback, port);
             server.Limits.MaxRequestBodySize = 64 * 1024;
         });
+        var cache = model.CreatePromptCache(promptCacheTokens);
         var activity = new ActivitySnapshot(id, model.ContextLength);
         if (monitor)
             builder.Services.AddHostedService(_ => activity);
@@ -63,7 +69,7 @@ internal static class Service
                 try
                 {
                     var session = request.Prepare(id, model, cancellation);
-                    await Complete(http.Response, id, session, request, activity, cancellation);
+                    await Complete(http.Response, id, session, request, activity, cache, cancellation);
                 }
                 finally
                 {
@@ -107,7 +113,7 @@ internal static class Service
     }
 
     private static async Task Complete(HttpResponse response, string model, DenseModel.Session session,
-        ChatRequest request, ActivitySnapshot activity, CancellationToken cancellation)
+        ChatRequest request, ActivitySnapshot activity, DenseModel.PromptCache? cache, CancellationToken cancellation)
     {
         var id = $"chatcmpl-{Guid.NewGuid():N}";
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -132,11 +138,11 @@ internal static class Service
         }
 
         activity.Prefill(session.PromptTokens);
-        session.Prefill(cancellation);
+        session.Prefill(cancellation, request.CachePrompt == false ? null : cache, request.PromptCacheKey);
         while (session.FinishReason == null)
         {
             var (_, text) = session.Decode(cancellation);
-            activity.Decoded(session.CompletionTokens);
+            activity.Decoded(session.CompletionTokens, session.CachedTokens);
             if (!stream)
                 content!.Append(text);
             else if (text.Length != 0)
@@ -149,6 +155,8 @@ internal static class Service
             ["completion_tokens"] = session.CompletionTokens,
             ["total_tokens"] = session.PromptTokens + session.CompletionTokens
         };
+        if (cache != null)
+            usage["prompt_tokens_details"] = new { cached_tokens = session.CachedTokens };
         if (session.Turn is { } turn)
             usage["completion_tokens_details"] = new { reasoning_tokens = turn.ThinkingTokens };
         if (!stream)

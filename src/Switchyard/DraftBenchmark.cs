@@ -2,8 +2,7 @@ using System.Diagnostics;
 
 namespace Switchyard;
 
-// A correctness reference for greedy speculation. The target still scores one
-// position at a time, so this measures agreement and cost, not acceleration.
+// Compare every speculative run with the same target decoding greedily.
 internal static class DraftBenchmark
 {
     internal sealed record Result(int[] Tokens, int Rounds, int Proposed, int Accepted, double DraftMs, double VerifyMs);
@@ -21,7 +20,7 @@ internal static class DraftBenchmark
             if (target.Tokenizer.IsEnd(id) != draft.Tokenizer.IsEnd(id))
                 throw new ArgumentException("Target and draft must agree on end tokens.");
 
-        Console.WriteLine($"Draft         {Path.GetFileName(path)} · up to {options.DraftTokens} tokens · serial verification");
+        Console.WriteLine($"Draft         {Path.GetFileName(path)} · up to {options.DraftTokens} tokens · verification batch up to {Math.Min(8, target.Cpu.BatchSize)}");
         for (var run = 0; run <= options.Runs; run++)
         {
             var timer = Stopwatch.StartNew();
@@ -69,16 +68,7 @@ internal static class DraftBenchmark
             drafting.Stop();
 
             verifying.Start();
-            var matched = 0;
-            while (target.FinishReason == null)
-            {
-                var token = target.Decode(cancellation).Id;
-                tokens.Add(token);
-                // At full acceptance this iteration commits the bonus token.
-                if (matched == count || token != proposals[matched])
-                    break;
-                matched++;
-            }
+            var matched = target.Verify(proposals.AsSpan(0, count), tokens, cancellation);
             verifying.Stop();
             accepted += matched;
             if (target.FinishReason == null)
@@ -95,7 +85,7 @@ internal static class DraftBenchmark
 
 internal sealed partial class DenseModel
 {
-    // Only the draft writes tentative KV. Attention can read through the
+    // Both cursors write tentative KV. Attention can read through the
     // current position, so overwriting from a rejected position rolls it back.
     internal sealed class DraftCursor
     {
@@ -112,8 +102,8 @@ internal sealed partial class DenseModel
             this.model = model;
             state = new State(model, prompt.Count + limit - 1);
             sampler = new Sampler(Sampling.Greedy, model.Tokenizer.Count, prompt);
-            for (; position < prompt.Count - 1; position++)
-                model.Forward(state, prompt[position], position, cancellation);
+            position = prompt.Count - 1;
+            state.Prefill(prompt, 0, position, cancellation);
             pending = prompt[^1];
         }
 

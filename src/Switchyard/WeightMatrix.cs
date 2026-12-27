@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace Switchyard;
 
@@ -89,6 +90,21 @@ internal sealed class WeightMatrix
             for (var i = 0; i < Block; i++)
                 output[j + i] = scale * unchecked((sbyte)data[p + 2 + i]);
         }
+    }
+
+    internal void MultiplyFour(int first, ReadOnlySpan<CpuKernels.Quartet> inputs,
+        Span<float> a, Span<float> b, Span<float> c, Span<float> d)
+    {
+        if (blocks == null || inputs.Length != Columns / Block || first % RowGroup != 0 ||
+            a.Length % RowGroup != 0 || a.Length != b.Length || a.Length != c.Length || a.Length != d.Length)
+            throw new ArgumentException("Invalid four-way projection.");
+        var data = blocks.AsSpan(first * Stride, a.Length * Stride);
+        if (RowGroup == NeonRows && Dp.IsSupported)
+            CpuKernels.FourNeon(data, inputs, a, b, c, d);
+        else if (RowGroup == 1 && Avx2.IsSupported)
+            CpuKernels.FourAvx(data, inputs, a, b, c, d);
+        else
+            throw new NotSupportedException("Unsupported batched weight layout.");
     }
 
     public void MultiplyRows(CpuKernel kernel, int first, Span<float> result, ReadOnlySpan<float> input,

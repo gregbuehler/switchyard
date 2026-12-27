@@ -17,6 +17,10 @@ internal sealed class CpuMatVec
     private float[] input = [];
     private int count;
     private int chunks;
+    private CpuMatVec[]? batch;
+    private int batchCount;
+    private bool quantized;
+    private CpuKernels.Quartet[] packed = [];
 
     public CpuMatVec(CpuOptions options, int maxWidth, CpuWorkers team)
     {
@@ -43,6 +47,12 @@ internal sealed class CpuMatVec
 
     public void Project(float[] values, params ReadOnlySpan<Projection> projections)
     {
+        Prepare(values, projections);
+        Dispatch();
+    }
+
+    internal void Prepare(float[] values, params ReadOnlySpan<Projection> projections)
+    {
         if (projections.Length is < 1 or > 3)
             throw new ArgumentException("Expected one to three projections.");
         var quantize = false;
@@ -60,11 +70,69 @@ internal sealed class CpuMatVec
                 throw new ArgumentException("Input exceeds the activation workspace.");
             Quantize(values);
         }
+        quantized = quantize;
         projections.CopyTo(group);
         input = values;
         count = projections.Length;
         // Avoid parallel dispatch for small matrices.
         chunks = rows * values.Length >= 32768L * team.Count ? team.Count : 1;
+    }
+
+    // All positions in a transformer layer have the same projection shapes.
+    // Dispatch once for the entire group and walk each weight tile across tokens.
+    internal static void ProjectBatch(CpuMatVec[] inputs, int length)
+    {
+        if (length <= 0 || length > inputs.Length)
+            throw new ArgumentOutOfRangeException(nameof(length));
+        var first = inputs[0];
+        for (var t = 1; t < length; t++)
+        {
+            var lane = inputs[t];
+            if (lane.count != first.count || lane.options != first.options)
+                throw new ArgumentException("Incompatible projection groups.");
+            for (var i = 0; i < first.count; i++)
+                if (lane.group[i].Matrix != first.group[i].Matrix)
+                    throw new ArgumentException("Incompatible batch weights.");
+        }
+        if (first.quantized &&
+            (first.options.Kernel == CpuKernel.Avx2 || first.options.InterleaveRows))
+        {
+            var blocks = first.input.Length / WeightMatrix.Block;
+            var required = length / 4 * blocks;
+            if (first.packed.Length < required)
+                first.packed = new CpuKernels.Quartet[required];
+            // Pack four adjacent positions together once for all projections.
+            // The corresponding scales fit in a single SIMD register.
+            for (var t = 0; t + 4 <= length; t += 4)
+            {
+                var a = inputs[t];
+                var b = inputs[t + 1];
+                var c = inputs[t + 2];
+                var d = inputs[t + 3];
+                for (var j = 0; j < blocks; j++)
+                    first.packed[t / 4 * blocks + j] = new CpuKernels.Quartet(
+                        a.Block(j), b.Block(j), c.Block(j), d.Block(j),
+                        Vector128.Create(a.scales[j], b.scales[j], c.scales[j], d.scales[j]));
+            }
+        }
+        first.batch = inputs;
+        first.batchCount = length;
+        try
+        {
+            first.Dispatch();
+        }
+        finally
+        {
+            first.batch = null;
+        }
+    }
+
+    private CpuKernels.Activation Block(int index) =>
+        new(Vector128.LoadUnsafe(ref codes[index * WeightMatrix.Block]),
+            Vector128.LoadUnsafe(ref codes[index * WeightMatrix.Block + 16]));
+
+    private void Dispatch()
+    {
         if (chunks == 1)
             Process(0);
         else
@@ -80,8 +148,35 @@ internal sealed class CpuMatVec
             var first = (int)((long)groups * index / chunks) * matrix.RowGroup;
             var end = (int)((long)groups * (index + 1) / chunks) * matrix.RowGroup;
             var length = options.Quantize && matrix.Packed ? matrix.Columns : 0;
-            matrix.MultiplyRows(options.Kernel, first, output.Span[first..end], input,
-                codes.AsSpan(0, length), scales.AsSpan(0, length / WeightMatrix.Block));
+            if (batch == null)
+            {
+                matrix.MultiplyRows(options.Kernel, first, output.Span[first..end], input,
+                    codes.AsSpan(0, length), scales.AsSpan(0, length / WeightMatrix.Block));
+                continue;
+            }
+            var stride = matrix.Packed ? matrix.Stride : matrix.Stride * sizeof(float);
+            var tile = Math.Max(1, 32768 / stride / matrix.RowGroup) * matrix.RowGroup;
+            for (var start = first; start < end; start += tile)
+            {
+                var stop = Math.Min(end, start + tile);
+                var t = 0;
+                if (length != 0 && packed.Length > 0 && (matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2))
+                {
+                    var blocks = length / WeightMatrix.Block;
+                    for (; t + 4 <= batchCount; t += 4)
+                        matrix.MultiplyFour(start, packed.AsSpan(t / 4 * blocks, blocks),
+                            batch[t].group[i].Output.Span[start..stop],
+                            batch[t + 1].group[i].Output.Span[start..stop],
+                            batch[t + 2].group[i].Output.Span[start..stop],
+                            batch[t + 3].group[i].Output.Span[start..stop]);
+                }
+                for (; t < batchCount; t++)
+                {
+                    var lane = batch[t];
+                    matrix.MultiplyRows(options.Kernel, start, lane.group[i].Output.Span[start..stop], lane.input,
+                        lane.codes.AsSpan(0, length), lane.scales.AsSpan(0, length / WeightMatrix.Block));
+                }
+            }
         }
     }
 

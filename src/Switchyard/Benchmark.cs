@@ -23,6 +23,11 @@ internal static class Benchmark
         var bytes = config.WeightBytes(file, plan, options.Cpu);
         var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.HalfCache);
         Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
+        if (options.PromptCacheTokens is > 0)
+        {
+            var capacity = Math.Min(options.PromptCacheTokens.Value, config.Context);
+            Console.WriteLine($"Prompt cache  {capacity} tokens · up to {checked(capacity * cache) / 1048576.0:F2} MiB additional KV");
+        }
         if (options.Command == "plan")
             return;
 
@@ -47,6 +52,9 @@ internal static class Benchmark
         }
 
         var runs = options.Runs;
+        var promptCache = model.CreatePromptCache(options.PromptCacheTokens ?? 0);
+        var prefillTimes = new double[runs];
+        int cached = 0, fresh = 0;
         var times = new double[runs];
         var firstTimes = new double[runs];
         var speeds = new double[runs];
@@ -57,7 +65,9 @@ internal static class Benchmark
             var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
             clock.Restart();
             var session = model.CreateSession(prompt, options.Limit, sampling: sampling);
-            session.Prefill(default);
+            var start = clock.Elapsed;
+            session.Prefill(default, promptCache);
+            var prefill = clock.Elapsed - start;
             var first = session.Decode(default);
             var firstTime = clock.Elapsed;
             session.Profile = profile;
@@ -86,6 +96,9 @@ internal static class Benchmark
                 continue;
             }
 
+            prefillTimes[i] = prefill.TotalMilliseconds;
+            cached = session.CachedTokens;
+            fresh = session.PromptTokens - cached;
             times[i] = total.TotalMilliseconds;
             firstTimes[i] = firstTime.TotalMilliseconds;
             var interval = (total - firstTime).TotalSeconds;
@@ -93,11 +106,15 @@ internal static class Benchmark
             Console.WriteLine($"Run {i + 1}         {Format(firstTimes[i], speeds[i], times[i])}");
             profile?.Print(i + 1);
         }
+        Array.Sort(prefillTimes);
         Array.Sort(times);
         Array.Sort(firstTimes);
         Array.Sort(speeds);
         static double Median(double[] sorted) => (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
         Console.WriteLine($"Median        {Format(Median(firstTimes), Median(speeds), Median(times))}");
+        var ms = Median(prefillTimes);
+        var rate = fresh == 0 || ms <= 0 ? "" : $" · {fresh * 1000 / ms:F1} tok/s";
+        Console.WriteLine($"Prefill       {ms:F1} ms · {fresh} evaluated · {cached} cached{rate}");
         if (gaps.Count > 0)
         {
             gaps.Sort();

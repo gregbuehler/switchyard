@@ -24,9 +24,9 @@ internal sealed class RemoteClient(Uri root) : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    public async Task<(int Tokens, int? Thinking, string Reason)> Complete(string model,
+    public async Task<(int Tokens, int? Thinking, int? Cached, string Reason)> Complete(string model,
         IReadOnlyList<ChatMessage> messages, int? limit, SamplingOptions sampling, Reasoning reasoning,
-        Action<string> write, CancellationToken cancellation)
+        Action<string> write, CancellationToken cancellation, string? cacheKey = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
         {
@@ -40,6 +40,8 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                 min_p = sampling.MinP,
                 repetition_penalty = sampling.RepetitionPenalty == 1 ? (double?)null : sampling.RepetitionPenalty,
                 seed = sampling.Seed,
+                rng = sampling.Rng,
+                prompt_cache_key = cacheKey,
                 enable_thinking = reasoning.Enabled,
                 reasoning_effort = reasoning.Effort,
                 max_completion_tokens = limit,
@@ -56,6 +58,7 @@ internal sealed class RemoteClient(Uri root) : IDisposable
 
         using var stream = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation));
         int? tokens = null;
+        int? cached = null;
         int? reasoningCount = null;
         string? finishReason = null;
         while (await stream.ReadLineAsync(cancellation) is { } line)
@@ -67,7 +70,7 @@ internal sealed class RemoteClient(Uri root) : IDisposable
             {
                 if (finishReason == null || tokens == null)
                     break;
-                return (tokens.Value, reasoningCount, finishReason);
+                return (tokens.Value, reasoningCount, cached, finishReason);
             }
             using var document = JsonDocument.Parse(data);
             var chunk = document.RootElement;
@@ -79,6 +82,9 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                 usage.TryGetProperty("completion_tokens", out var count) && count.ValueKind == JsonValueKind.Number)
             {
                 tokens = count.GetInt32();
+                if (usage.TryGetProperty("prompt_tokens_details", out var prompt) && prompt.ValueKind == JsonValueKind.Object &&
+                    prompt.TryGetProperty("cached_tokens", out var hits) && hits.ValueKind == JsonValueKind.Number)
+                    cached = hits.GetInt32();
                 if (usage.TryGetProperty("completion_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object &&
                     details.TryGetProperty("reasoning_tokens", out var value) && value.ValueKind == JsonValueKind.Number)
                     reasoningCount = value.GetInt32();
@@ -131,7 +137,7 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     Console.WriteLine($"Switchyard   {root}   {status.Phase}");
                     Console.WriteLine($"{status.Model}   CPU · {status.ContextLength} token context");
                     Console.WriteLine($"CPU  {cpu}%     RAM  {status.ResidentBytes / 1048576.0:F1} MiB");
-                    Console.WriteLine($"{label}   {status.PromptTokens} prompt · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
+                    Console.WriteLine($"{label}   {status.PromptTokens} prompt ({status.CachedTokens} cached) · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
                 }
                 if (!live)
                     return;

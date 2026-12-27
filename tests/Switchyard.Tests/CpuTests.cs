@@ -178,6 +178,29 @@ public class CpuTests
         Assert.Equal(expected[..8], sibling);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchedProjectionsMatchIndividualPositionsAcrossTilesAndTails(bool quantize)
+    {
+        const int width = 288, rows = 1032;
+        var options = new CpuOptions(quantize: quantize);
+        var matrix = new WeightMatrix(width, rows, Blocks(width, rows), options.InterleaveRows);
+        var odd = new WeightMatrix(width, 23, Blocks(width, 23), options.InterleaveRows);
+        var weights = new[] { matrix, odd, new WeightMatrix(width, 8, Blocks(width, 8), options.InterleaveRows) };
+        using var workers = new CpuWorkers(options.Threads);
+        var inputs = Enumerable.Range(0, 11).Select(t =>
+            Enumerable.Range(0, width).Select(i => MathF.Cos(i + t)).ToArray()).ToArray();
+        var lanes = inputs.Select(_ => new CpuMatVec(options, width, workers)).ToArray();
+        var results = inputs.Select(_ => weights.Select(w => new float[w.Rows]).ToArray()).ToArray();
+        for (var t = 0; t < inputs.Length; t++)
+            lanes[t].Prepare(inputs[t], weights.Select((w, i) => new CpuMatVec.Projection(w, results[t][i])).ToArray());
+        CpuMatVec.ProjectBatch(lanes, lanes.Length);
+        for (var t = 0; t < inputs.Length; t++)
+            for (var i = 0; i < weights.Length; i++)
+                Assert.Equal(Product(weights[i], inputs[t], options), results[t][i]);
+    }
+
     private static byte[] Blocks(int width, int rows)
     {
         var data = new byte[width / 32 * 34 * rows];

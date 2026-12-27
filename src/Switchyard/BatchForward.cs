@@ -1,0 +1,142 @@
+namespace Switchyard;
+
+internal sealed partial class DenseModel
+{
+    // A batch contains consecutive positions of one sequence. Only token-local
+    // activations scale with the batch size. KV and attention scratch are shared.
+    private sealed partial class State
+    {
+        private Lane[] lanes = [];
+        private CpuMatVec[] products = [];
+        private int batchLength, batchStart, layerIndex;
+        private Action<int>? runStage;
+        private Stage stage;
+        private enum Stage { QueryKeyValue, Commit, Attention, GateUp, Down }
+
+        public void Prefill(IReadOnlyList<int> ids, int start, int end, CancellationToken cancellation)
+        {
+            var size = owner.loop == null ? owner.Cpu.BatchSize : 1;
+            Span<int> block = stackalloc int[size];
+            while (start < end)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var n = Math.Min(size, end - start);
+                if (n == 1)
+                    owner.Forward(this, ids[start], start, cancellation);
+                else
+                {
+                    for (var t = 0; t < n; t++)
+                        block[t] = ids[start + t];
+                    ForwardBlock(block[..n], start, cancellation);
+                    if (start + n == end)
+                        lanes[n - 1].X.CopyTo(X, 0);
+                }
+                start += n;
+            }
+        }
+
+        private float[][] verificationLogits = [];
+
+        public float[][] ScoreBlock(ReadOnlySpan<int> inputs, int start, CancellationToken cancellation)
+        {
+            ForwardBlock(inputs, start, cancellation);
+            if (verificationLogits.Length < inputs.Length)
+                Array.Resize(ref verificationLogits, inputs.Length);
+            for (var t = 0; t < inputs.Length; t++)
+            {
+                var scores = verificationLogits[t] ??= new float[Logits.Length];
+                products[t].Prepare(lanes[t].X, new CpuMatVec.Projection(owner.output, scores));
+            }
+            CpuMatVec.ProjectBatch(products, inputs.Length);
+            return verificationLogits;
+        }
+
+        private void ForwardBlock(ReadOnlySpan<int> tokens, int start, CancellationToken cancellation)
+        {
+            batchStart = start;
+            batchLength = tokens.Length;
+            if (lanes.Length < batchLength)
+            {
+                var old = lanes.Length;
+                Array.Resize(ref lanes, batchLength);
+                Array.Resize(ref products, batchLength);
+                for (var i = old; i < batchLength; i++)
+                {
+                    lanes[i] = new Lane(owner);
+                    products[i] = lanes[i].MatVec;
+                }
+            }
+            for (var t = 0; t < batchLength; t++)
+                owner.Embed(lanes[t], tokens[t], start + t);
+
+            for (layerIndex = 0; layerIndex < owner.layers.Length; layerIndex++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                Run(Stage.QueryKeyValue);
+                // Every earlier key/value must be available before attention.
+                // Each query still sees only the causal prefix and its own FP32 K/V.
+                Run(Stage.Commit);
+                Run(Stage.Attention);
+                Run(Stage.GateUp);
+                Run(Stage.Down);
+            }
+            for (var t = 0; t < batchLength; t++)
+            {
+                AddResidual(lanes[t].X, lanes[t].Projected);
+                owner.Normalize(lanes[t].X, owner.outputNorm, lanes[t].X);
+            }
+        }
+
+        private void Run(Stage next)
+        {
+            stage = next;
+            chunks = Math.Min(Math.Min(jobs, owner.workers.Count), batchLength);
+            if (chunks == 1)
+                ProcessStage(0);
+            else
+                owner.workers.Run(runStage ??= ProcessStage);
+            if (next != Stage.Commit)
+                CpuMatVec.ProjectBatch(products, batchLength);
+        }
+
+        private void ProcessStage(int index)
+        {
+            if (index >= chunks)
+                return;
+            var layer = owner.layers[layerIndex];
+            var cache = Cache[layerIndex];
+            for (var t = index; t < batchLength; t += chunks)
+            {
+                var x = lanes[t];
+                var pos = batchStart + t;
+                switch (stage)
+                {
+                    case Stage.QueryKeyValue:
+                        if (layerIndex > 0)
+                            AddResidual(x.X, x.Projected);
+                        owner.Normalize(x.X, layer.AttentionNorm, x.Normalized);
+                        x.MatVec.Prepare(x.Normalized, new(layer.Query, x.Query),
+                            new(layer.Key, x.Key), new(layer.Value, x.Value));
+                        break;
+                    case Stage.Commit:
+                        owner.TransformHeads(x, layer);
+                        cache.Commit(pos, x.Key, x.Value);
+                        break;
+                    case Stage.Attention:
+                        AttendHeads(x, cache, pos, index, 0, jobs);
+                        x.MatVec.Prepare(x.Attention, new CpuMatVec.Projection(layer.AttentionOutput, x.Projected));
+                        break;
+                    case Stage.GateUp:
+                        AddResidual(x.X, x.Projected);
+                        owner.Normalize(x.X, layer.FeedForwardNorm, x.Normalized);
+                        x.MatVec.Prepare(x.Normalized, new(layer.Gate, x.Gate), new(layer.Up, x.Up));
+                        break;
+                    case Stage.Down:
+                        Activate(x);
+                        x.MatVec.Prepare(x.Gate, new CpuMatVec.Projection(layer.Down, x.Projected));
+                        break;
+                }
+            }
+        }
+    }
+}

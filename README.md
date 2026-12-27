@@ -96,11 +96,22 @@ switchyard bench --loop-layers 2-3 --iterations 2
 switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 ```
 
-`plan` reads metadata and estimates weight storage and KV bytes per position. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. Skipping and looping can change the text. They are available only in `plan` and `bench`.
+`plan` reads metadata and estimates weight storage and KV bytes per position. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median prefill time, first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. Skipping and looping can change the text. They are available only in `plan` and `bench`.
 
 Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads, and keeps Q8_0 matrices packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
 
 KV history defaults to FP32. `--kv-cache f16` halves history storage and can change the output. The [sustained decode measurements](docs/sustained-decode.md) compare both modes. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit.
+
+### Prompt caching
+
+Switchyard processes up to 32 prompt tokens together. Local interactive `run --chat` also reuses the matching token prefix from the previous prompt. Use `--stats` to see the hit count and `/clear` to discard local history and cached state.
+
+```sh
+switchyard plan Qwen3-0.6B-Q8_0 --prompt-cache 1024
+switchyard serve Qwen3-0.6B-Q8_0 --model-id qwen --prompt-cache 1024 --monitor
+```
+
+Server caching is opt-in. Use it on a trusted host. One in-memory entry holds up to the specified number of prompt tokens. Each request still supplies its full history. See [cache controls and usage](docs/http-api.md#prompt-caching) and [measurements against llama.cpp](docs/prefill.md).
 
 ### Qwen3 thinking and answer quality
 
@@ -122,7 +133,7 @@ Chat and task runs use [Qwen3 sampling defaults](docs/cli.md#sampling) and a sha
 
 ### Experimental draft benchmark
 
-With two GGUFs sharing the same token IDs, measure how many draft tokens the greedy target accepts. The [serial verifier](docs/inference-options.md#multi-token-prediction-and-external-drafts) checks every emitted ID against a target-only run. This experiment does extra CPU work and stays out of serving.
+With two GGUFs sharing the same token IDs, measure how many draft tokens the greedy target accepts. The [batched verifier](docs/inference-options.md#multi-token-prediction-and-external-drafts) checks every emitted ID against a target-only run. This experiment does extra CPU work and stays out of serving.
 
 ```sh
 switchyard bench Qwen3-1.7B-Q8_0 --draft-model Qwen3-0.6B-Q8_0 --draft-tokens 2 --max-tokens 64 --activations q8

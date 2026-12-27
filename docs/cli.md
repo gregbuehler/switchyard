@@ -26,7 +26,21 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 
 ## Qwen3 chat
 
-`run --chat` uses the [Qwen3 template](../src/Switchyard/QwenTurn.cs) directly or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Every turn processes the full history again. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
+`run --chat` uses the [Qwen3 template](../src/Switchyard/QwenTurn.cs) directly or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Each turn supplies the complete history. The engine can reuse an identical token prefix. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
+
+## Prompt caching
+
+Local interactive chat keeps one prompt prefix in RAM. The default limit is the smallest of 512 tokens, the model context and the number of KV positions that fit in 128 MiB. `--prompt-cache N` overrides this limit in tokens. Set it to zero to disable reuse. A one-shot command cannot reuse state across processes. Only prompt tokens enter the cache, so the next turn still evaluates the previous answer where it appears in the new history.
+
+Servers and raw benchmarks default to zero. Configure [service caching](http-api.md#prompt-caching) on the host. Remote interactive chat sends a fresh `prompt_cache_key` for each conversation. `/clear` drops the local snapshot or rotates the remote key. It cannot erase server memory. Use `--stats` or `top` to see how many prompt tokens were reused.
+
+```sh
+switchyard bench --batch-size 1 --activations q8
+switchyard bench --batch-size 32 --activations q8
+switchyard bench --prompt-cache 512 --activations q8
+```
+
+In the final command the warm-up populates the cache. The prefill timer includes restoring and saving prefixes and excludes tokenization and the output projection. Throughput counts newly evaluated positions and is omitted for a complete hit. Task and draft benchmarks reject this option. See the [comparison and reproduction steps](prefill.md).
 
 ## Effort
 
@@ -58,6 +72,7 @@ The [sampler](../src/Switchyard/Sampler.cs) belongs to a single session. Local a
 | `--min-p` | 0 | 0 | 0 | Retain probabilities at least this fraction of the largest, from 0 through 1. |
 | `--top-p` | 1 | 0.8 | 0.95 | Retain the smallest descending prefix covering this probability mass, greater than 0 and at most 1. |
 | `--repeat-penalty` | 1 | 1 | 1 | Positive multiplier. Above 1 discourages previously seen token IDs. |
+| `--rng` | `dotnet` | `dotnet` | `dotnet` | Use `mt19937` for seeded comparisons with the reference llama.cpp CPU sampler. |
 | `--seed` | random | random | random | Signed 32-bit integer, reset per request. Task benchmarks default to 42 per attempt. |
 
 For raw prompts an active probability filter without an explicit temperature selects temperature 1. Repetition applies once per distinct ID across the rendered prompt and generated sequence. Positive logits divide by the penalty and negative logits multiply by it. The sampler then applies top-k, temperature scaling, min-p and top-p in that order. A seed repeats the random draws on the same runtime. Different kernels or weight formats can still change the text.
@@ -66,7 +81,7 @@ For raw prompts an active probability filter without an explicit temperature sel
 
 `bench --tasks cases.json` alternates direct and unrestricted thinking baselines. Use `--effort LEVEL` to benchmark a single policy. Supply a JSON array of `{"prompt":"...","expected":"..."}` for case-sensitive exact comparison after trimming outer whitespace. For regex tasks replace `expected` with nonempty `matches` and `rejects` string arrays. Only the prompt reaches the model. The answer must be a bare .NET pattern of at most 256 characters. Each test uses `Regex.IsMatch` with non-backtracking execution and a 100 ms timeout. Invalid or unsupported patterns fail. See the [examples](../tests/qwen-tasks.json).
 
-`--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [serial draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs`, a positional prompt and `--profile`.
+`--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [batched draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs`, a positional prompt and `--profile`.
 
 ## CPU options
 
@@ -78,6 +93,8 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
 | `--weights packed` | Packed | Keep Q8_0 matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
+| `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
+| `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum retained prefix in tokens. `plan` estimates the additional KV storage for one snapshot. |
 | `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
