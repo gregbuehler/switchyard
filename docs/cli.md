@@ -24,6 +24,19 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 - **Grow the library.** Add aliases for existing files without copying weights. Later, support explicit `search` and `pull` from Hugging Face with quantization selection, resumable downloads, and digest verification. Keep downloads opt-in.
 - **Plan a run.** As placement support develops, use `hardware` to list available devices and `plan` to preview a model's memory requirements before loading it. Use `bench` to measure a plan and `tune` to compare alternatives under the [benchmark protocol](plan.md#benchmark-protocol).
 
+## CPU options
+
+Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the host's settings. `plan`, `bench`, interactive `/info` and the load log show the resolved settings.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `--threads N` | Up to 4 | Limit the workers for each matrix product to 1 through the logical processor count visible to .NET. Small matrices use fewer workers. |
+| `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
+| `--weights packed` | Packed | Keep Q8_0 matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
+| `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
+
+For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
+
 ## Inference controls
 
 Today `plan` and `bench` accept layer skipping and damped repetition on dense Qwen3 and Llama. [`bench` defaults to Qwen3-0.6B Q8_0](../README.md#benchmark-qwen3-06b) when the model name is omitted. The expert-count and speculative flags below are proposals.

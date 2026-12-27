@@ -48,7 +48,7 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 Use two small fixtures to isolate packed kernels and routing before loading a large model.
 
-- **Packed weights.** Extend [GGUF loading](../src/Switchyard/Gguf.cs) to expose typed tensor slices. Compare `Q8_0` and `Q4_K` matrix products against a scalar unpack-and-multiply reference using known blocks, nonzero offsets, and multiple rows. Cover malformed shapes and truncated data. Run Qwen3-0.6B with packed weights.
+- **Packed weights.** The [GGUF loader](../src/Switchyard/Gguf.cs) and [matrix kernels](../src/Switchyard/CpuKernels.cs) support packed Q8_0. [Tests](../tests/Switchyard.Tests/CpuTests.cs) check signed values, row boundaries, tails and optional input quantization. Extend the same reference checks to Q4_K, including nonzero offsets and malformed or truncated tensors.
 - **Routing.** Use a tiny deterministic MoE fixture with hand-checkable scores and expert outputs. Cover expert ordering, ties, normalized weights, repeated selections across prompt tokens, and a forced split between two CPU partitions. Compare serial, grouped prefill, and split results. Include a case with a non-contiguous set of expert IDs.
 
 Then run the pinned Coder GGUF on a host with enough RAM for its packed weights and runtime state. Check its tensor inventory against the [memory estimate](design.md#worked-example). Capture a CPU baseline and [replay routing traces](moe-survey.md#first-measurements) under several memory budgets. The external llama.cpp baseline can run as soon as the artifact is available.
@@ -118,7 +118,7 @@ Compare implementations at identical token prefixes. Feed the same next token in
 
 ## Benchmark protocol
 
-For the current [dense CPU baseline](qwen3-cpu.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs, using the same CPU kernels for the original, skipped, and repeated layer schedules. The longer workloads below target the later MoE implementation.
+For the [dense CPU comparison](cpu-comparison.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs. The [original layer experiments](qwen3-cpu.md) used the older expanded FP32 runner. The longer workloads below target the later MoE implementation.
 
 Use one active sequence, the same GGUF, matching prompt token IDs, and the same context and VRAM budget. Compare CPU-only, both static splits, and a tuned [llama.cpp hybrid run](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md). Add adaptive placement only after measuring reuse on a separate calibration workload.
 

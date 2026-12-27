@@ -1,5 +1,7 @@
 # Qwen3-0.6B CPU baseline
 
+This historical layer comparison used the expanded FP32 runner at [f7d7df0](https://github.com/gregbuehler/switchyard/commit/f7d7df04da5ebe971ec121af7056b7c52070e6ed). See the [packed CPU comparison](cpu-comparison.md) for the current kernels and llama.cpp measurements.
+
 The original 28-layer schedule decoded **5.35 tokens/s**. Skipping layer 2 produced a repetitive continuation and no change in median decode rate. Skipping layer 13 was fastest on this prompt, but changed the continuation. Both loops cost extra time. A single prompt cannot establish task quality or a preferred layer schedule.
 
 ## Setup

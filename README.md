@@ -73,7 +73,7 @@ switchyard top --remote my-server
 
 ## Benchmark Qwen3-0.6B
 
-`bench` defaults to the [Qwen3-0.6B Q8_0 fixture](docs/plan.md#reference-artifacts). Download the pinned model once. The file is about 610 MiB. The current CPU runner expands its weights to about 2.22 GiB of FP32 storage, plus tokenizer, scratch and KV memory.
+`bench` defaults to the [Qwen3-0.6B Q8_0 fixture](docs/plan.md#reference-artifacts). Download the pinned model once. The file is about 610 MiB. Packed weights occupy 604 MiB in memory, plus tokenizer, scratch and KV memory. Expanding weights to FP32 uses 2.22 GiB for weights alone.
 
 ```sh
 mkdir -p models
@@ -82,16 +82,21 @@ curl -fL https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2
 dotnet run --project src/Switchyard -c Release -- bench
 ```
 
-The [CPU baseline report](docs/qwen3-cpu.md) compares the full model with skipped and repeated layers. Use the [CLI shortcut](#run-locally) for subsequent runs.
+See the [CPU comparison with llama.cpp](docs/cpu-comparison.md) and the [earlier layer experiments](docs/qwen3-cpu.md). Use the [CLI shortcut](#run-locally) for subsequent runs.
 
 ```sh
 switchyard plan Qwen3-0.6B-Q8_0
+switchyard bench --threads 1
+switchyard bench --threads 4 --weights f32
+switchyard bench --threads 4 --activations q8
 switchyard bench --skip-layers 2
 switchyard bench --loop-layers 2-3 --iterations 2
 switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 ```
 
-`plan` reads metadata and estimates the FP32 weight and KV arrays. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. **Both experiments can change the text.** They are available only in `plan` and `bench`.
+`plan` reads metadata and estimates weight storage and KV bytes per position. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. Skipping and looping can change the text. They are available only in `plan` and `bench`.
+
+Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads, and keeps Q8_0 matrices packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
 
 ## Test
 
@@ -102,4 +107,4 @@ python3 tests/smoke.py
 
 The .NET tests use a tiny generated GGUF. When the downloaded fixtures are present they also check TinyStories continuations and Qwen3 tokenization, greedy tokens, and selected logits. The Python 3.9+ smoke test uses the standard library, the Release build, and TinyStories. It starts its own server on an ephemeral port and checks streaming, busy responses, cancellation, and recovery.
 
-The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 dense Llama (SentencePiece) and Qwen3 (byte-level BPE) models with F32 and Q8_0 tensors. Q8_0 expands to FP32 on load.
+The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 dense Llama (SentencePiece) and Qwen3 (byte-level BPE) models with F32 and Q8_0 tensors.
