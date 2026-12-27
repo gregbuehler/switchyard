@@ -1,19 +1,20 @@
 # Switchyard implementation plan
 
-The [design](design.md) targets a headless HTTP service and a Pi tool loop with a model larger than VRAM. The five stages below are proposed. The first two run on the MacBook. The first full MoE run uses the desktop.
+The first release delivers the [HTTP contract](http-api.md) on CPU, including function calling for capable models. Stages 1 and 2 establish that contract. Stages 3–5 extend the [runtime](design.md) to sparse models and accelerated execution. Each stage is proposed.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
 ## 1. Stream TinyStories through the service
 
-**First change.** Capture the current [smoke run](../README.md#apple-silicon-smoke-run) as a regression check. Extract a request-scoped session from `LlamaModel.Generate` with prompt ingestion, a single decode step, and cancellation. Keep the CLI syntax and completion text. Expose generated token IDs to tests and decode text incrementally.
+**First change.** Capture the current [smoke run](../README.md#cpu-smoke-run) as a regression check. Extract a request-scoped session from `LlamaModel.Generate` with prompt ingestion, a single decode step, and cancellation. Keep the CLI syntax and completion text. Expose generated token IDs to tests and decode text incrementally.
 
-**Second change.** Add a `serve` mode using ASP.NET Core. Load one model at startup, give it a stable ID, and route JSON and streaming requests through the same session path. A script should start the host, wait for readiness, and submit this proposed request with `stream` both false and true.
+**Second change.** Add a `serve` mode using ASP.NET Core. Load one model at startup, give it a stable ID, and route JSON and streaming requests through the same session path. A script should start the host, wait for the model ID in `GET /v1/models`, then send the following body to `POST /v1/chat/completions` with `stream` both false and true. The fixture passes through one user message as a raw prompt.
 
 ```json
 {
   "model": "stories15m",
   "messages": [{ "role": "user", "content": "Once upon a time" }],
+  "temperature": 0,
   "max_completion_tokens": 24,
   "stream": true
 }
@@ -25,22 +26,24 @@ The [design](design.md) targets a headless HTTP service and a Pi tool loop with 
 - EOS, output limit, context overflow, malformed requests, and a busy server produce the expected terminal events or errors. A truncated model fails before readiness.
 - After cancellation during either prefill or decode, the next request succeeds with clean state and the same result. Repeated requests reuse the loaded weights.
 
-## 2. Serve real chat on the MacBook
+## 2. Release general chat and model-dependent functions
 
-Implement the [Qwen3 dimensions and tokenizer](design.md#model-support) on CPU. Use the 0.6B model's template with `enable_thinking=false` for the initial chat tests. Compare against the reference with the same rendered prompt. Keep greedy mode for regression tests. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
+**Chat.** Implement the [Qwen3 dimensions and tokenizer](design.md#model-support) on CPU. Use Qwen3-0.6B with `enable_thinking=false` as the first chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history, whitespace, Unicode, and special tokens. Add sampling controls and stop handling to the shared generation path. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
 
-**Pass when** a two-turn conversation with system, user, and assistant history produces the expected prompt bytes and token IDs, including Unicode, whitespace, and special-token boundaries. The test script receives usage and finish reasons in both response modes. Pi with `--no-tools` can stream a complete response from the configured provider. [Pi command line](https://docs.earendil.com/pi/latest/cli)
+**Functions.** Implement tool definitions, assistant calls, and result history at the API boundary. Test each model adapter against its own template and recorded token fragments. Check split delimiters, multiline and typed arguments, malformed output, and unknown call IDs. Use a controlled generator to force error paths. Verify at least one real function-capable model end to end. The 0.6B model's template is a starting point for that check. [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)
+
+**Release checks.** Run the [acceptance tests](http-api.md#acceptance-tests) against the service. Verify discovery, two-turn chat, streaming and JSON, usage, validation, disconnects, and recovery. Exercise a client-owned lookup with a fresh result, plus an unsupported-tools request on a text-only model. Run Pi as an additional client alongside a script and the OpenAI SDK. Record which model, adapter, and client versions passed.
 
 ## 3. Prove sparse execution on CPU
 
-Two independent checks keep the desktop model out of the Mac iteration loop.
+Use two small fixtures to isolate packed kernels and routing before loading a large model.
 
 - **Packed weights.** Extend [GGUF loading](../src/Switchyard/Gguf.cs) to expose typed tensor slices. Compare `Q8_0` and `Q4_K` matrix products against a scalar unpack-and-multiply reference using known blocks, nonzero offsets, and multiple rows. Cover malformed shapes and truncated data. Run Qwen3-0.6B with packed weights.
 - **Routing.** Use a tiny deterministic MoE fixture with hand-checkable scores and expert outputs. Cover expert ordering, ties, normalized weights, repeated selections across prompt tokens, and a forced split between two CPU partitions. Compare serial, grouped prefill, and split results. Include a case with a non-contiguous set of expert IDs.
 
 Then run the pinned Coder GGUF on a host with enough RAM for its packed weights and runtime state. Check its tensor inventory against the [memory estimate](design.md#worked-example). Capture a CPU baseline and [replay routing traces](moe-survey.md#first-measurements) under several memory budgets. The external llama.cpp baseline can run as soon as the artifact is available.
 
-**Pass when** the desktop model produces reference-checked logits and expert selections for fixed prefixes without expanding the model to FP32. The Mac tests isolate routing and packing failures independently.
+**Pass when** the packed MoE model produces reference-checked logits and expert selections for fixed prefixes without expanding the model to FP32. Run the API checks again with its own chat and tool format.
 
 ## 4. Add CUDA on Windows and Linux
 
@@ -48,15 +51,26 @@ Run dense Qwen3-0.6B on CUDA first to isolate transfer, attention, KV, and packe
 
 Add Coder expert kernels and run a contiguous layer split, then a fixed per-expert split. Log the estimated and observed allocation per device. Check that the requested split actually executes work on both devices.
 
-**Pass when** both operating systems run the same CUDA path and pass the numerical checks. On the reference Windows desktop, serve Coder within measured available VRAM and record both placements under the same cap. Capture a trace of a mixed layer showing CPU work, GPU work, transfers, and synchronization.
+**Pass when** both operating systems run the same CUDA path and pass the numerical and API checks. Exercise partial residency with a model that exceeds usable device memory or with an explicit memory cap. Compare both placements under the same cap. Capture a trace of a mixed layer showing CPU work, GPU work, transfers, and synchronization.
 
-## 5. Complete a Pi task and choose a placement
+## 5. Tune placement against interactive workloads
 
-Test the Coder template and tool parser with recorded fragments independently of GPU availability. Include a split tag, multiline arguments, malformed output, and a tool result associated with the wrong call ID.
-
-**End-to-end check.** Give Pi a single read tool and a temporary file containing a fresh value absent from the prompt. Ask for the value through the desktop service. Verify that Pi receives a structured call, reads the file, returns the matching tool result, and streams the correct answer. Record time to first content on the follow-up turn as well as total task time.
+Run initial prompts, decode, and short follow-up prompts on held-out tasks. Include an agent tool return with a long shared prefix. Check the answer and measure the follow-up latency and total task time. Compare with the same message history replayed directly over HTTP to separate client and tool time from inference.
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.
+
+## Execution checks
+
+Choose the check by the [execution profile](design.md#execution-profiles). The GGUFs below provide reproducible comparisons. Additional models can exercise the same checks.
+
+| Available capability | Test |
+| --- | --- |
+| CPU only | Build without GPU libraries, run the small fixtures and service tests, and compare token and numerical results. |
+| GPU with full residency | Use a fitting model to validate a complete device path, including sampling, cancellation, and cleanup. |
+| GPU with partial residency | Force two or more feasible budgets, confirm placement and memory peaks, and compare with the CPU reference at identical prefixes. |
+| Shared physical memory, when supported | Verify peak physical memory and contention under simultaneous CPU/GPU work. |
+
+The Apple Silicon MacBook is one example for CPU iteration. The Ryzen desktop with 128 GB DDR5 and a 10 GB RTX 3080 is one example for CUDA tests. Record each machine's actual configuration with its results. Keep expected results and acceptance criteria independent of machine identity.
 
 ## Reference artifacts
 
@@ -82,10 +96,10 @@ Compare implementations at identical token prefixes. Feed the same next token in
 
 Use one active sequence, the same GGUF, matching prompt token IDs, and the same context and VRAM budget. Compare CPU-only, both static splits, and a tuned [llama.cpp hybrid run](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md). Add adaptive placement only after measuring reuse on a separate calibration workload.
 
-- **Workloads.** For Coder, start with 128 and 4,096 input tokens, an 8,192-position context, and up to 128 new tokens. Use a fixed continuation for kernel comparisons and normal generation for the Pi task. Time the initial prompt, decode, and short tool return separately. Report actual token counts, reused prefix length, newly processed tokens, and any early EOS.
-- **Portability.** Report the fraction of expert bytes that fits after reserving other allocations. Sweep that fraction on the development machine. Repeat on other hosts with their own CPU, GPU, and simultaneous transfer measurements before recommending a default.
+- **Workloads.** For Coder, start with 128 and 4,096 input tokens, an 8,192-position context, and up to 128 new tokens. Use a fixed continuation for kernel comparisons and normal generation for the interactive task. Time the initial prompt, decode, and short tool return separately. Report actual token counts, reused prefix length, newly processed tokens, and any early EOS.
+- **Portability.** Report the fraction of expert bytes that fits after reserving other allocations. Sweep that fraction on each test host. Repeat on other hosts with their own CPU, GPU, and simultaneous transfer measurements before recommending a default.
 - **Runs.** Record CPU, RAM configuration, GPU, OS, driver, builds, thread count, cache precision, placement, and memory cap. Measure fresh process start to ready separately from first request. Report filesystem cache state when known. After warm-up, repeat each workload at least five times and retain individual results.
 - **Latency.** Measure request to first nonempty content at the client. Record server prefill time, first-token time, and subsequent token timestamps. Compute decode tokens/s as `(tokens − 1) / seconds from first to last token` for at least two tokens. Report median and p95 inter-token gaps. A stream chunk can contain several tokens.
 - **Resources.** Report peak resident RAM, peak VRAM, transfer bytes by direction, and CPU/GPU execution and wait times. Use wall time for the end-to-end result because CPU and GPU work may overlap.
 
-Set throughput and latency targets after reviewing these measurements on the reference hardware.
+Set throughput and latency targets after reviewing these measurements across the available execution profiles.

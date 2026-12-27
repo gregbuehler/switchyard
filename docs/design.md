@@ -1,15 +1,15 @@
 # Switchyard design
 
-Switchyard is a C# inference engine for laptops, desktops, and local servers. Its first deployment goal is to serve a coding model larger than GPU memory on a single desktop. A developer should be able to ask Pi on a MacBook a question about a local file. Switchyard on the Windows desktop generates a tool call, Pi reads the file on the MacBook, and Switchyard uses the result to answer.
+Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI](../README.md#apple-silicon-smoke-run) generates text with a small, dense Llama model on CPU. The service, Qwen support, and hybrid execution below are proposed. The [implementation plan](plan.md) gives the order of work and the evidence required at each step.
+**Current state.** The [CLI](../README.md#cpu-smoke-run) generates text with a small, dense Llama model on CPU. The service, Qwen support, and hybrid execution below are proposed. The [implementation plan](plan.md) gives the order of work and the evidence required at each step.
 
 ## Scope and constraints
 
 - **Runtime ownership.** Implement GGUF loading, tokenization, model execution, CPU kernels, sampling, and placement in C#. Use vendor libraries and device kernels for GPU work. Use llama.cpp as an external reference for correctness and timing only.
-- **First deployment.** Optimize for one interactive user, one loaded model, and one active generation per process. Verify CUDA on Windows and Linux from the first GPU milestone. The Apple Silicon MacBook runs the CPU tests and the local development service.
+- **Initial workload.** Optimize for one interactive user, one loaded model, and one active generation per process. The first HTTP release can run entirely on CPU. Verify CUDA on Windows and Linux from the first GPU milestone.
 - **Portability.** Choose placement from the model, available memory, and supported operations. Keep CUDA types behind the execution boundary. ROCm, Metal, multiple GPUs, and concurrent batching are later options.
-- **Compatibility.** Start with the part of OpenAI Chat Completions used by a test script and Pi. An Anthropic Messages adapter can reuse the same runtime later.
+- **Compatibility.** Target a documented subset of OpenAI Chat Completions. Exercise the contract with raw HTTP requests, an OpenAI SDK, and an independent application. An Anthropic Messages adapter can reuse the same runtime later.
 
 ## From a request to a token
 
@@ -24,20 +24,17 @@ The proposed CLI and HTTP host share one generation loop. Model weights persist 
 
 **Load once.** Read the tensor directory before allocating weights. Validate block sizes, offsets, bounds, and required tensors with checked 64-bit arithmetic. Resolve the architecture and a feasible device plan before loading. Keep large weights packed in mapped or bounded storage. A backend can unpack tiles into reusable scratch. Use the existing expanded FP32 path as a small-model reference.
 
-**Prefill.** For chat, render the selected model's template once. Tokenize the complete prompt and check the context budget including requested output. Process the prompt into the session's KV cache. The final prompt position produces the first logits. Start with serial evaluation for parity, then batch prompt tokens so they can reuse weights. In a mixture-of-experts (MoE) layer, group prompt tokens by selected expert and scatter weighted results back to their original positions.
+**Prefill.** For chat, render the selected model's template once. Tokenize the complete prompt and check the context budget including requested output. Process the prompt into the session's KV cache. The final prompt position produces the first logits. Start with serial evaluation for parity, then batch prompt tokens so they can reuse weights. In an MoE layer, group prompt tokens by selected expert and scatter weighted results back to their original positions.
 
 **Decode.** Sample from the logits, emit each complete piece of text, and advance the cache with the new token if another step is needed. Keep incomplete UTF-8 sequences across token boundaries. A single completion and a stream consume the same events. Check cancellation during prefill and decode. Release the session after outstanding device work and writes have stopped, including on disconnect.
 
-**Follow-up turns.** Start each request from its supplied history. Pi can resend a long shared prefix after each tool call. If processing that prefix dominates follow-up latency, test reuse of the longest identical token prefix for the same model, template, and execution settings. Invalidate the divergent cache suffix and bound retained memory.
+**Follow-up turns.** Start each request from its supplied history. Clients can resend a long shared prefix after each tool call. If processing that prefix dominates follow-up latency, test reuse of the longest identical token prefix for the same model, template, and execution settings. Invalidate the divergent cache suffix and bound retained memory.
 
-## HTTP and Pi
+## HTTP service
 
-The proposed host listens on loopback by default and serves a configured model ID. A remote client can reach the desktop through a private tunnel. The operator chooses the GGUF path at startup. Report readiness after validation, placement, and a successful warm-up step.
+The [HTTP API proposal](http-api.md) specifies `GET /v1/models` and `POST /v1/chat/completions`. The host publishes a stable model ID after validation, placement, and warm-up. Clients supply conversation history and generation settings. Paths, memory budgets, and execution plans belong to the host. Deployment remains open.
 
-- Accept `POST /v1/chat/completions` with `model`, text `messages`, `stream`, and `max_completion_tokens` or its legacy alias `max_tokens`. Start with deterministic greedy decoding. Validate the request before sending stream headers. Return a structured `400` for unsupported options, invalid history, or context overflow, `404` for an unknown model, and `429` when the generation slot is busy.
-- Return a `chat.completion` response or server-sent `chat.completion.chunk` events. Stream the assistant role and content deltas, finish with `stop` or `length`, then send `data: [DONE]`. For `stream_options.include_usage`, insert the usage chunk with empty `choices` just before the terminator. Count tokens in the engine. A failed stream must end without a success marker. [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
-- Configure Pi with `api: "openai-completions"`, a `baseUrl` ending in `/v1`, and the served model ID and limits. Test plain streaming with `--no-tools` first. Record the Pi version and save a minimal request fixture to catch changes in the fields it sends. [Pi provider setup](https://docs.earendil.com/pi/latest/models) · [Compatibility settings](https://docs.earendil.com/pi/latest/models-configuration)
-- For coding, render the client's tool definitions using the Coder template. Parse function and parameter tags across token boundaries. Validate the complete call, emit an indexed `tool_calls` delta with a stable ID, function name, and JSON-encoded arguments, then finish with `tool_calls`. On the next request, match the client's `tool_call_id` with the preceding assistant call and render the result into the prompt. [Qwen3-Coder model and tool format](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
+The HTTP adapter maps messages, function definitions, and options to a request the runtime understands. The model adapter renders its template and parses model-specific output into text and complete function calls. The HTTP adapter serializes those events as JSON or a stream. The client executes any chosen function and returns its result with the next request. Model-specific delimiters stay inside the model adapter. [Example Coder format](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
 
 ## Model support
 
@@ -54,15 +51,26 @@ Both [reference GGUFs](plan.md#reference-artifacts) use the `gpt2` tokenizer fam
 
 **Routing belongs to the model.** For Coder, the router scores 128 experts, selects the top eight, and renormalizes their probabilities. Each selected expert applies gate, up, and down projections. Combine the weighted outputs once before the residual addition. Placement determines where those exact experts run. A cache miss must preserve the selected experts and their weights. [Qwen3 MoE implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
 
+## Execution profiles
+
+Select a feasible execution plan by inspecting the model, supported kernels, available memory, and measured performance. Run the same API and numerical checks for every applicable profile.
+
+| Machine capability | Candidate plan | What to check |
+| --- | --- | --- |
+| CPU with sufficient RAM | Host weights and CPU kernels | Reference results and request lifecycle without a GPU runtime. |
+| GPU with space for weights and working state | Device-resident execution | Correctness, memory headroom, and the cost of full offload. |
+| Discrete GPU with partial capacity | Partition layers or experts across host and device | Both devices execute useful work within their budgets. |
+| Unified CPU/GPU memory | Share weight storage where supported | Measure shared bandwidth and avoid counting the same memory twice. |
+
+CPU execution comes first, followed by CUDA. Other profiles guide future backend design. The [plan](plan.md#execution-checks) tracks validation on available hardware.
+
 ## Memory planning
 
 Compute the expert budget from usable device memory after accounting for non-expert weights placed there, KV at the requested context, temporary buffers, and headroom. Check available host memory for the CPU weights and staging buffers. On shared-memory systems, account for all allocations against the physical pool once. Use measured CPU throughput and transfer costs to choose among feasible placements. [MoE inference survey](moe-survey.md#first-measurements)
 
 ### Worked example
 
-The development desktop has a Ryzen CPU, 128 GB of RAM, and a 10 GB RTX 3080. These capacities are inputs to this example only.
-
-The target model contains about **16.75 GiB** of packed weights. Expanding 30.53 billion parameters to FP32 would use about **113.7 GiB** before runtime allocations. The file's `Q4_K_M` label describes a mix of encodings. Dispatch by the type of each tensor. [Reference Coder GGUF](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf)
+The Qwen3-Coder-30B-A3B-Instruct Q4_K_M reference model contains about **16.75 GiB** of packed weights. Expanding 30.53 billion parameters to FP32 would use about **113.7 GiB** before runtime allocations. The file's `Q4_K_M` label describes a mix of encodings. Dispatch by the type of each tensor. [Reference Coder GGUF](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf)
 
 | Allocation | Estimate from this artifact |
 | --- | ---: |
@@ -73,7 +81,7 @@ The target model contains about **16.75 GiB** of packed weights. Expanding 30.53
 
 For example, if **8 GiB** is available for weights and KV after reserving workspace and headroom, placing all non-expert tensors and an 8,192-position FP16 cache on the GPU leaves **5.69 GiB** for experts. At 32,768 positions that drops to **3.44 GiB**. These are planning estimates. Use actual free memory, cache precision, allocation overhead, and measured peaks to size each run. Report the effective context limit and placement. If a plan exceeds the budget, move work to CPU or fail with the required and available bytes.
 
-## Which work to move
+### Which work to move for this model
 
 One expert's three packed matrices occupy 2.53 MiB (`3 × 2,048 × 768 × 144 bytes / 256 weights`). A single decode step selects 384 layer-specific experts, about **972 MiB** of logical weight reads. Uploading every selected expert on demand could therefore move nearly 1 GiB over PCIe per token. A 2,048-element FP32 hidden vector is only 8 KiB, but exchanging it at every layer can introduce 48 synchronization points. [Q4_K block layout](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h)
 

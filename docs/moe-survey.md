@@ -52,4 +52,4 @@ During single-token decode, every selected expert receives one token. The useful
 3. **Calibrate on the host.** For actual expert shapes and quantizations, time CPU execution, resident GPU execution, upload plus execution, and overlapping CPU work with transfers. Sweep tokens per expert and CPU thread counts. Pick the split with the lowest measured time through the final merge.
 4. **Run the [benchmark protocol](plan.md#benchmark-protocol).** Measure initial prompt, decode, and tool return with prefix reuse off and on. Record first-token latency, p95 token gaps, total task time, traffic, and peak memory. Prefer fixed placement when dynamic scheduling fails to improve repeatable user-visible latency.
 
-The development desktop supplies one data point. Artificial memory caps test capacity sensitivity on that host. Other CPUs, memory controllers, interconnects, and unified-memory systems need their own measurements.
+Artificial memory caps test capacity sensitivity on a single host. Other CPUs, memory controllers, interconnects, and unified-memory systems need their own measurements.

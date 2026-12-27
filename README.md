@@ -1,14 +1,15 @@
 # Switchyard
 
-Switchyard is a C# inference engine for local models. The goal is to serve coding models larger than GPU memory by splitting inference across a CPU and GPU. The current .NET 10 CLI runs a small GGUF model on CPU.
+Switchyard is a C# inference engine for local models. The goal is to serve an OpenAI-compatible chat API on a range of machines, including systems where the model exceeds GPU memory. The current .NET 10 CLI runs a small GGUF model on CPU.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
-- [Implementation plan](docs/plan.md) tracks the steps from the CLI to a Pi tool call, with acceptance tests and a benchmark protocol.
+- [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
+- [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.
 
-## Apple Silicon smoke run
+## CPU smoke run
 
-Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), then run the following commands from the repository root.
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The following example uses a POSIX shell and curl from the repository root.
 
 ```sh
 mkdir -p models
