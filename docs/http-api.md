@@ -13,6 +13,8 @@ An application should be able to point an OpenAI client at a Switchyard base URL
 
 The model ID names a configured model. The host owns paths, device selection, memory budgets, and placement. The same request works on any backend that supports the selected model. The initial host can expose one model and run one generation at a time. Deployment, network access, and authentication are separate decisions. [Models reference](https://developers.openai.com/api/reference/resources/models/methods/list/) · [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
 
+The proposed [service monitor](cli.md#watch-a-service) uses a separate, optional Switchyard endpoint outside `/v1`. Remote chat works with monitoring disabled.
+
 ## Text chat
 
 ```json

@@ -1,0 +1,83 @@
+# Switchyard CLI design
+
+**Decision** — Support standalone execution and explicit connections to a service. Standalone is the default. The commands below are proposed. The [current CLI](../README.md#cpu-smoke-run) takes a GGUF path, a prompt, and an optional token limit.
+
+## Choose where inference runs
+
+| Command | Who owns the model |
+| --- | --- |
+| `switchyard run ./models/stories15M-q8_0.gguf "Once upon a time"` | The CLI loads a local file, streams the completion, then exits. |
+| `switchyard run coder` | The CLI keeps a local model loaded across interactive prompts. |
+| `switchyard serve coder` | A persistent service loads the model and accepts requests. |
+| `switchyard run coder --remote my-server` | The service runs the model it exposes as `coder`. The CLI owns the conversation. |
+| `switchyard top --remote my-server` | The CLI observes the named service while other clients use it. |
+
+Local `run` works offline without a daemon, even when a service is running. It uses the same generation code as `serve`. Remote `run` uses the [OpenAI-compatible API](http-api.md). It sends the served model ID and history, keeps weights on the server, and reports connection failures without retrying locally.
+
+Use `switchyard remote add my-server https://inference.example` to save a service root under a local name. Accept an explicit service URL with `--remote` as well. Resolve the chat and monitoring paths relative to that root. Network setup and authentication remain open.
+
+## Find and run a model
+
+- **Choose a model.** In a terminal, `switchyard run` offers a model picker. `list` shows local names and sizes. `inspect` reads GGUF metadata without loading tensor data and explains known compatibility issues. With an empty library, show how to open an existing GGUF or obtain the [small test model](../README.md#cpu-smoke-run). With `--remote`, populate the picker from the service's `GET /v1/models`.
+- **Keep the model warm.** Show load progress and time to ready. Accept independent prompts for a completion model such as TinyStories. For chat, retain history until `/clear` or a model change. Support `/info`, `/context`, `/stats`, `/help` and `/exit`. Ctrl+C during generation cancels the turn and returns to the prompt.
+- **Support scripts.** A supplied prompt or piped input runs once. Send generated text to stdout and progress, errors, and optional `--stats` to stderr. Avoid interactive questions when input is redirected. Preserve the existing positional invocation and its output.
+- **Grow the library.** Add aliases for existing files without copying weights. Later, support explicit `search` and `pull` from Hugging Face with quantization selection, resumable downloads, and digest verification. Keep downloads opt-in.
+- **Plan a run.** As placement support develops, use `hardware` to list available devices and `plan` to preview a model's memory requirements before loading it. Use `bench` to measure a plan and `tune` to compare alternatives under the [benchmark protocol](plan.md#benchmark-protocol).
+
+## Watch a service
+
+`switchyard top` observes a local service. `switchyard top --remote my-server` shows the same view from another machine. Neither command starts a server or loads a model. Use `switchyard status --remote my-server --json` for a single machine-readable snapshot.
+
+This example uses simulated values during generation.
+
+```text
+Switchyard   my-server                         live   sample age 0.2s
+coder   Q4_K_M   CPU + CUDA                    decoding     1/1 slots
+
+  Service CPU     [########....]   66%     Resident RAM    12.4 GiB
+  GPU 0 busy      [######......]   51%     Device-wide
+  GPU 0 memory    [##########..]   85%     10.2 / 12.0 GiB budget
+  Context         [###.........]   25%     4,096 / 16,384 tokens
+
+  Prefill         1,024 tok/s  (last)      First token     3.8 s
+  Decode             24 tok/s  (live)      Generated       312 tokens
+  MoE on GPU         42% of expert bytes    78% of selections (live)
+
+  [c] effective settings     [q] quit
+```
+
+Press **c** to see what the service actually applied. With automatic placement, check how much GPU memory the planner reserved for the KV cache and for experts.
+
+```text
+Settings       Requested         Effective
+Backend        auto              CPU + CUDA, device 0
+CPU threads    auto              12
+Context        16384             16384 tokens
+KV cache       FP16              FP16, 1.5 GiB reserved on GPU 0
+GPU budget     12 GiB            12 GiB
+Expert budget  auto              6.4 GiB on GPU 0
+Placement      auto              GPU attention, fixed expert split
+```
+
+Settings are read-only. Show a reason when the planner changes a requested setting. Press **c** again to return to utilization. Quitting the monitor leaves inference running.
+
+### Reading the numbers
+
+- Show loading, warming up, idle, prefill, and decode as distinct states. Separate active measurements from the last completed phase. Time to first token runs from server acceptance to the first sampled token. It excludes client transport.
+- Label service CPU as a fraction of available CPU capacity and RAM as process resident bytes. Distinguish device-wide GPU activity from memory allocated by Switchyard against its budget. Count a shared physical memory pool once. Hide inapplicable rows on CPU-only or dense runs. Show unavailable counters as `—`.
+- Separate **residency** (fraction of expert weight bytes held on the GPU) from **work** (fraction of routed expert selections executed there during the sample). A placement can keep 42% of the weights on the GPU and still serve 78% of selections there. These fractions help evaluate placement alongside token rate and transfer traffic.
+
+### Status snapshots
+
+Propose a Switchyard-specific `GET /switchyard/v1/status` for both `top` and `status`. Keep monitoring optional and separately authorized. Chat clients need only the [public inference endpoints](http-api.md#public-surface).
+
+- The service publishes a bounded snapshot with an instance ID, sample time, interval, model ID, phase, slot usage, resource counters, and token rates. For an allowlist of operational settings, include requested values, effective values, and adjustment reasons. Exclude prompts, completions, tool data, file paths, credentials, and raw configuration.
+- Sample on the server independently of viewers. Compute live rates over the measured interval and reset them at phase changes. Reading a snapshot must work while the generation slot is busy. Avoid synchronizing GPU work or running inference for a poll.
+- Start with a one-second refresh. Mark the last sample stale when updates stop, show its age, and reconnect with backoff. Clear prior measurements on a service restart. Explain denied access or missing monitoring support and leave ordinary remote chat available.
+
+## Acceptance checks
+
+1. Run two local prompts with no server. Observe one model load. Cancel mid-generation and verify the next greedy completion matches a clean run.
+2. Run against a server from a client with no weights. Verify model selection, streaming, cancellation, and an explicit failure on disconnect with no local fallback.
+3. Watch the same busy service from two clients. Compare `top` and `status --json` for a fixed sample. Verify settings match the active plan and monitoring consumes no generation slot. Compare throughput with monitoring on and off.
+4. Exercise CPU-only, missing GPU counters, and shared-memory fixtures. Check stale data, reconnection, denied access, and a restart. Use distinctive test values in prompts, tool calls, paths, and secrets and verify they never appear in a snapshot.

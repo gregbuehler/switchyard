@@ -4,6 +4,14 @@ The first release delivers the [HTTP contract](http-api.md) on CPU, including fu
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
+## CLI and monitoring
+
+Develop the [CLI](cli.md) alongside the runtime. Keep the HTTP release checks independent of the terminal UI.
+
+- **Stage 1.** Add local `list`, `inspect`, and `run` around the shared generation session. Once `serve` is available, test `run --remote` with the same prompt. Collect phase, token, CPU, and memory counters on the host.
+- **Stage 2.** Add interactive chat history and a read-only service snapshot. Build `status --json` and `top --remote my-server` from the same snapshot. Run the [CLI acceptance checks](cli.md#acceptance-checks), including monitoring while the generation slot is occupied.
+- **Stages 3–5.** Extend snapshots with observed expert selections, device budgets, residency, and transfer counters as each backend exposes them. Compare the effective settings with the planner's estimates.
+
 ## 1. Stream TinyStories through the service
 
 **First change.** Capture the current [smoke run](../README.md#cpu-smoke-run) as a regression check. Extract a request-scoped session from `LlamaModel.Generate` with prompt ingestion, a single decode step, and cancellation. Keep the CLI syntax and completion text. Expose generated token IDs to tests and decode text incrementally.

@@ -3,6 +3,7 @@
 Switchyard is a C# inference engine for local models. The goal is to serve an OpenAI-compatible chat API on a range of machines, including systems where the model exceeds GPU memory. The current .NET 10 CLI runs a small GGUF model on CPU.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
+- [CLI design](docs/cli.md) describes standalone and remote inference, model selection, and the proposed `switchyard top` monitor.
 - [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
 - [MoE inference survey](docs/moe-survey.md) compares how engines handle models larger than GPU memory and identifies experiments for Switchyard.

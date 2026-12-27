@@ -7,13 +7,14 @@ Switchyard is a C# inference engine for laptops, desktops, and servers. An appli
 ## Scope and constraints
 
 - **Runtime ownership.** Implement GGUF loading, tokenization, model execution, CPU kernels, sampling, and placement in C#. Use vendor libraries and device kernels for GPU work. Use llama.cpp as an external reference for correctness and timing only.
+- **Execution modes.** The [CLI](cli.md) runs models in process by default. With `--remote` it acts as an HTTP client of an existing service. Either host can use any supported CPU or GPU placement.
 - **Initial workload.** Optimize for one interactive user, one loaded model, and one active generation per process. The first HTTP release can run entirely on CPU. Verify CUDA on Windows and Linux from the first GPU milestone.
 - **Portability.** Choose placement from the model, available memory, and supported operations. Keep CUDA types behind the execution boundary. ROCm, Metal, multiple GPUs, and concurrent batching are later options.
 - **Compatibility.** Target a documented subset of OpenAI Chat Completions. Exercise the contract with raw HTTP requests, an OpenAI SDK, and an independent application. An Anthropic Messages adapter can reuse the same runtime later.
 
 ## From a request to a token
 
-The proposed CLI and HTTP host share one generation loop. Model weights persist across requests. Each request gets its own mutable state so a cancelled turn cannot affect the next one.
+The standalone CLI and HTTP host share one generation loop. Model weights persist across requests. Each request gets its own mutable state so a cancelled turn cannot affect the next one.
 
 | Lifetime | Owner | Responsibilities |
 | --- | --- | --- |
@@ -35,6 +36,8 @@ The proposed CLI and HTTP host share one generation loop. Model weights persist 
 The [HTTP API proposal](http-api.md) specifies `GET /v1/models` and `POST /v1/chat/completions`. The host publishes a stable model ID after validation, placement, and warm-up. Clients supply conversation history and generation settings. Paths, memory budgets, and execution plans belong to the host. Deployment remains open.
 
 The HTTP adapter maps messages, function definitions, and options to a request the runtime understands. The model adapter renders its template and parses model-specific output into text and complete function calls. The HTTP adapter serializes those events as JSON or a stream. The client executes any chosen function and returns its result with the next request. Model-specific delimiters stay inside the model adapter. [Example Coder format](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
+
+The service can publish [read-only status snapshots](cli.md#status-snapshots) for local and remote observers. The execution plan supplies effective settings and memory budgets. Runtime counters supply measured utilization. Monitoring remains independent of generation and the OpenAI-compatible API.
 
 ## Model support
 
