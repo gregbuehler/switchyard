@@ -6,14 +6,14 @@ namespace Switchyard.Tests;
 // Write GGUF so the tests cover loading, tokenization and the real CPU path offline.
 internal static class TestModel
 {
-    public static DenseModel Load(bool truncate = false, CpuOptions? cpu = null)
+    public static DenseModel Load(bool truncate = false, CpuOptions? cpu = null, int? mismatch = null)
     {
         var path = Path.GetTempFileName();
         try
         {
             using (var output = File.Create(path))
             {
-                Write(output);
+                Write(output, mismatch);
                 if (truncate)
                     output.SetLength(output.Length - 1);
             }
@@ -26,7 +26,7 @@ internal static class TestModel
         }
     }
 
-    private static void Write(Stream output)
+    private static void Write(Stream output, int? mismatch)
     {
         using var writer = new BinaryWriter(output, Encoding.UTF8, leaveOpen: true);
         void Text(string value)
@@ -43,6 +43,8 @@ internal static class TestModel
         var head = new float[width * vocab];
         embedding[1 * width] = embedding[259 * width + 1] = embedding[260 * width + 2] = embedding[261 * width + 3] = 1;
         head[259 * width] = head[260 * width + 1] = head[2 * width + 2] = head[261 * width + 3] = 1;
+        if (mismatch is int index)
+            head[261 * width + index] = 2;
         var norm = new float[] { 1, 1, 1, 1 };
         var tensors = new Dictionary<string, float[]>
         {

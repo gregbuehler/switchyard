@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Switchyard;
 
 internal sealed class Options
@@ -6,9 +8,11 @@ internal sealed class Options
         Switchyard · local GGUF inference
           switchyard list
           switchyard inspect <model>
-          switchyard run [model] [prompt] [--max-tokens N] [--stats] [--remote name-or-URL]
+          switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
           switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--metal-output] [layer options]
+          switchyard bench [model] --tasks cases.json [--effort LEVEL] [--report results.json]
+          switchyard bench <target> [prompt] --draft-model <draft> [--draft-tokens N]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
@@ -18,9 +22,12 @@ internal sealed class Options
         Use a GGUF path or a name from ./models. Run without a prompt to type
         independent prompts or read stdin. Greedy decoding defaults to 24 tokens.
         Bench defaults to Qwen3-0.6B-Q8_0 in ./models. See README for the download.
-        For local Qwen3 single-turn chat use run --thinking on|off.
-        Compare both modes with bench --tasks cases.json. Both options default
-        to a shared limit of 256 tokens for thinking and the final answer.
+        Use run --chat for Qwen3 history (/clear resets it). --effort implies chat.
+        Use none, minimal, low, medium, high or xhigh for effort.
+        Chat and task runs default to 256 generated tokens including thinking.
+        Task runs compare both modes by default. Raw bench uses --runs 5.
+        Run and bench sampling options (chat uses Qwen3 presets, 0 temperature is greedy)
+          --temperature 0..2   --top-k N   --top-p P   --min-p P   --repeat-penalty R   --seed N
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
         CPU options for local run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
@@ -41,7 +48,14 @@ internal sealed class Options
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
-    public bool? Thinking { get; private set; }
+    public Reasoning Reasoning { get; private set; }
+    public bool? Thinking => Reasoning.Mode;
+    public bool Chat { get; private set; }
+    public SamplingOptions Sampling { get; private set; } = new();
+    public string? Report { get; private set; }
+    public int Runs { get; private set; } = 5;
+    public string? DraftModel { get; private set; }
+    public int DraftTokens { get; private set; } = 2;
     public string? Tasks { get; private set; }
     public bool MetalOutput { get; private set; }
     public bool Monitor { get; private set; }
@@ -96,9 +110,31 @@ internal sealed class Options
                 throw new ArgumentException($"Duplicate option {flag}.");
             string Value() => ++i < args.Length && !string.IsNullOrWhiteSpace(args[i]) && !args[i].StartsWith("--")
                 ? args[i] : throw new ArgumentException($"Missing value for {flag}.");
+            double Number() => double.TryParse(Value(), NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                ? number : throw new ArgumentException($"Expected a number for {flag}.");
+            int Integer() => int.TryParse(Value(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+                ? number : throw new ArgumentException($"Expected an integer for {flag}.");
 
+            var generation = options.Command is "run" or "bench";
+            var sampling = options.Sampling;
             switch (flag)
             {
+                case "--temperature" when generation: options.Sampling = sampling with { Temperature = Number() }; break;
+                case "--top-k" when generation: options.Sampling = sampling with { TopK = Integer() }; break;
+                case "--top-p" when generation: options.Sampling = sampling with { TopP = Number() }; break;
+                case "--min-p" when generation: options.Sampling = sampling with { MinP = Number() }; break;
+                case "--repeat-penalty" when generation: options.Sampling = sampling with { RepetitionPenalty = Number() }; break;
+                case "--seed" when generation: options.Sampling = sampling with { Seed = Integer() }; break;
+                case "--chat" when options.Command == "run": options.Chat = true; break;
+                case "--effort" when generation: options.Reasoning = options.Reasoning with { Effort = Value() }; break;
+                case "--report" when options.Command == "bench": options.Report = Value(); break;
+                case "--draft-model" when options.Command == "bench": options.DraftModel = Value(); break;
+                case "--draft-tokens" when options.Command == "bench": options.DraftTokens = LimitOf(Value()); break;
+                case "--runs" when options.Command == "bench":
+                    options.Runs = Integer();
+                    if (options.Runs is < 1 or > 1000)
+                        throw new ArgumentException("Use 1 to 1000 timed runs.");
+                    break;
                 case "--threads" when cpuCommand:
                     threads = int.TryParse(Value(), out var n) ? n : throw new ArgumentException("Expected a CPU thread count.");
                     break;
@@ -137,13 +173,14 @@ internal sealed class Options
                     };
                     break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
-                case "--thinking" when options.Command == "run":
-                    options.Thinking = Value() switch
+                case "--thinking" when generation:
+                    var enabled = Value() switch
                     {
                         "on" => true,
                         "off" => false,
                         _ => throw new ArgumentException("Use --thinking on or off.")
                     };
+                    options.Reasoning = options.Reasoning with { Enabled = enabled };
                     break;
                 case "--tasks" when options.Command == "bench": options.Tasks = Value(); break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
@@ -171,12 +208,22 @@ internal sealed class Options
 
         if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache"]))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
-        if (options.Thinking != null && options.Remote != null)
-            throw new ArgumentException("--thinking is only supported for local Qwen3 runs.");
-        if (options.Tasks != null && (positional.Count > 1 || options.Profile))
-            throw new ArgumentException("Use --tasks without a positional prompt or --profile.");
-        if (options.Thinking != null || options.Tasks != null)
-            options.Limit ??= 256;
+        options.Sampling.Validate();
+        if (options.DraftModel == null && seen.Contains("--draft-tokens"))
+            throw new ArgumentException("--draft-tokens requires --draft-model.");
+        if (options.DraftModel != null && (options.Tasks != null || options.Profile || options.MetalOutput ||
+            options.Skip != null || options.Loop != null || options.Sampling != new SamplingOptions()))
+            throw new ArgumentException("Use --draft-model with a raw greedy CPU benchmark and unmodified layers.");
+        if (options.Command == "bench" && options.Tasks == null && (options.Report != null || options.Thinking != null))
+            throw new ArgumentException("Use --report or --effort with --tasks.");
+        if (options.Tasks != null && (positional.Count > 1 || options.Profile || seen.Contains("--runs")))
+            throw new ArgumentException("Use --tasks without a positional prompt, --runs or --profile.");
+        options.Chat |= options.Thinking != null;
+        // A request with no explicit limit can shrink to fit after tokenizing
+        // its history. Task comparisons require the same cap on every case.
+        if (options.Tasks != null)
+            options.Limit ??= DenseModel.ChatLimit;
+        options.Reasoning.Limit(options.Limit ?? DenseModel.ChatLimit);
         options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache);
         if (options.MetalOutput && !packed)
             throw new ArgumentException("--metal-output requires packed Q8_0 vocabulary weights.");

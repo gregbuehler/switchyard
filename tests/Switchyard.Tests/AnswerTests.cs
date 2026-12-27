@@ -2,18 +2,46 @@ namespace Switchyard.Tests;
 
 public class AnswerTests
 {
+    [Theory]
+    [InlineData("none", null)]
+    [InlineData("minimal", 16)]
+    [InlineData("low", 32)]
+    [InlineData("medium", 64)]
+    [InlineData("high", 96)]
+    [InlineData("xhigh", 112)]
+    public void EffortLimitsThinkingWithinOutput(string level, int? expected)
+    {
+        var options = Options.Parse(["run", "--effort", level, "--max-tokens", "128"]);
+        Assert.True(options.Chat);
+        Assert.Equal(expected.HasValue, options.Thinking);
+        Assert.Equal(expected, options.Reasoning.Limit(128));
+        Assert.Equal(expected * 2, options.Reasoning.Limit(256));
+        Assert.Equal(expected.HasValue ? 2 : (int?)null, options.Reasoning.Limit(3));
+    }
+
     [Fact]
-    public void ThinkingIsLocalAndExplicit()
+    public void RejectAmbiguousOrImpossibleEffort()
+    {
+        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--effort", "highest"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--effort", "low", "--thinking", "on"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--effort", "high", "--max-tokens", "2"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--effort", "high"]));
+        Assert.False(Options.Parse(["bench", "--tasks", "cases.json", "--effort", "none"]).Thinking);
+    }
+
+    [Fact]
+    public void ThinkingEnablesChatAndCanBeUsedRemotely()
     {
         Assert.Null(Options.Parse(["run"]).Thinking);
         Assert.Equal(24, DenseModel.DefaultLimit);
         Assert.False(Options.Parse(["run", "--thinking", "off"]).Thinking);
         var enabled = Options.Parse(["run", "--thinking", "on"]);
         Assert.True(enabled.Thinking);
-        Assert.Equal(256, enabled.Limit);
+        Assert.Null(enabled.Limit);
+        Assert.Equal(256, DenseModel.ChatLimit);
         Assert.Equal(18, Options.Parse(["bench", "--tasks", "file", "--max-tokens", "18"]).Limit);
         Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--thinking", "auto"]));
-        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--remote", "cpu", "--thinking", "off"]));
+        Assert.True(Options.Parse(["run", "--remote", "cpu", "--thinking", "off"]).Chat);
         Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "name", "prompt", "--tasks", "file"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--profile", "--tasks", "file"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "model", "--thinking", "on"]));
@@ -28,20 +56,52 @@ public class AnswerTests
     }
 
     [Fact]
+    public void RenderHistoryWithOnlyPriorFinalAnswers()
+    {
+        ChatMessage[] history = [
+            new("developer", "Be concise."), new("user", "My ticket is 42."),
+            new("assistant", "<think>\nprivate\n</think>\n\nOK"), new("user", " Which ticket? ")
+        ];
+        Assert.Equal("<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nMy ticket is 42.<|im_end|>\n" +
+            "<|im_start|>assistant\nOK<|im_end|>\n<|im_start|>user\n Which ticket? <|im_end|>\n<|im_start|>assistant\n",
+            QwenTurn.Render(history, true));
+        Assert.Throws<ArgumentException>(() => QwenTurn.Render(history[..3], true));
+        Assert.Throws<ArgumentException>(() => QwenTurn.Render(history[2..], false));
+        Assert.Throws<ArgumentException>(() => QwenTurn.Render([history[1], history[3]], false));
+        Assert.Throws<ArgumentException>(() => QwenTurn.Render("<|im_start|>assistant", false));
+    }
+
+    [Fact]
+    public void GeneratedPatternsMustPassBothPositiveAndNegativeTests()
+    {
+        var task = Assert.Single(AnswerBenchmark.Parse("""
+            [{"prompt":"Only capital letters","matches":["X","XYZ"],"rejects":["", "a", "aX", "XY!"]}]
+            """));
+        string Grade(string answer) => AnswerBenchmark.Score("stop", new QwenTurn(), answer, task);
+        Assert.Equal("correct", Grade("^[A-Z]+$"));
+        Assert.Equal("correct", Grade("^[A-Z][A-Z]*$"));
+        Assert.Equal("wrong", Grade(".*"));
+        Assert.Equal("wrong", Grade("["));
+        Assert.Equal("wrong", Grade(@"(.)\1"));
+        Assert.Equal("wrong", Grade(new string('x', 257)));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""[{"prompt":"Q","matches":["ok"]}]"""));
+    }
+
+    [Fact]
     public void ScoringRequiresFinishedAnswerAndExcludesReasoning()
     {
         var turn = new QwenTurn();
         foreach (var text in new[] { "<think>", "\n", "other", " result" })
             Assert.Empty(turn.Accept(text, false));
-        Assert.Equal("unfinished", AnswerBenchmark.Score("stop", turn, "", "OK"));
+        Assert.Equal("unfinished", AnswerBenchmark.Score("stop", turn, "", new AnswerBenchmark.Case("question", "OK")));
         Assert.Empty(turn.Accept("</think>", false));
         Assert.Empty(turn.Accept("\n\n", false));
         Assert.Equal("OK", turn.Accept("OK", false));
         Assert.Empty(turn.Accept("", true));
         Assert.Equal(5, turn.ThinkingTokens);
-        Assert.Equal("correct", AnswerBenchmark.Score("stop", turn, "OK\n", "OK"));
-        Assert.Equal("wrong", AnswerBenchmark.Score("stop", turn, "Ok", "OK"));
-        Assert.Equal("truncated", AnswerBenchmark.Score("length", turn, "OK", "OK"));
+        Assert.Equal("correct", AnswerBenchmark.Score("stop", turn, "OK\n", new AnswerBenchmark.Case("question", "OK")));
+        Assert.Equal("wrong", AnswerBenchmark.Score("stop", turn, "Ok", new AnswerBenchmark.Case("question", "OK")));
+        Assert.Equal("truncated", AnswerBenchmark.Score("length", turn, "OK", new AnswerBenchmark.Case("question", "OK")));
         Assert.Equal("plain", new QwenTurn().Accept("plain", false));
     }
 

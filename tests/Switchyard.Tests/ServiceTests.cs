@@ -50,7 +50,11 @@ public sealed class ServiceTests : IAsyncLifetime
         Assert.Equal(5, result.GetProperty("usage").GetProperty("total_tokens").GetInt32());
 
         var writer = new StringWriter();
-        Assert.Equal(3, await remote.Complete("fixture", "C", 3, writer, default));
+        var streamed = await remote.Complete("fixture", [new ChatMessage("user", "C")], 3,
+            new SamplingOptions(Temperature: 1, TopK: 1, Seed: 7), default, writer.Write, default);
+        Assert.Equal(3, streamed.Tokens);
+        Assert.Null(streamed.Thinking);
+        Assert.Equal("length", streamed.Reason);
         Assert.Equal("CCC", writer.ToString());
         var status = await client.GetFromJsonAsync<ServiceStatus>("switchyard/v1/status");
         Assert.Equal("idle", status!.Phase);
@@ -93,7 +97,11 @@ public sealed class ServiceTests : IAsyncLifetime
     [InlineData("""{"model":"fixture","messages":[]}""", 400, "invalid_request")]
     [InlineData("""{"model":"fixture","messages":[{"role":"user","content":"A"}],"stream":true,"max_tokens":127}""", 400, "context_length_exceeded")]
     [InlineData("""{"model":"fixture","max_tokens":2,"max_completion_tokens":2}""", 400, "invalid_request")]
-    [InlineData("""{"model":"fixture","temperature":1}""", 400, "unsupported_option")]
+    [InlineData("""{"model":"fixture","n":2}""", 400, "unsupported_option")]
+    [InlineData("""{"model":"fixture","enable_thinking":true,"messages":[{"role":"user","content":"hi"}]}""", 400, "unsupported_option")]
+    [InlineData("""{"model":"fixture","stream":true,"temperature":3,"messages":[{"role":"user","content":"hi"}]}""", 400, "invalid_request")]
+    [InlineData("""{"model":"fixture","top_p":0,"messages":[{"role":"user","content":"hi"}]}""", 400, "invalid_request")]
+    [InlineData("""{"model":"fixture","messages":[null]}""", 400, "invalid_request")]
     [InlineData("""{"model":"fixture","tools":[{"type":"function"}]}""", 400, "unsupported_tools")]
     [InlineData("""{"model":"fixture","messages":[{"role":"tool","tool_call_id":"id"}]}""", 400, "unsupported_tools")]
     [InlineData("""{"model":"fixture","experts":6}""", 400, "invalid_request")]

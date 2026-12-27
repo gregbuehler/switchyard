@@ -3,9 +3,30 @@ namespace Switchyard;
 internal sealed partial class DenseModel
 {
     public const int DefaultLimit = 24;
+    public const int ChatLimit = 256;
+
+    private void ProjectLogits(State state)
+    {
+        state.Profile?.Start();
+        if (Metal is { } gpu)
+            state.MatVec.Multiply(state.X, gpu, state.Logits);
+        else
+            state.MatVec.Multiply(state.X, output, state.Logits);
+        state.Profile?.Output();
+    }
+
+    public Session CreateChat(IReadOnlyList<ChatMessage> messages, Reasoning reasoning, SamplingOptions sampling,
+        int? limit = null, string[]? stops = null, CancellationToken cancellation = default)
+    {
+        if (!SupportsChat)
+            throw new NotSupportedException("This model does not support Qwen3 chat.");
+        var thinking = reasoning.Mode ?? false;
+        return CreateSession(QwenTurn.Render(messages, thinking), limit, stops, cancellation,
+            sampling: sampling.Resolve(thinking), chat: reasoning);
+    }
 
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
-        CancellationToken cancellation = default, bool legacy = false)
+        CancellationToken cancellation = default, bool legacy = false, Sampling? sampling = null, Reasoning? chat = null)
     {
         workers.ThrowIfDisposed();
         cancellation.ThrowIfCancellationRequested();
@@ -17,10 +38,10 @@ internal sealed partial class DenseModel
         var remaining = ContextLength - ids.Count;
         if (legacy)
             remaining++;
-        var count = limit ?? Math.Min(DefaultLimit, remaining);
+        var count = limit ?? Math.Min(chat.HasValue ? ChatLimit : DefaultLimit, remaining);
         if (ids.Count == 0 || count <= 0 || count > remaining)
             throw new ContextLengthException(ContextLength);
-        return new Session(this, ids, count, stops ?? []);
+        return new Session(this, ids, count, stops ?? [], sampling ?? Sampling.Greedy, chat);
     }
 
     public sealed class Session
@@ -31,21 +52,28 @@ internal sealed partial class DenseModel
         private readonly State state;
         private readonly ITokenDecoder decoder;
         private readonly string[] stops;
+        private readonly Sampler sampler;
+        public QwenTurn? Turn { get; }
         private string pending = "";
         private int position;
         private int nextInput;
 
-        internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops)
+        internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops, Sampling sampling, Reasoning? chat)
         {
             this.model = model;
             this.prompt = prompt;
             this.limit = limit;
             this.stops = stops;
+            if (chat is { } reasoning)
+                Turn = new QwenTurn((QwenTokenizer)model.Tokenizer, reasoning.Limit(limit));
+            sampler = new Sampler(sampling, model.Tokenizer.Count, prompt);
             state = new State(model, prompt.Count + limit - 1);
             decoder = model.Tokenizer.CreateDecoder();
         }
 
         public int PromptTokens => prompt.Count;
+        internal IReadOnlyList<int> PromptIds => prompt;
+        internal int Remaining => limit - CompletionTokens;
         public int CompletionTokens { get; private set; }
         public string? FinishReason { get; private set; }
         internal ReadOnlySpan<float> LastLogits => state.Logits;
@@ -74,16 +102,17 @@ internal sealed partial class DenseModel
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }
-            state.Profile?.Start();
-            if (model.Metal is { } gpu)
-                state.MatVec.Multiply(state.X, gpu, state.Logits);
+            int token;
+            if (Turn != null && Turn.TryClose(Remaining, out token))
+            {
+                // Forced tokens must update KV, repetition state and usage.
+                sampler.Observe(token);
+            }
             else
-                state.MatVec.Multiply(state.X, model.output, state.Logits);
-            state.Profile?.Output();
-            var token = 0;
-            for (var i = 1; i < state.Logits.Length; i++)
-                if (state.Logits[i] > state.Logits[token])
-                    token = i;
+            {
+                model.ProjectLogits(state);
+                token = sampler.Next(state.Logits);
+            }
 
             nextInput = token;
             CompletionTokens++;
@@ -93,6 +122,8 @@ internal sealed partial class DenseModel
                 FinishReason = "length";
 
             var text = decoder.Append(token, FinishReason != null);
+            if (Turn != null)
+                text = Turn.Accept(text, model.Tokenizer.IsEnd(token));
             return (token, stops.Length == 0 ? text : FilterStops(text));
         }
 

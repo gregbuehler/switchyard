@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Switchyard;
 
@@ -18,19 +19,33 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                 ? id.GetString()! : throw new InvalidDataException("Expected a model ID.")).ToArray();
     }
 
-    public async Task<int> Complete(string model, string prompt, int? limit, TextWriter output, CancellationToken cancellation)
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public async Task<(int Tokens, int? Thinking, string Reason)> Complete(string model,
+        IReadOnlyList<ChatMessage> messages, int? limit, SamplingOptions sampling, Reasoning reasoning,
+        Action<string> write, CancellationToken cancellation)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
         {
             Content = JsonContent.Create(new
             {
                 model,
-                messages = new[] { new { role = "user", content = prompt } },
-                temperature = 0,
+                messages,
+                temperature = sampling.Temperature,
+                top_p = sampling.TopP,
+                top_k = sampling.TopK,
+                min_p = sampling.MinP,
+                repetition_penalty = sampling.RepetitionPenalty == 1 ? (double?)null : sampling.RepetitionPenalty,
+                seed = sampling.Seed,
+                enable_thinking = reasoning.Enabled,
+                reasoning_effort = reasoning.Effort,
                 max_completion_tokens = limit,
                 stream = true,
                 stream_options = new { include_usage = true }
-            })
+            }, options: Json)
         };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
         if (!response.IsSuccessStatusCode)
@@ -41,7 +56,8 @@ internal sealed class RemoteClient(Uri root) : IDisposable
 
         using var stream = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation));
         int? tokens = null;
-        var finished = false;
+        int? reasoningCount = null;
+        string? finishReason = null;
         while (await stream.ReadLineAsync(cancellation) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal))
@@ -49,9 +65,9 @@ internal sealed class RemoteClient(Uri root) : IDisposable
             var data = line[5..].Trim();
             if (data == "[DONE]")
             {
-                if (!finished || tokens == null)
+                if (finishReason == null || tokens == null)
                     break;
-                return tokens.Value;
+                return (tokens.Value, reasoningCount, finishReason);
             }
             using var document = JsonDocument.Parse(data);
             var chunk = document.RootElement;
@@ -61,7 +77,12 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                 throw new HttpRequestException(error.ToString());
             if (chunk.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
                 usage.TryGetProperty("completion_tokens", out var count) && count.ValueKind == JsonValueKind.Number)
+            {
                 tokens = count.GetInt32();
+                if (usage.TryGetProperty("completion_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object &&
+                    details.TryGetProperty("reasoning_tokens", out var value) && value.ValueKind == JsonValueKind.Number)
+                    reasoningCount = value.GetInt32();
+            }
             if (!chunk.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
                 throw new InvalidDataException("Missing choices in completion stream.");
             foreach (var choice in choices.EnumerateArray())
@@ -70,9 +91,9 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     delta.ValueKind != JsonValueKind.Object)
                     throw new InvalidDataException("Missing delta in completion stream.");
                 if (delta.TryGetProperty("content", out var text) && text.ValueKind == JsonValueKind.String)
-                    output.Write(text.GetString());
+                    write(text.GetString()!);
                 if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String)
-                    finished = true;
+                    finishReason = reason.GetString();
             }
         }
         throw new HttpRequestException("Incomplete completion stream.");
@@ -108,7 +129,7 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     var first = status.FirstTokenMs?.ToString("F0") ?? "—";
                     var label = status.Phase == "idle" ? "Last" : "Current";
                     Console.WriteLine($"Switchyard   {root}   {status.Phase}");
-                    Console.WriteLine($"{status.Model}   CPU · greedy · {status.ContextLength} token context");
+                    Console.WriteLine($"{status.Model}   CPU · {status.ContextLength} token context");
                     Console.WriteLine($"CPU  {cpu}%     RAM  {status.ResidentBytes / 1048576.0:F1} MiB");
                     Console.WriteLine($"{label}   {status.PromptTokens} prompt · {status.CompletionTokens} generated · {speed} tok/s · first token {first} ms");
                 }

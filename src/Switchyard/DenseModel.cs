@@ -35,6 +35,7 @@ internal sealed partial class DenseModel : IDisposable
         config.WeightBytes(file, plan, Cpu);
         loop = plan.Repeat;
         Tokenizer = config.IsQwen3 ? new QwenTokenizer(file) : new LlamaTokenizer(file);
+        SupportsChat = Tokenizer is QwenTokenizer { HasChatMarkers: true } && QwenTurn.Supports(file);
         ContextLength = config.Context;
         width = config.Width;
         hiddenWidth = config.Hidden;
@@ -94,6 +95,7 @@ internal sealed partial class DenseModel : IDisposable
 
     public CpuOptions Cpu { get; }
     public ITokenizer Tokenizer { get; }
+    public bool SupportsChat { get; }
     public int ContextLength { get; }
 
     private void Forward(State state, int token, int position, CancellationToken cancellation)

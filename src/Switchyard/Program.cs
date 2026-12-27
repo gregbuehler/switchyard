@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Switchyard;
 
 try
@@ -80,7 +81,7 @@ static async Task<int> MainAsync(string[] args)
             Console.Error.WriteLine($"Loading {name} on CPU · {options.Cpu}");
         var timer = Stopwatch.StartNew();
         using var file = new Gguf(path);
-        if (options.Thinking != null)
+        if (options.Chat)
             QwenTurn.RequireTemplate(file);
         model = new DenseModel(file, cpu: options.Cpu);
         if (showLoad)
@@ -95,9 +96,13 @@ static async Task<int> MainAsync(string[] args)
     }
 
     var interactive = options.Prompt == null && !Console.IsInputRedirected;
+    var history = new List<ChatMessage>();
     var stats = options.Stats;
     if (interactive)
-        Console.Error.WriteLine($"{name} · Each prompt starts a new completion. Type /help for commands.");
+    {
+        var mode = options.Chat ? "Chat history on. Use /clear to reset." : "Each prompt starts a new completion.";
+        Console.Error.WriteLine($"{name} · {mode} Type /help for commands.");
+    }
     do
     {
         string? prompt;
@@ -109,7 +114,13 @@ static async Task<int> MainAsync(string[] args)
             {
                 case null or "/exit": return 0;
                 case "": continue;
+                case "/clear" when options.Chat:
+                    history.Clear();
+                    Console.Error.WriteLine("Chat cleared.");
+                    continue;
                 case "/help":
+                    if (options.Chat)
+                        Console.Error.WriteLine("/clear  Forget previous turns.");
                     Console.Error.WriteLine("/info   /stats   /exit   Ctrl+C cancels the current completion.");
                     continue;
                 case "/stats":
@@ -139,39 +150,50 @@ static async Task<int> MainAsync(string[] args)
         {
             var timer = Stopwatch.StartNew();
             int count;
-            QwenTurn? turn = null;
+            int? thinkingTokens;
+            string reason;
+            var unfinished = false;
+            var answer = interactive && options.Chat ? new StringBuilder() : null;
             double? firstAnswerMs = null;
+            void Write(string text)
+            {
+                if (text.Length == 0)
+                    return;
+                firstAnswerMs ??= timer.Elapsed.TotalMilliseconds;
+                answer?.Append(text);
+                Console.Write(text);
+            }
+            var user = new ChatMessage("user", prompt);
+            ChatMessage[] messages = [.. history, user];
             if (remote != null)
-                count = await remote.Complete(name, prompt, options.Limit, Console.Out, cancel.Token);
+                (count, thinkingTokens, reason) = await remote.Complete(name, messages, options.Limit, options.Sampling,
+                    options.Chat && options.Thinking == null ? new Reasoning(false) : options.Reasoning, Write, cancel.Token);
             else
             {
-                if (options.Thinking is { } thinking)
-                {
-                    turn = new QwenTurn();
-                    prompt = QwenTurn.Render(prompt, thinking);
-                }
-                var session = model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
-                    legacy: options.Command == "legacy");
+                var session = options.Chat
+                    ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit, cancellation: cancel.Token)
+                    : model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
+                        legacy: options.Command == "legacy", sampling: options.Sampling.Resolve());
                 session.Prefill(cancel.Token);
                 while (session.FinishReason == null)
-                {
-                    var token = session.Decode(cancel.Token);
-                    var text = turn?.Accept(token.Text, model.Tokenizer.IsEnd(token.Id)) ?? token.Text;
-                    if (text.Length > 0)
-                    {
-                        firstAnswerMs ??= timer.Elapsed.TotalMilliseconds;
-                        Console.Write(text);
-                    }
-                }
-                if (turn != null && (session.FinishReason == "length" || turn.Unfinished))
-                    Console.Error.WriteLine(turn.Unfinished ? "Stopped inside the thinking block." : "Reached the generation limit.");
+                    Write(session.Decode(cancel.Token).Text);
                 count = session.CompletionTokens;
+                reason = session.FinishReason;
+                thinkingTokens = session.Turn?.ThinkingTokens;
+                unfinished = session.Turn?.Unfinished == true;
             }
             Console.WriteLine();
+            if (thinkingTokens != null && (reason == "length" || unfinished))
+                Console.Error.WriteLine(unfinished ? "Stopped inside the thinking block." : "Reached the generation limit.");
+            if (answer is { Length: > 0 } && !unfinished && reason == "stop")
+            {
+                history.Add(user);
+                history.Add(new ChatMessage("assistant", answer.ToString()));
+            }
             if (stats)
             {
                 var first = firstAnswerMs is double ms ? $"{ms:F0} ms to first answer text" : "no answer text";
-                var usage = turn == null ? "" : $" · {turn.ThinkingTokens} in thinking block · {first}";
+                var usage = thinkingTokens == null ? "" : $" · {thinkingTokens} in thinking block · {first}";
                 Console.Error.WriteLine($"{count} tokens{usage} · {timer.Elapsed.TotalMilliseconds:F0} ms including prompt");
             }
         }
@@ -179,7 +201,7 @@ static async Task<int> MainAsync(string[] args)
         {
             Console.Error.WriteLine("\nCancelled.");
         }
-        catch (Exception e) when (interactive && e is ContextLengthException or HttpRequestException)
+        catch (Exception e) when (interactive && e is ArgumentException or HttpRequestException)
         {
             Console.Error.WriteLine(e.Message);
         }

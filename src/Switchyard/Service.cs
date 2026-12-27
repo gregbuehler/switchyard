@@ -143,12 +143,14 @@ internal static class Service
                 await Chunk(new { content = text });
         }
 
-        var usage = new
+        var usage = new Dictionary<string, object>
         {
-            prompt_tokens = session.PromptTokens,
-            completion_tokens = session.CompletionTokens,
-            total_tokens = session.PromptTokens + session.CompletionTokens
+            ["prompt_tokens"] = session.PromptTokens,
+            ["completion_tokens"] = session.CompletionTokens,
+            ["total_tokens"] = session.PromptTokens + session.CompletionTokens
         };
+        if (session.Turn is { } turn)
+            usage["completion_tokens_details"] = new { reasoning_tokens = turn.ThinkingTokens };
         if (!stream)
         {
             var message = new { role = "assistant", content = content!.ToString() };

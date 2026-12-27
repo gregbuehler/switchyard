@@ -1,4 +1,6 @@
+using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 
 namespace Switchyard.Tests;
 
@@ -49,6 +51,95 @@ public class QwenTests
                 result.Append(decoder.Append(expected[i], i == expected.Length - 1));
             Assert.Equal(text.Normalize(), result.ToString());
         }
+    }
+
+    [QwenFact]
+    public async Task ChatHistoryAndSamplingMatchAcrossLocalJsonAndSse()
+    {
+        using var file = new Gguf(ModelPath);
+        using var model = new DenseModel(file);
+        await using var app = Service.Create(model, "chat", 0, monitor: false);
+        await app.StartAsync();
+        var uri = new Uri(app.Urls.Single());
+        using var client = new HttpClient { BaseAddress = uri };
+        using var remote = new RemoteClient(uri);
+        ChatMessage[] messages = [
+            new("system", "Answer briefly."), new("user", "My cat is called Milo."),
+            new("assistant", "OK"), new("user", "What is my cat's name?")
+        ];
+        const string path = "v1/chat/completions";
+        var sampling = new SamplingOptions(.6, 12, .95, .01, 1.05, 42);
+        var local = model.CreateChat(messages, new Reasoning(false), sampling, 12);
+        local.Prefill(default);
+        var answer = new StringBuilder();
+        while (local.FinishReason == null)
+            answer.Append(local.Decode(default).Text);
+        Assert.NotEmpty(answer.ToString());
+        var response = await client.PostAsJsonAsync(path, new
+        {
+            model = "chat",
+            messages,
+            temperature = sampling.Temperature,
+            seed = sampling.Seed,
+            top_k = sampling.TopK,
+            top_p = sampling.TopP,
+            min_p = sampling.MinP,
+            repetition_penalty = sampling.RepetitionPenalty,
+            max_completion_tokens = 12
+        });
+        var json = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonElement>();
+        var choice = json.GetProperty("choices")[0];
+        Assert.Equal(answer.ToString(), choice.GetProperty("message").GetProperty("content").GetString());
+        var usage = json.GetProperty("usage");
+        Assert.Equal(local.PromptTokens, usage.GetProperty("prompt_tokens").GetInt32());
+        Assert.Equal(local.CompletionTokens, usage.GetProperty("completion_tokens").GetInt32());
+        Assert.Equal(0, usage.GetProperty("completion_tokens_details").GetProperty("reasoning_tokens").GetInt32());
+        var output = new StringWriter();
+        var stream = await remote.Complete("chat", messages, 12, sampling, new Reasoning(false), output.Write, default);
+        Assert.Equal(answer.ToString(), output.ToString());
+        Assert.Equal(local.FinishReason, stream.Reason);
+        Assert.Equal(local.CompletionTokens, stream.Tokens);
+        Assert.Equal(0, stream.Thinking);
+        var effort = new Reasoning(Effort: "low");
+        var capped = model.CreateChat(messages, effort, new SamplingOptions(Temperature: 0), 32);
+        capped.Prefill(default);
+        answer.Clear();
+        while (capped.FinishReason == null)
+        {
+            var token = capped.Decode(default);
+            if (capped.CompletionTokens == 8)
+                Assert.Equal(151668, token.Id);
+            answer.Append(token.Text);
+        }
+        Assert.True(capped.Turn!.Capped);
+        Assert.Equal(8, capped.Turn.ThinkingTokens);
+        Assert.NotEmpty(answer.ToString());
+        Assert.DoesNotContain("</think>", answer.ToString());
+        output.GetStringBuilder().Clear();
+        stream = await remote.Complete("chat", messages, 32, new SamplingOptions(Temperature: 0), effort, output.Write, default);
+        Assert.Equal(answer.ToString(), output.ToString());
+        Assert.Equal(8, stream.Thinking);
+        Assert.Equal(capped.CompletionTokens, stream.Tokens);
+        var invalid = await client.PostAsJsonAsync(path, new { model = "chat", messages, reasoning_effort = "huge", stream = true });
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalid.StatusCode);
+        var error = await invalid.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("reasoning_effort", error.GetProperty("error").GetProperty("param").GetString());
+        await app.StopAsync();
+    }
+
+    [QwenFact]
+    public void StopsInsideThinkingDoNotLeakOrEndTheTurn()
+    {
+        using var file = new Gguf(ModelPath);
+        using var model = new DenseModel(file);
+        var session = model.CreateChat([new("user", "What is 17 times 23?")], new Reasoning(true),
+            new SamplingOptions(Temperature: 0), 4, ["<think>", "\n"]);
+        session.Prefill(default);
+        while (session.FinishReason == null)
+            Assert.Empty(session.Decode(default).Text);
+        Assert.Equal("length", session.FinishReason);
+        Assert.Equal(4, session.Turn!.ThinkingTokens);
+        Assert.True(session.Turn.Unfinished);
     }
 
     [QwenFact]

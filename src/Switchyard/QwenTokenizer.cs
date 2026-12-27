@@ -80,6 +80,17 @@ internal sealed partial class QwenTokenizer : ITokenizer
     }
 
     public int Count => pieces.Length;
+    public int ThinkingEnd => added.GetValueOrDefault("</think>", -1);
+    public bool HasChatMarkers => ThinkingEnd >= 0 && added.ContainsKey("<think>") &&
+        added.ContainsKey("<|im_start|>") && added.ContainsKey("<|im_end|>");
+
+    public int[] ThinkingSuffix()
+    {
+        var tokens = new List<int>();
+        EncodeText("\nI should give the final answer now.\n", tokens, default);
+        tokens.Add(ThinkingEnd);
+        return tokens.ToArray();
+    }
     public bool IsEnd(int token) => token == eos || token == endOfText;
     public bool CanFit(string text, int context) => text.Length <= (long)context * longest;
     public ITokenDecoder CreateDecoder() => new TextDecoder(this);

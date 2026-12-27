@@ -12,7 +12,9 @@ internal static class Benchmark
         var plan = LayerPlan.Create(config.Depth, options.Skip, options.Loop, options.Iterations);
         var variant = options.Skip != null || options.Loop != null ? "experimental" : "original";
         var backend = options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
-        Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · greedy");
+        var sampling = options.Sampling.Resolve();
+        var mode = options.Tasks == null ? sampling.ToString() : "chat";
+        Console.WriteLine($"{Path.GetFileName(path)} · {variant} · {backend} · {mode}");
         Console.WriteLine($"Layers        {string.Join(", ", plan.Layers)}");
         if (plan.Repeat is { } loop)
             Console.WriteLine($"Loop          {loop.First}-{loop.Last} · {loop.Passes} damped passes · first-pass KV");
@@ -29,16 +31,22 @@ internal static class Benchmark
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
         using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput);
-        Console.WriteLine($"Load          {clock.Elapsed.TotalMilliseconds:F1} ms after reading metadata");
+        var loadMs = clock.Elapsed.TotalMilliseconds;
+        Console.WriteLine($"Load          {loadMs:F1} ms after reading metadata");
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
+        if (options.DraftModel != null)
+        {
+            DraftBenchmark.Run(file, model, prompt, options);
+            return;
+        }
         if (options.Tasks != null)
         {
-            AnswerBenchmark.Run(model, options.Tasks, options.Limit!.Value);
+            AnswerBenchmark.Run(model, Path.GetFileName(path), options, loadMs);
             return;
         }
 
-        const int runs = 5;
+        var runs = options.Runs;
         var times = new double[runs];
         var firstTimes = new double[runs];
         var speeds = new double[runs];
@@ -48,7 +56,7 @@ internal static class Benchmark
         {
             var profile = options.Profile && i >= 0 ? new DecodeProfile() : null;
             clock.Restart();
-            var session = model.CreateSession(prompt, options.Limit);
+            var session = model.CreateSession(prompt, options.Limit, sampling: sampling);
             session.Prefill(default);
             var first = session.Decode(default);
             var firstTime = clock.Elapsed;
@@ -88,7 +96,8 @@ internal static class Benchmark
         Array.Sort(times);
         Array.Sort(firstTimes);
         Array.Sort(speeds);
-        Console.WriteLine($"Median        {Format(firstTimes[runs / 2], speeds[runs / 2], times[runs / 2])}");
+        static double Median(double[] sorted) => (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
+        Console.WriteLine($"Median        {Format(Median(firstTimes), Median(speeds), Median(times))}");
         if (gaps.Count > 0)
         {
             gaps.Sort();

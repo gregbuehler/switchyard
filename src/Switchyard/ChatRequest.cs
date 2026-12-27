@@ -11,9 +11,9 @@ internal sealed class RequestError(string message, string code = "invalid_reques
     public int Status => status;
 }
 
-// Deliberately small adapter for the one-message completion fixture.
 internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messages,
     int? MaxCompletionTokens, int? MaxTokens, double? Temperature, double? TopP, int? N,
+    int? TopK, double? MinP, double? RepetitionPenalty, int? Seed, bool? EnableThinking, string? ReasoningEffort,
     bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store,
     JsonElement Stop, JsonElement Tools, JsonElement ToolChoice)
 {
@@ -42,8 +42,8 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
             throw new RequestError("Supply only one token limit.", param: "max_tokens");
         if ((MaxCompletionTokens ?? MaxTokens) is <= 0)
             throw new RequestError("The token limit must be positive.", param: "max_completion_tokens");
-        if (Temperature is not (null or 0) || TopP is not (null or 1) || N is not (null or 1) || Store == true)
-            throw new RequestError("This model supports one greedy completion with temperature 0, top_p 1, and store false.", "unsupported_option");
+        if (N is not (null or 1) || Store == true)
+            throw new RequestError("Use n=1 and store=false.", "unsupported_option");
         if (StreamOptions != null && Stream != true)
             throw new RequestError("stream_options requires stream=true.", param: "stream_options");
 
@@ -53,17 +53,31 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
             Messages?.Any(m => m != null && (m.Role == "tool" || !Missing(m.ToolCalls) || m.ToolCallId != null)) == true)
             throw new RequestError("This completion model does not support tool calls.", "unsupported_tools", "tools");
 
-        if (Messages is not [{ Role: "user" } message])
+        if (Messages is not { Length: > 0 } || Messages.Any(m => m?.Role == null))
+            throw new RequestError("Supply messages with roles.", param: "messages");
+        var reasoning = new Reasoning(EnableThinking, ReasoningEffort);
+        if (!model.SupportsChat && (EnableThinking.HasValue || reasoning.Mode == true))
+            throw new RequestError("This model does not support thinking controls.", "unsupported_option",
+                ReasoningEffort == null ? "enable_thinking" : "reasoning_effort");
+        if (!model.SupportsChat && Messages is not [{ Role: "user" }])
             throw new RequestError("This model accepts exactly one user message.", param: "messages");
-        var text = ReadText(message.Content);
+        var messages = Messages.Select(m => new ChatMessage(m!.Role!, ReadText(m.Content))).ToArray();
+        var sampling = new SamplingOptions(Temperature, TopK, TopP, MinP, RepetitionPenalty ?? 1, Seed);
         var stops = ReadStops();
+        var limit = MaxCompletionTokens ?? MaxTokens;
         try
         {
-            return model.CreateSession(text, MaxCompletionTokens ?? MaxTokens, stops, cancellation);
+            return model.SupportsChat
+                ? model.CreateChat(messages, reasoning, sampling, limit, stops, cancellation)
+                : model.CreateSession(messages[0].Content, limit, stops, cancellation, sampling: sampling.Resolve());
         }
         catch (ContextLengthException ex)
         {
             throw new RequestError(ex.Message, "context_length_exceeded", "messages");
+        }
+        catch (ArgumentException ex)
+        {
+            throw new RequestError(ex.Message, param: ex.ParamName ?? "messages");
         }
     }
 
