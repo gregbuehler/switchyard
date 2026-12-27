@@ -127,6 +127,57 @@ internal static class CpuKernels
         return Vector128.Sum(sum);
     }
 
+    // Each activation block feeds eight independent accumulators. Unroll the
+    // rows so each sum can stay in a register without changing reduction order.
+    public static void PackedNeon8(ReadOnlySpan<byte> data, ReadOnlySpan<float> input, Span<float> output)
+    {
+        var stride = input.Length / Block * BlockBytes;
+        ref var x = ref MemoryMarshal.GetReference(input);
+        ref var raw = ref MemoryMarshal.GetReference(data);
+        for (var row = 0; row < output.Length; row += NeonRows)
+        {
+            ref var start = ref Unsafe.Add(ref raw, row * stride);
+            var s0 = Vector128<float>.Zero;
+            var s1 = Vector128<float>.Zero;
+            var s2 = Vector128<float>.Zero;
+            var s3 = Vector128<float>.Zero;
+            var s4 = Vector128<float>.Zero;
+            var s5 = Vector128<float>.Zero;
+            var s6 = Vector128<float>.Zero;
+            var s7 = Vector128<float>.Zero;
+            for (int j = 0, p = 0; j < input.Length; j += Block, p += NeonRows * BlockBytes)
+            {
+                ref var block = ref Unsafe.Add(ref x, j);
+                s0 = AddFloatBlock(s0, ref Unsafe.Add(ref start, p), ref block);
+                s1 = AddFloatBlock(s1, ref Unsafe.Add(ref start, p + BlockBytes), ref block);
+                s2 = AddFloatBlock(s2, ref Unsafe.Add(ref start, p + 2 * BlockBytes), ref block);
+                s3 = AddFloatBlock(s3, ref Unsafe.Add(ref start, p + 3 * BlockBytes), ref block);
+                s4 = AddFloatBlock(s4, ref Unsafe.Add(ref start, p + 4 * BlockBytes), ref block);
+                s5 = AddFloatBlock(s5, ref Unsafe.Add(ref start, p + 5 * BlockBytes), ref block);
+                s6 = AddFloatBlock(s6, ref Unsafe.Add(ref start, p + 6 * BlockBytes), ref block);
+                s7 = AddFloatBlock(s7, ref Unsafe.Add(ref start, p + 7 * BlockBytes), ref block);
+            }
+            output[row] = Vector128.Sum(s0);
+            output[row + 1] = Vector128.Sum(s1);
+            output[row + 2] = Vector128.Sum(s2);
+            output[row + 3] = Vector128.Sum(s3);
+            output[row + 4] = Vector128.Sum(s4);
+            output[row + 5] = Vector128.Sum(s5);
+            output[row + 6] = Vector128.Sum(s6);
+            output[row + 7] = Vector128.Sum(s7);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> AddFloatBlock(Vector128<float> sum, ref byte block, ref float x)
+    {
+        var scale = Scales[Unsafe.ReadUnaligned<ushort>(ref block)];
+        var a = Vector128.LoadUnsafe(ref block, 2).AsSByte();
+        var b = Vector128.LoadUnsafe(ref block, 18).AsSByte();
+        var dot = Neon16(a, ref x) + Neon16(b, ref Unsafe.Add(ref x, 16));
+        return AdvSimd.FusedMultiplyAdd(sum, dot, Vector128.Create(scale));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<float> Neon16(Vector128<sbyte> v, ref float x)
     {
@@ -198,14 +249,67 @@ internal static class CpuKernels
         var sum = Vector128<float>.Zero;
         for (int j = 0, p = 0; j < scales.Length; j++, p += BlockBytes)
         {
-            var scale = scales[j] * Scales[BinaryPrimitives.ReadUInt16LittleEndian(row[p..])];
-            var a = Vector128.LoadUnsafe(ref w, (nuint)p + 2).AsSByte();
-            var b = Vector128.LoadUnsafe(ref w, (nuint)p + 18).AsSByte();
-            var dot = Dp.DotProduct(Vector128<int>.Zero, a, Vector128.LoadUnsafe(ref x, (nuint)j * Block));
-            dot = Dp.DotProduct(dot, b, Vector128.LoadUnsafe(ref x, (nuint)j * Block + 16));
-            sum = AdvSimd.FusedMultiplyAdd(sum, Vector128.ConvertToSingle(dot), Vector128.Create(scale));
+            var lo = Vector128.LoadUnsafe(ref x, (nuint)j * Block);
+            var hi = Vector128.LoadUnsafe(ref x, (nuint)j * Block + 16);
+            sum = AddQuantizedBlock(sum, ref Unsafe.Add(ref w, p), lo, hi, scales[j]);
         }
         return Vector128.Sum(sum);
+    }
+
+    // Each activation pair feeds eight independent sums. Preserve the original
+    // per-row dot product and FMA order, including the final horizontal sum.
+    public static void QuantizedNeon8(ReadOnlySpan<byte> data, ReadOnlySpan<sbyte> input,
+        ReadOnlySpan<float> scales, Span<float> output)
+    {
+        var stride = scales.Length * BlockBytes;
+        ref var codes = ref MemoryMarshal.GetReference(input);
+        ref var raw = ref MemoryMarshal.GetReference(data);
+        for (var row = 0; row < output.Length; row += NeonRows)
+        {
+            ref var start = ref Unsafe.Add(ref raw, row * stride);
+            var s0 = Vector128<float>.Zero;
+            var s1 = Vector128<float>.Zero;
+            var s2 = Vector128<float>.Zero;
+            var s3 = Vector128<float>.Zero;
+            var s4 = Vector128<float>.Zero;
+            var s5 = Vector128<float>.Zero;
+            var s6 = Vector128<float>.Zero;
+            var s7 = Vector128<float>.Zero;
+            for (int j = 0, p = 0; j < scales.Length; j++, p += NeonRows * BlockBytes)
+            {
+                var lo = Vector128.LoadUnsafe(ref codes, (nuint)j * Block);
+                var hi = Vector128.LoadUnsafe(ref codes, (nuint)j * Block + 16);
+                var d = scales[j];
+                s0 = AddQuantizedBlock(s0, ref Unsafe.Add(ref start, p), lo, hi, d);
+                s1 = AddQuantizedBlock(s1, ref Unsafe.Add(ref start, p + BlockBytes), lo, hi, d);
+                s2 = AddQuantizedBlock(s2, ref Unsafe.Add(ref start, p + 2 * BlockBytes), lo, hi, d);
+                s3 = AddQuantizedBlock(s3, ref Unsafe.Add(ref start, p + 3 * BlockBytes), lo, hi, d);
+                s4 = AddQuantizedBlock(s4, ref Unsafe.Add(ref start, p + 4 * BlockBytes), lo, hi, d);
+                s5 = AddQuantizedBlock(s5, ref Unsafe.Add(ref start, p + 5 * BlockBytes), lo, hi, d);
+                s6 = AddQuantizedBlock(s6, ref Unsafe.Add(ref start, p + 6 * BlockBytes), lo, hi, d);
+                s7 = AddQuantizedBlock(s7, ref Unsafe.Add(ref start, p + 7 * BlockBytes), lo, hi, d);
+            }
+            output[row] = Vector128.Sum(s0);
+            output[row + 1] = Vector128.Sum(s1);
+            output[row + 2] = Vector128.Sum(s2);
+            output[row + 3] = Vector128.Sum(s3);
+            output[row + 4] = Vector128.Sum(s4);
+            output[row + 5] = Vector128.Sum(s5);
+            output[row + 6] = Vector128.Sum(s6);
+            output[row + 7] = Vector128.Sum(s7);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> AddQuantizedBlock(Vector128<float> sum, ref byte block,
+        Vector128<sbyte> lo, Vector128<sbyte> hi, float activationScale)
+    {
+        var scale = activationScale * Scales[Unsafe.ReadUnaligned<ushort>(ref block)];
+        var a = Vector128.LoadUnsafe(ref block, 2).AsSByte();
+        var b = Vector128.LoadUnsafe(ref block, 18).AsSByte();
+        var dot = Dp.DotProduct(Vector128<int>.Zero, a, lo);
+        dot = Dp.DotProduct(dot, b, hi);
+        return AdvSimd.FusedMultiplyAdd(sum, Vector128.ConvertToSingle(dot), Vector128.Create(scale));
     }
 
     private static float QuantizedAvx(ReadOnlySpan<byte> row, ReadOnlySpan<sbyte> input, ReadOnlySpan<float> scales)

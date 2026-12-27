@@ -11,6 +11,8 @@ internal sealed record CpuOptions
     public int Threads { get; }
     public bool Packed { get; }
     public bool Quantize { get; }
+    public bool InterleaveRows => Packed && BitConverter.IsLittleEndian && Kernel == CpuKernel.Neon &&
+        (!Quantize || Dp.IsSupported);
 
     public CpuOptions(CpuKernel kernel = CpuKernel.Auto, int? threads = null, bool packed = true, bool quantize = false)
     {

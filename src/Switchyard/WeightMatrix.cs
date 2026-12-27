@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.Intrinsics.Arm;
 
 namespace Switchyard;
 
@@ -8,10 +10,12 @@ internal sealed class WeightMatrix
 {
     public const int Block = 32;
     public const int BlockBytes = sizeof(ushort) + Block;
+    public const int NeonRows = 8;
     public int Columns { get; }
     public int Rows { get; }
     public int Stride { get; }
     public bool Packed => blocks != null;
+    public int RowGroup { get; } = 1;
     private readonly byte[]? blocks;
     private readonly float[]? values;
 
@@ -22,12 +26,41 @@ internal sealed class WeightMatrix
         (Columns, Rows, Stride, values) = (columns, rows, columns, data);
     }
 
-    public WeightMatrix(int columns, int rows, byte[] data)
+    public WeightMatrix(int columns, int rows, byte[] data, bool interleave = false)
     {
         if (columns <= 0 || columns % Block != 0 || rows <= 0 ||
             data.Length != checked(columns / Block * BlockBytes * rows))
             throw new ArgumentException("Invalid Q8_0 matrix.");
         (Columns, Rows, Stride, blocks) = (columns, rows, columns / Block * BlockBytes, data);
+        if (interleave && rows % NeonRows == 0)
+        {
+            RowGroup = NeonRows;
+            Interleave(data);
+        }
+    }
+
+    // Transpose whole Q8_0 blocks within groups of eight rows. The scale and
+    // signed bytes stay together. Scratch holds only one group at a time.
+    private void Interleave(Span<byte> data)
+    {
+        var size = NeonRows * Stride;
+        var scratch = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            for (var start = 0; start < data.Length; start += size)
+            {
+                var group = data.Slice(start, size);
+                group.CopyTo(scratch);
+                for (var offset = 0; offset < Stride; offset += BlockBytes)
+                    for (var r = 0; r < NeonRows; r++)
+                        scratch.AsSpan(r * Stride + offset, BlockBytes)
+                            .CopyTo(group.Slice(offset * NeonRows + r * BlockBytes, BlockBytes));
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
     }
 
     public void ReadRow(int row, Span<float> output)
@@ -37,12 +70,16 @@ internal sealed class WeightMatrix
         if (blocks == null)
             values.AsSpan(row * Columns, Columns).CopyTo(output);
         else
-            Expand(blocks.AsSpan(row * Stride, Stride), output);
+        {
+            var lane = row % RowGroup;
+            var start = (row - lane) * Stride + lane * BlockBytes;
+            Expand(blocks.AsSpan(start), output, RowGroup);
+        }
     }
 
-    internal static void Expand(ReadOnlySpan<byte> data, Span<float> output)
+    internal static void Expand(ReadOnlySpan<byte> data, Span<float> output, int rowGroup = 1)
     {
-        for (int p = 0, j = 0; j < output.Length; p += BlockBytes, j += Block)
+        for (int p = 0, j = 0; j < output.Length; p += rowGroup * BlockBytes, j += Block)
         {
             var scale = (float)BinaryPrimitives.ReadHalfLittleEndian(data[p..]);
             for (var i = 0; i < Block; i++)
@@ -60,14 +97,25 @@ internal sealed class WeightMatrix
         else
         {
             var data = blocks.AsSpan(first * Stride, result.Length * Stride);
-            if (quantized.IsEmpty)
+            if (!quantized.IsEmpty && (quantized.Length != Columns || scales.Length != Columns / Block))
+                throw new ArgumentException("Invalid Q8 activation dimensions.");
+
+            if (RowGroup == NeonRows)
+            {
+                if (kernel != CpuKernel.Neon || !AdvSimd.Arm64.IsSupported ||
+                    first % NeonRows != 0 || result.Length % NeonRows != 0)
+                    throw new ArgumentException("Expected whole groups of NEON rows.");
+                if (quantized.IsEmpty)
+                    CpuKernels.PackedNeon8(data, input, result);
+                else if (Dp.IsSupported)
+                    CpuKernels.QuantizedNeon8(data, quantized, scales, result);
+                else
+                    throw new NotSupportedException("Interleaved Q8 inputs require ARM dot products.");
+            }
+            else if (quantized.IsEmpty)
                 CpuKernels.Packed(kernel, data, input, result);
             else
-            {
-                if (quantized.Length != Columns || scales.Length != Columns / Block)
-                    throw new ArgumentException("Invalid Q8 activation dimensions.");
                 CpuKernels.Quantized(kernel, data, quantized, scales, result);
-            }
         }
     }
 }

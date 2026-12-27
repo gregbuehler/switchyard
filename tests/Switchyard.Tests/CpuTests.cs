@@ -125,6 +125,70 @@ public class CpuTests
     }
 
     [Fact]
+    public void InterleavedBlocksPreserveEmbeddingLookup()
+    {
+        const int width = 96, rows = 24;
+        var data = Blocks(width, rows);
+        var original = new WeightMatrix(width, rows, data);
+        var tiled = new WeightMatrix(width, rows, data.ToArray(), interleave: true);
+        Assert.Equal(8, tiled.RowGroup);
+        var expected = new float[width];
+        var actual = new float[width];
+        for (var row = 0; row < rows; row++)
+        {
+            original.ReadRow(row, expected);
+            tiled.ReadRow(row, actual);
+            Assert.Equal(expected, actual);
+        }
+        Assert.Throws<ArgumentException>(() =>
+            tiled.MultiplyRows(CpuKernel.Neon, 1, new float[8], actual, [], []));
+        Assert.Throws<ArgumentException>(() =>
+            tiled.MultiplyRows(CpuKernel.Neon, 0, new float[7], actual, [], []));
+
+        var remainder = new WeightMatrix(width, 23, Blocks(width, 23), interleave: true);
+        Assert.Equal(1, remainder.RowGroup);
+        Assert.False(new CpuOptions(CpuKernel.Scalar).InterleaveRows);
+        Assert.False(new CpuOptions(packed: false).InterleaveRows);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GroupedRowsMatchOriginalDotOrder(bool quantize)
+    {
+        // 129 groups split unevenly between workers. The small sibling has
+        // just one group, so several workers get an empty output slice.
+        const int width = 288, rows = 1032;
+        var options = new CpuOptions(quantize: quantize);
+        var input = Enumerable.Range(0, width).Select(i => MathF.Cos(i)).ToArray();
+        var data = Blocks(width, rows);
+        var matrix = new WeightMatrix(width, rows, data.ToArray(), options.InterleaveRows);
+        var small = new WeightMatrix(width, 8, data[..(width / 32 * 34 * 8)], options.InterleaveRows);
+        var serial = new CpuOptions(threads: 1, quantize: quantize);
+        var expected = Product(new WeightMatrix(width, rows, data), input, serial);
+        var output = new float[rows + 2];
+        var sibling = new float[8];
+        output[0] = output[^1] = -123f;
+        using var workers = new CpuWorkers(options.Threads);
+        var cpu = new CpuMatVec(options, width, workers);
+        cpu.Project(input, new(matrix, output.AsMemory(1, rows)), new(small, sibling));
+        Assert.Equal(-123f, output[0]);
+        Assert.Equal(-123f, output[^1]);
+        Assert.Equal(expected, output[1..^1]);
+        Assert.Equal(expected[..8], sibling);
+    }
+
+    private static byte[] Blocks(int width, int rows)
+    {
+        var data = new byte[width / 32 * 34 * rows];
+        var random = new Random(42);
+        random.NextBytes(data);
+        for (var i = 0; i < data.Length; i += 34)
+            BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(i), (Half)(random.NextSingle() - 0.5f));
+        return data;
+    }
+
+    [Fact]
     public void ShapesCheckedBeforeVectorLoads()
     {
         Assert.Throws<ArgumentException>(() => new WeightMatrix(31, 1, new byte[34]));

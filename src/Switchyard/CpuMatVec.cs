@@ -65,8 +65,9 @@ internal sealed class CpuMatVec
         for (var i = 0; i < count; i++)
         {
             var (matrix, output) = group[i];
-            var first = (int)((long)matrix.Rows * index / chunks);
-            var end = (int)((long)matrix.Rows * (index + 1) / chunks);
+            var groups = matrix.Rows / matrix.RowGroup;
+            var first = (int)((long)groups * index / chunks) * matrix.RowGroup;
+            var end = (int)((long)groups * (index + 1) / chunks) * matrix.RowGroup;
             var length = options.Quantize && matrix.Packed ? matrix.Columns : 0;
             matrix.MultiplyRows(options.Kernel, first, output.Span[first..end], input,
                 codes.AsSpan(0, length), scales.AsSpan(0, length / WeightMatrix.Block));

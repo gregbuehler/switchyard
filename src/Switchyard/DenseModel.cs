@@ -50,7 +50,7 @@ internal sealed partial class DenseModel : IDisposable
             ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / headWidth);
 
         WeightMatrix Matrix(string name, int columns, int rows) =>
-            file.ReadMatrix(name, columns, rows, Cpu.Packed);
+            file.ReadMatrix(name, columns, rows, Cpu.Packed, Cpu.InterleaveRows);
 
         embeddings = Matrix("token_embd.weight", width, Tokenizer.Count);
         outputNorm = file.ReadTensor("output_norm.weight", width);

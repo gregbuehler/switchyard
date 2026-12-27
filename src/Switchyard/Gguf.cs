@@ -44,7 +44,7 @@ internal sealed class Gguf : IDisposable
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
     public int TensorCount => tensors.Count;
 
-    public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed)
+    public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed, bool interleave = false)
     {
         var tensor = Validate(name, [columns, rows]);
         if (!packed || tensor.Type == 0)
@@ -52,7 +52,7 @@ internal sealed class Gguf : IDisposable
         var data = GC.AllocateUninitializedArray<byte>(checked(columns / WeightMatrix.Block * WeightMatrix.BlockBytes * rows));
         reader.BaseStream.Position = tensorData + tensor.Offset;
         reader.BaseStream.ReadExactly(data);
-        return new WeightMatrix(columns, rows, data);
+        return new WeightMatrix(columns, rows, data, interleave);
     }
 
     public float[] ReadTensor(string name, params ReadOnlySpan<int> shape)
