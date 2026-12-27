@@ -8,7 +8,7 @@ using System.Runtime.Intrinsics.X86;
 
 namespace Switchyard;
 
-// Q4_K and Q5_K use an affine transform per 32 values. Q6_K uses two
+// Q4_K and Q5_K use an affine transform per 32 values. Q3_K and Q6_K use two
 // independent signed scales per 32 values. Keep these groups aligned with
 // the existing Q8 input blocks, so projections share activation quantization.
 internal static partial class KQuant
@@ -18,11 +18,14 @@ internal static partial class KQuant
 
     public static int BlockBytes(uint type) => type switch
     {
+        11 => 110,
         12 => 144,
         13 => 176,
         14 => 210,
         _ => throw new NotSupportedException($"Unsupported K-quant encoding {type}.")
     };
+
+    internal static int ScaleOffset(uint type) => type switch { 11 => 108, 14 => 208, _ => 0 };
 
     private readonly record struct Group(Vector128<sbyte> Lo, Vector128<sbyte> Hi,
         float ScaleLo, float ScaleHi, float Min);
@@ -39,18 +42,38 @@ internal static partial class KQuant
         {
             this.type = type;
             this.data = data;
-            d = (float)BinaryPrimitives.ReadHalfLittleEndian(type == 14 ? data[208..] : data);
-            dMin = type == 14 ? 0 : (float)BinaryPrimitives.ReadHalfLittleEndian(data[2..]);
+            d = (float)BinaryPrimitives.ReadHalfLittleEndian(data[ScaleOffset(type)..]);
+            dMin = type is 11 or 14 ? 0 : (float)BinaryPrimitives.ReadHalfLittleEndian(data[2..]);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Vector128<byte> Load(int index) =>
             Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(data), (nuint)index);
 
+        private int Scale3(int index)
+        {
+            var low = data[96 + (index & 7)] >> (4 * (index >> 3));
+            var high = data[104 + (index & 3)] >> (2 * (index >> 2));
+            return ((low & 15) | ((high & 3) << 4)) - 32;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Group Unpack(int group)
         {
             var mask = Vector128.Create((byte)15);
+            if (type == 11)
+            {
+                // A clear high bit denotes a negative code. Each low byte
+                // contributes two bits to four successive groups.
+                var start = 32 + (group >> 2) * 32;
+                var shift = (group & 3) * 2;
+                var low = Vector128.Create((byte)3);
+                var sign = Vector128.Create((byte)(1 << group));
+                var bias = Vector128.Create((byte)4);
+                var a = ((Load(start) >> shift) & low) - (Vector128.Equals(Load(0) & sign, Vector128<byte>.Zero) & bias);
+                var b = ((Load(start + 16) >> shift) & low) - (Vector128.Equals(Load(16) & sign, Vector128<byte>.Zero) & bias);
+                return new Group(a.AsSByte(), b.AsSByte(), d * Scale3(group * 2), d * Scale3(group * 2 + 1), 0);
+            }
             if (type == 14)
             {
                 // Each 128-value half has two alternating low-nibble arrays
@@ -242,7 +265,7 @@ internal static partial class KQuant
                     var w = block.Unpack(group);
                     ref readonly var x = ref inputs[j];
                     var totals = sums.IsEmpty ? Vector128<int>.Zero : sums[j];
-                    if (sums.IsEmpty && type != 14)
+                    if (sums.IsEmpty && type is 12 or 13)
                     {
                         sa += ScalarProduct(w, x.A, x.Scales[0]);
                         sb += ScalarProduct(w, x.B, x.Scales[1]);

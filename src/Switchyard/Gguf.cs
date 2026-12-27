@@ -53,7 +53,7 @@ internal sealed partial class Gguf : IDisposable
 
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
     public int TensorCount => tensors.Count;
-    public static bool IsSupportedType(uint type) => type is 0 or 8 or 12 or 13 or 14;
+    public static bool IsSupportedType(uint type) => type is 0 or 8 or 11 or 12 or 13 or 14;
 
     public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed, bool interleave = false) =>
         ReadMatrix(Validate(name, [columns, rows]), columns, rows, packed, interleave);

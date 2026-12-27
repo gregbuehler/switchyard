@@ -15,6 +15,16 @@ __device__ __forceinline__ float read_weight(const byte *p, int i, int type) {
         return half_at(p) * ((const i8 *)(p + 2))[i & 31];
     }
     int j = i & 255;
+    if (type == 11) {
+        p += (i >> 8) * 110;
+        int lane = j & 31, group = j >> 5, part = j >> 4;
+        int q = p[32 + (j >> 7) * 32 + lane] >> (2 * (group & 3));
+        int code = (q & 3) - ((p[lane] & (1 << group)) ? 0 : 4);
+        int low = p[96 + (part & 7)] >> (4 * (part >> 3));
+        int high = p[104 + (part & 3)] >> (2 * (part >> 2));
+        int scale = (low & 15) + ((high & 3) << 4) - 32;
+        return half_at(p + 108) * scale * code;
+    }
     if (type == 14) {
         p += (i >> 8) * 210;
         int lane = j & 31, part = (j >> 5) & 3;
@@ -35,15 +45,15 @@ __device__ __forceinline__ float read_weight(const byte *p, int i, int type) {
 }
 
 // Single-token fast paths keep the original accumulation and shuffle order.
-// Q4_K and Q6_K superblocks have eight groups of 32 weights. Unroll them so
+// K-quant superblocks have eight groups of 32 weights. Unroll them so
 // the compiler can share scales and split each packed byte just once.
 template<int Type>
 __device__ __forceinline__ float decode_dot(const byte *row, const float *x, int width) {
     int lane = threadIdx.x & 31;
     float s = 0;
-    if (Type == 12 || Type == 14) {
+    if (Type != 8) {
         for (int b = 0; b < width; b += 256) {
-            const byte *p = row + (b >> 8) * (Type == 14 ? 210 : 144);
+            const byte *p = row + (b >> 8) * (Type == 11 ? 110 : Type == 14 ? 210 : 144);
             #pragma unroll
             for (int g = 0; g < 8; g++) {
                 int i = g * 32 + lane;
@@ -66,8 +76,9 @@ extern "C" __global__ void project(const byte *weights, const float *x, float *o
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
-    if (count == 1 && type == 8) {
-        float s = decode_dot<8>(weights + (unsigned long long)row * stride, x, width);
+    if (count == 1 && (type == 8 || type == 11)) {
+        const byte *p = weights + (unsigned long long)row * stride;
+        float s = type == 8 ? decode_dot<8>(p, x, width) : decode_dot<11>(p, x, width);
         if (!lane) out[row] = s;
         return;
     }
@@ -144,8 +155,9 @@ extern "C" __global__ void qkv(Matrix q, Matrix k, Matrix v, const float *x, flo
         m = k;
         if (row >= kr) { row -= kr; out += kr * count; m = v; }
     }
-    if (count == 1 && m.type == 8) {
-        float s = decode_dot<8>(m.row(row), x, width);
+    if (count == 1 && (m.type == 8 || m.type == 11)) {
+        const byte *p = m.row(row);
+        float s = m.type == 8 ? decode_dot<8>(p, x, width) : decode_dot<11>(p, x, width);
         if (!lane) out[row] = s;
         return;
     }
@@ -165,6 +177,16 @@ extern "C" __global__ void qkv(Matrix q, Matrix k, Matrix v, const float *x, flo
     }
 }
 
+__device__ __forceinline__ bool single_expert_type(int type) {
+    return type == 11 || type == 12 || type == 14;
+}
+
+__device__ __forceinline__ float expert_dot(int type, const byte *row, const float *x, int width) {
+    if (type == 11) return decode_dot<11>(row, x, width);
+    if (type == 14) return decode_dot<14>(row, x, width);
+    return decode_dot<12>(row, x, width);
+}
+
 // One tile addresses up to four positions routed to one expert. Project
 // gate and up from a shared input, writing only their activated product.
 template<int N>
@@ -173,17 +195,11 @@ __device__ __forceinline__ void gate_rows(const Tile &tile, const float *x, cons
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
-    if (N == 1 && tile.gate.type == 14 && tile.up.type == 14) {
+    int type = tile.gate.type;
+    if (N == 1 && type == tile.up.type && single_expert_type(type)) {
         int offset = tile.token[0] * width;
-        float a = decode_dot<14>(tile.gate.row(row), x + offset, width);
-        float b = decode_dot<14>(tile.up.row(row), y + offset, width);
-        if (!lane) hidden[tile.slot[0] * rows + row] = a / (1 + expf(-a)) * b;
-        return;
-    }
-    if (N == 1 && tile.gate.type == 12 && tile.up.type == 12) {
-        int offset = tile.token[0] * width;
-        float a = decode_dot<12>(tile.gate.row(row), x + offset, width);
-        float b = decode_dot<12>(tile.up.row(row), y + offset, width);
+        float a = expert_dot(type, tile.gate.row(row), x + offset, width);
+        float b = expert_dot(type, tile.up.row(row), y + offset, width);
         if (!lane) hidden[tile.slot[0] * rows + row] = a / (1 + expf(-a)) * b;
         return;
     }
@@ -213,15 +229,9 @@ __device__ __forceinline__ void down_rows(const Tile &tile, const float *hidden,
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
-    if (N == 1 && tile.down.type == 14) {
+    if (N == 1 && single_expert_type(tile.down.type)) {
         int offset = tile.slot[0];
-        float s = decode_dot<14>(tile.down.row(row), hidden + offset * width, width);
-        if (!lane) output[offset * rows + row] = s;
-        return;
-    }
-    if (N == 1 && tile.down.type == 12) {
-        int offset = tile.slot[0];
-        float s = decode_dot<12>(tile.down.row(row), hidden + offset * width, width);
+        float s = expert_dot(tile.down.type, tile.down.row(row), hidden + offset * width, width);
         if (!lane) output[offset * rows + row] = s;
         return;
     }

@@ -27,24 +27,25 @@ public sealed class ExpertMapTests : IDisposable
         static string Digest(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
     }
 
-    private void WritePair()
+    private void WritePair(uint baseType = 12)
     {
-        MoeFixture.Write(Base, layers: new([12, 12]));
+        MoeFixture.Write(Base, layers: new([baseType, baseType]));
         // The donor has a different output head. The base head must win.
         MoeFixture.Write(Donor, layers: new([14, 14], Head: 2));
     }
 
     [Theory]
+    [InlineData(1, true, 11u)]
     [InlineData(0, false)]
     [InlineData(1, false)]
     [InlineData(1, true)]
     [InlineData(2, true)]
-    public void MatchesIndependentSingleFileControl(int promoted, bool quantize)
+    public void MatchesIndependentSingleFileControl(int promoted, bool quantize, uint baseType = 12)
     {
-        WritePair();
+        WritePair(baseType);
         var ids = Enumerable.Range(2 - promoted, promoted).ToArray();
         var control = Path.Combine(dir.FullName, "control.gguf");
-        MoeFixture.Write(control, layers: new([promoted == 2 ? 14u : 12u, promoted >= 1 ? 14u : 12u]));
+        MoeFixture.Write(control, layers: new([promoted == 2 ? 14u : baseType, promoted >= 1 ? 14u : baseType]));
         using var original = new Gguf(Base);
         using var mixed = new Gguf(Base, WriteMap(ids));
         using var assembled = new Gguf(control);
@@ -53,7 +54,7 @@ public sealed class ExpertMapTests : IDisposable
         var cpu = new CpuOptions(threads: 1, quantize: quantize);
         var before = config.ExpertBytes(original, plan, cpu);
         var after = config.ExpertBytes(mixed, plan, cpu);
-        Assert.Equal(before + promoted * 3L * 3 * 256 * (210 - 144), after);
+        Assert.Equal(before + promoted * 3L * 3 * 256 * (210 - KQuant.BlockBytes(baseType)), after);
         Assert.Equal(config.WeightBytes(assembled, plan, cpu), config.WeightBytes(mixed, plan, cpu));
         var cuda = new CudaOptions(WeightLimit: long.MaxValue);
         var preview = CudaPlacementPreview.Create(mixed, config, plan, cpu, cuda);

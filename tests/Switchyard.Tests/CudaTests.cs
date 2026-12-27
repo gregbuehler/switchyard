@@ -103,13 +103,13 @@ public class CudaTests
     [CudaFact]
     public void SingleTokenQkvMatchesBatchedProjectionAndGraphReplay()
     {
-        const int width = 544;
         using var workers = new CpuWorkers(1);
-        foreach (var mixed in new[] { false, true })
+        foreach (var (type, mixed) in new[] { (8u, false), (8u, true), (11u, false) })
         {
-            var q = CudaProbe.Matrix(8, width, 17);
-            var k = CudaProbe.Matrix(mixed ? 0u : 8u, width, 7, 23);
-            var v = CudaProbe.Matrix(8, width, 7, 42);
+            var width = type == 11 ? 512 : 544;
+            var q = CudaProbe.Matrix(type, width, 17);
+            var k = CudaProbe.Matrix(mixed ? 0u : type, width, 7, 23);
+            var v = CudaProbe.Matrix(type, width, 7, 42);
             using var gpu = new CudaBackend(new(Graphs: true), 2 * (width + 31));
             gpu.Reserve(false, q, k, v);
             gpu.Upload();
@@ -135,6 +135,9 @@ public class CudaTests
             Assert.Equal(2L, gpu.Stats.GraphReplays);
         }
     }
+
+    [CudaFact]
+    public void SingleTokenQ3ExpertsMatchBatchedTiles() => CheckSingleExpert(11);
 
     [CudaFact]
     public void SingleTokenQ4ExpertsMatchBatchedTiles() => CheckSingleExpert(12);

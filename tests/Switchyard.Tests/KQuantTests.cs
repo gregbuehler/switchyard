@@ -7,12 +7,13 @@ namespace Switchyard.Tests;
 public class KQuantTests
 {
     [Theory]
+    [InlineData(11u, 110, "228E29802F66DF0C4193AC945AA6F77691AAFEB78B734C1977CC85C8263CBBB0")]
     [InlineData(12u, 144, "285AA77AD3B23F98D1F15B41A59D5D33762C6640ED0BF7CC3A95C11BF6572BCF")]
     [InlineData(13u, 176, "F3A9C686D34A74ACC7BAEEB9F5C96A53A24AED2708194C64560FCF4AB6B2D862")]
     [InlineData(14u, 210, "9A9695651274599155E21531712B5E7C213D15D157220A7742C0E53F10265282")]
     public void PackedBlocksMatchIndependentGgmlReference(uint type, int bytes, string expected)
     {
-        // Precomputed with dequantize_row_q{4,5,6}_K from llama.cpp b13729
+        // Precomputed with GGML dequantize_row_q3_K and llama.cpp b13729 q{4,5,6}_K
         // on three deterministic blocks. Compare all 768 little-endian FP32 values.
         var data = Blocks(type, bytes, 3);
         var matrix = new WeightMatrix(768, 1, data, type, interleave: true);
@@ -32,6 +33,7 @@ public class KQuantTests
     [Theory]
     [InlineData(0u, 1024)]
     [InlineData(8u, 272)]
+    [InlineData(11u, 110)]
     [InlineData(12u, 144)]
     [InlineData(13u, 176)]
     [InlineData(14u, 210)]
@@ -75,6 +77,7 @@ public class KQuantTests
     }
 
     [Theory]
+    [InlineData(11u, 110)]
     [InlineData(12u, 144)]
     [InlineData(13u, 176)]
     [InlineData(14u, 210)]
@@ -109,14 +112,16 @@ public class KQuantTests
     [InlineData(true, true)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    public void MixedProjectionsMatchIndependentDotAndSerial(bool scalar, bool quantize)
+    [InlineData(false, true, 11u)]
+    [InlineData(false, false, 11u)]
+    public void MixedProjectionsMatchIndependentDotAndSerial(bool scalar, bool quantize, uint firstType = 12)
     {
         const int width = 512, rows = 96;
         var options = new CpuOptions(scalar ? CpuKernel.Scalar : CpuKernel.Auto, quantize: quantize);
         using var team = new CpuWorkers(options.Threads);
         var weights = new[]
         {
-            new WeightMatrix(width, rows, Blocks(12, 144, rows * 2), 12, true),
+            new WeightMatrix(width, rows, Blocks(firstType, KQuant.BlockBytes(firstType), rows * 2), firstType, true),
             new WeightMatrix(width, rows, Blocks(13, 176, rows * 2), 13, true),
             new WeightMatrix(width, rows, Blocks(14, 210, rows * 2), 14, true)
         };
@@ -167,6 +172,7 @@ public class KQuantTests
     }
 
     [Theory]
+    [InlineData(11u)]
     [InlineData(12u)]
     [InlineData(13u)]
     [InlineData(14u)]
@@ -179,9 +185,9 @@ public class KQuantTests
         for (var p = 0; p < data.Length; p += bytes)
         {
             var value = (Half)(random.NextSingle() * 0.003f);
-            var offset = type == 14 ? 208 : 0;
+            var offset = KQuant.ScaleOffset(type);
             BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + offset), value);
-            if (type != 14)
+            if (type is 12 or 13)
             {
                 // Include zero minima. The reference uses two separately
                 // scaled half-products in these groups, even for Q4 and Q5.
@@ -239,8 +245,8 @@ public class KQuantTests
             else if (type == 8)
                 for (var i = 0; i < bytes; i += 34)
                     BinaryPrimitives.WriteHalfLittleEndian(block[i..], (Half)((seed + 1) / 128f));
-            else if (type == 14)
-                BinaryPrimitives.WriteHalfLittleEndian(block[208..], (Half)(-(seed % 7 + 1) / 1024f));
+            else if (type is 11 or 14)
+                BinaryPrimitives.WriteHalfLittleEndian(block[KQuant.ScaleOffset(type)..], (Half)(-(seed % 7 + 1) / 1024f));
             else
             {
                 BinaryPrimitives.WriteHalfLittleEndian(block, (Half)((seed % 7 + 1) / 128f));

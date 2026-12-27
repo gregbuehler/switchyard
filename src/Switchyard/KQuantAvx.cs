@@ -90,26 +90,35 @@ internal static partial class KQuant
         }
     }
 
-    // Decode directly from one validated 144, 176 or 210 byte block.
+    // Decode directly from one validated 110, 144, 176 or 210 byte block.
     // The unpacked codes live only for its one or four dot products.
     private readonly struct AvxBlock
     {
         private readonly Vector256<byte> w0, w1, w2, w3, w4, w5, w6, w7;
         private readonly Vector256<float> scale, other;
-        private readonly bool signed;
+        private readonly byte bias;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public AvxBlock(uint type, ref byte block)
         {
-            signed = type == 14;
-            if (signed)
+            bias = type == 11 ? (byte)4 : type == 14 ? (byte)32 : (byte)0;
+            if (bias != 0)
             {
-                var d = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref block, 208));
-                var pairs = Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref block, 192).AsSByte()).AsInt32();
+                var d = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref block, ScaleOffset(type)));
+                var scales = type == 11 ? Scales3(ref block) : Vector128.LoadUnsafe(ref block, 192).AsSByte();
+                var pairs = Avx2.ConvertToVector256Int16(scales).AsInt32();
                 var even = Avx2.ShiftRightArithmetic(Avx2.ShiftLeftLogical(pairs, 16), 16);
                 var odd = Avx2.ShiftRightArithmetic(pairs, 16);
                 scale = Avx.ConvertToVector256Single(even) * d;
                 other = Avx.ConvertToVector256Single(odd) * d;
+                if (type == 11)
+                {
+                    var signs = Vector256.LoadUnsafe(ref block);
+                    DecodeThree(Vector256.LoadUnsafe(ref block, 32), signs, out w0, out w1, out w2, out w3);
+                    DecodeThree(Vector256.LoadUnsafe(ref block, 64), Avx2.ShiftRightLogical(signs.AsUInt16(), 4).AsByte(),
+                        out w4, out w5, out w6, out w7);
+                    return;
+                }
                 DecodeSix(Vector256.LoadUnsafe(ref block), Vector256.LoadUnsafe(ref block, 32),
                     Vector256.LoadUnsafe(ref block, 128), out w0, out w1, out w2, out w3);
                 DecodeSix(Vector256.LoadUnsafe(ref block, 64), Vector256.LoadUnsafe(ref block, 96),
@@ -164,6 +173,31 @@ internal static partial class KQuant
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<sbyte> Scales3(ref byte block)
+        {
+            // Only twelve scale bytes precede the final half.
+            var lo = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref block, 96));
+            var hi = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 104));
+            var low = Vector128.Create(lo, lo >> 4).AsByte() & Vector128.Create((byte)15);
+            var high = Vector128.Create(hi << 4, hi << 2, hi, hi >> 2).AsByte() & Vector128.Create((byte)48);
+            return ((low | high) - Vector128.Create((byte)32)).AsSByte();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void DecodeThree(Vector256<byte> codes, Vector256<byte> signs,
+            out Vector256<byte> a, out Vector256<byte> b, out Vector256<byte> c, out Vector256<byte> d)
+        {
+            var low = Vector256.Create((byte)3);
+            var high = Vector256.Create((byte)4);
+            a = (codes & low) | (Avx2.ShiftLeftLogical(signs.AsUInt16(), 2).AsByte() & high);
+            b = (Avx2.ShiftRightLogical(codes.AsUInt16(), 2).AsByte() & low) |
+                (Avx2.ShiftLeftLogical(signs.AsUInt16(), 1).AsByte() & high);
+            c = (Avx2.ShiftRightLogical(codes.AsUInt16(), 4).AsByte() & low) | (signs & high);
+            d = (Avx2.ShiftRightLogical(codes.AsUInt16(), 6).AsByte() & low) |
+                (Avx2.ShiftRightLogical(signs.AsUInt16(), 1).AsByte() & high);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void DecodeSix(Vector256<byte> ab, Vector256<byte> cd, Vector256<byte> high,
             out Vector256<byte> a, out Vector256<byte> b, out Vector256<byte> c, out Vector256<byte> d)
         {
@@ -180,11 +214,11 @@ internal static partial class KQuant
         private Vector256<int> Dot(Vector256<byte> weight, Vector256<sbyte> input)
         {
             // VPMADDUBSW cannot saturate here: 2 * 63 * 128 < 32768.
-            // Q6_K stores codes biased by 32. Remove that bias per pair
+            // Q3_K and Q6_K store biased codes. Remove that bias per pair
             // before reduction so the two independent 16-code scales survive.
             var pairs = Avx2.MultiplyAddAdjacent(weight, input);
-            if (signed)
-                pairs -= Avx2.MultiplyAddAdjacent(Vector256.Create((byte)32), input);
+            if (bias != 0)
+                pairs -= Avx2.MultiplyAddAdjacent(Vector256.Create(bias), input);
             return Avx2.MultiplyAddAdjacent(pairs, Vector256.Create((short)1));
         }
 
@@ -206,7 +240,7 @@ internal static partial class KQuant
             var lo = Vector256.Create(first.GetLower(), last.GetLower());
             var hi = Vector256.Create(first.GetUpper(), last.GetUpper());
             var activation = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(lane.Scales), (nuint)group);
-            if (signed)
+            if (bias != 0)
                 return (scale * Avx.ConvertToVector256Single(lo) + other * Avx.ConvertToVector256Single(hi)) * activation;
 
             var totals = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(lane.Sums), (nuint)group);

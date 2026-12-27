@@ -13,7 +13,7 @@ internal static class CudaProbe
             .Select(_ => random.NextSingle() - 0.5f).ToArray()).ToArray();
         var max = 0f;
         using var workers = new CpuWorkers(1);
-        foreach (var type in new uint[] { 0, 8, 12, 13, 14 })
+        foreach (var type in new uint[] { 0, 8, 11, 12, 13, 14 })
         {
             var cpu = Matrix(type);
             var gpu = Matrix(type);
@@ -28,6 +28,8 @@ internal static class CudaProbe
                 for (var i = 0; i < count; i++)
                     lanes[i].Prepare(inputs[i], new CpuMatVec.Projection(gpu, outputs[i]));
                 CpuMatVec.ProjectBatch(lanes, count);
+                var single = new float[rows];
+                lanes[0].Multiply(inputs[0], gpu, single);
                 var expected = new float[rows];
                 for (var i = 0; i < count; i++)
                 {
@@ -35,6 +37,8 @@ internal static class CudaProbe
                     for (var j = 0; j < rows; j++)
                     {
                         var error = Math.Abs(outputs[i][j] - expected[j]);
+                        if (i == 0)
+                            error = Math.Max(error, Math.Abs(single[j] - expected[j]));
                         if (!float.IsFinite(error) || error > 0.0001f * Math.Max(1f, Math.Abs(expected[j])))
                             throw new InvalidDataException($"CUDA type {type}, Q8={q} diverged at {i}/{j} by {error}.");
                         max = Math.Max(max, error);
@@ -57,7 +61,7 @@ internal static class CudaProbe
         for (var p = 0; p < packed.Length; p += bytes)
         {
             var scale = (Half)((rng.NextSingle() - 0.5f) * 0.001f);
-            BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(type == 14 ? p + 208 : p), scale);
+            BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(p + KQuant.ScaleOffset(type)), scale);
             if (type is 12 or 13)
                 BinaryPrimitives.WriteHalfLittleEndian(packed.AsSpan(p + 2), (Half)0.005f);
         }

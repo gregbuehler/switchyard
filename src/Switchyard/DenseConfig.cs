@@ -25,7 +25,7 @@ internal sealed record DenseConfig
             (arch != "qwen3moe" && file.Get($"{arch}.expert_count", 0u) != 0))
             throw new NotSupportedException("This runner supports dense Llama, Qwen3 and Qwen3MoE models.");
         if (file.TensorTypes.Any(t => !Gguf.IsSupportedType(t)))
-            throw new NotSupportedException("This runner supports F32, Q8_0, Q4_K, Q5_K and Q6_K tensors.");
+            throw new NotSupportedException("This runner supports F32, Q8_0, Q3_K, Q4_K, Q5_K and Q6_K tensors.");
 
         IsQwen3 = arch is "qwen3" or "qwen3moe";
         if (IsQwen3
