@@ -1,7 +1,7 @@
 namespace Switchyard;
 
 internal sealed record PromptCacheStats(int Capacity, int MaxEntries, int Entries, int Tokens,
-    long KvBytes, long Hits, long Misses, long Evictions, long StoredTokens);
+    long KvBytes, long Hits, long Misses, long Evictions, long StoredTokens, bool Continuations = false, long ContinuationTokens = 0);
 
 internal sealed partial class DenseModel
 {
@@ -16,8 +16,8 @@ internal sealed partial class DenseModel
         return (int)Math.Min(tokens, (long)context * maxEntries);
     }
 
-    public PromptCache? CreatePromptCache(int tokens, int maxEntries = 16) =>
-        tokens == 0 ? null : new PromptCache(this, tokens, maxEntries);
+    public PromptCache? CreatePromptCache(int tokens, int maxEntries = 16, bool continuations = false) =>
+        tokens == 0 ? null : new PromptCache(this, tokens, maxEntries, continuations);
 
     // Each snapshot owns only its final activation and a list of views onto
     // immutable pages. A branch can end anywhere inside the last shared page.
@@ -31,16 +31,18 @@ internal sealed partial class DenseModel
         private readonly Lock gate = new();
         private List<Entry> entries = []; // Most recently used first.
         private int retained;
-        private long hits, misses, evictions, storedTokens;
+        private long hits, misses, evictions, storedTokens, continuationTokens;
+        public bool Continuations { get; }
         public int Capacity { get; }
         public int MaxEntries { get; }
 
-        public PromptCache(DenseModel owner, int capacity, int maxEntries = 16)
+        public PromptCache(DenseModel owner, int capacity, int maxEntries = 16, bool continuations = false)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
             this.owner = owner;
             Capacity = PromptCacheCapacity(capacity, owner.ContextLength, maxEntries);
             MaxEntries = maxEntries;
+            Continuations = continuations;
         }
 
         public PromptCacheStats Stats
@@ -49,7 +51,7 @@ internal sealed partial class DenseModel
             {
                 lock (gate)
                     return new(Capacity, MaxEntries, entries.Count, retained, retained * owner.KvBytesPerToken,
-                        hits, misses, evictions, storedTokens);
+                        hits, misses, evictions, storedTokens, Continuations, continuationTokens);
             }
         }
 
@@ -59,7 +61,7 @@ internal sealed partial class DenseModel
             {
                 entries.Clear();
                 retained = 0;
-                hits = misses = evictions = storedTokens = 0;
+                hits = misses = evictions = storedTokens = continuationTokens = 0;
             }
         }
 
@@ -130,7 +132,7 @@ internal sealed partial class DenseModel
         // Recheck the resident prefixes at publication. Another session can
         // finish between restore and store. No lock spans model evaluation.
         internal void Store(string? key, IReadOnlyList<int> ids, int restored, KvCache[] source,
-            float[] activation, CancellationToken cancellation)
+            float[] activation, CancellationToken cancellation, bool continuation = false)
         {
             lock (gate)
             {
@@ -169,7 +171,11 @@ internal sealed partial class DenseModel
                         length == ids.Count ? (float[])activation.Clone() : null);
                     Publish(entry, match, shared, cancellation);
                     storedTokens += length - shared;
+                    if (continuation)
+                        continuationTokens += length - Math.Max(shared, restored);
                 }
+                if (continuation)
+                    return;
                 if (restored > 0)
                     hits++;
                 else

@@ -50,7 +50,11 @@ internal static class Benchmark
             var budget = cuda.WeightLimit is long cap ? $"{cap / 1048576} MiB weight cap" : "automatic weight budget";
             var policy = CudaPlacementPlanner.Name(cuda.Placement);
             var graphs = cuda.Graphs ? " · CUDA graphs" : "";
-            Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · {policy}{graphs} · CPU retains all weights · host KV");
+            var kvBytes = CudaBackend.KvReservation(cuda, config, plan, options.Cpu);
+            var kv = kvBytes == 0 ? "host KV" : $"host KV + {kvBytes / 1048576.0:F2} MiB device KV ({cuda.KvTokens} positions)";
+            if (kvBytes != 0 && cuda.WeightLimit != null)
+                budget = $"{cuda.WeightLimit / 1048576} MiB weights + KV cap";
+            Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · {policy}{graphs} · CPU retains all weights · {kv}");
             if (options.Command == "plan" && cuda.WeightLimit != null)
                 CudaPlacementPreview.Create(file, config, plan, options.Cpu, cuda)
                     .Print(config, plan, cuda.Calibration, evaluation);
@@ -232,6 +236,8 @@ internal static class Benchmark
             Console.WriteLine($"CUDA work     {stats.Launches} launches · {stats.UploadedBytes / 1048576.0:F2} MiB sent · {stats.DownloadedBytes / 1048576.0:F2} MiB received including warm-up");
             if (stats.DeviceAssignments + stats.HostAssignments > 0)
                 Console.WriteLine($"Expert work   {stats.DeviceAssignments} GPU · {stats.HostAssignments} CPU token/expert pairs including warm-up");
+            if (stats.KvBytes > 0)
+                Console.WriteLine($"GPU attention {stats.AttentionTokens} token/layer pairs including warm-up · combined attention and projection times in proj");
             if (stats.Placement == "prefetch")
                 Console.WriteLine($"Prefetch      {stats.ExpertReplacements} uploads · {stats.PrefetchBytes / 1048576.0:F2} MiB · {stats.PrefetchHits}/{stats.PrefetchEvaluated} next-token hits · {stats.PrefetchSkipped} skipped while busy");
         }

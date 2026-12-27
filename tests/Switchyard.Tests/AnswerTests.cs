@@ -3,6 +3,77 @@ namespace Switchyard.Tests;
 public class AnswerTests
 {
     [Fact]
+    public void ComparingEqualTotalsStillFindsLostPassesAndRejectsDifferentWorkloads()
+    {
+        static string Report(string first, string second, int limit = 16) =>
+            System.Text.Json.JsonSerializer.Serialize(new
+            {
+                tasksSha256 = new string('b', 64),
+                limit,
+                modes = new[] { new { thinking = false, sampling = Sampling.Greedy, attempts = new[]
+                {
+                    new AnswerBenchmark.Result(first, 20, 3, 0, 1, 5),
+                    new AnswerBenchmark.Result(second, 20, 3, 0, 1, 5)
+                } } }
+            });
+        var original = Report("correct", "wrong");
+        var output = new StringWriter();
+        Assert.False(AnswerComparison.Compare(original, Report("truncated", "correct"), output));
+        Assert.Contains("Task 1 · correct → truncated", output.ToString());
+        Assert.Contains("1 gained · 1 lost", output.ToString());
+        Assert.True(AnswerComparison.Compare(original, Report("correct", "correct"), TextWriter.Null));
+        Assert.Throws<InvalidDataException>(() => AnswerComparison.Compare(original, Report("correct", "wrong", 32), output));
+        Assert.Throws<InvalidDataException>(() => AnswerComparison.Compare(original, "{}", output));
+    }
+
+    [Fact]
+    public void ConstrainedRunsRequireAnExplicitDirectFormat()
+    {
+        Assert.Equal("integer", Options.Parse(["run", "--format", "integer"]).AnswerFormat);
+        Assert.True(Options.Parse(["bench", "--tasks", "cases.json", "--effort", "none", "--constrain"]).Constrain);
+        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--tasks", "cases.json", "--constrain"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--format", "time", "--effort", "low"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["run", "--format", "time", "--remote", "server"]));
+        Assert.Throws<InvalidDataException>(() => AnswerBenchmark.Parse("""
+            [{"prompt":"A","expected":"1","format":"1"}]
+            """));
+    }
+
+    [Fact]
+    public void FormatMaskOnlyExposesLegalNextTokensAndNeverReadsTheAnswer()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path);
+            using var file = new Gguf(path);
+            using var model = new DenseModel(file, cpu: new CpuOptions(threads: 1));
+            var tokenizer = (QwenTokenizer)model.Tokenizer;
+            int[] Allowed(string format, string prefix)
+            {
+                var logits = new float[tokenizer.Count];
+                tokenizer.MaskFormat(logits, format, prefix.Length, prefix.LastOrDefault());
+                return Enumerable.Range(0, logits.Length).Where(i => float.IsFinite(logits[i])).ToArray();
+            }
+            Assert.Equal("-0123456789".Select(c => (int)c), Allowed("integer", ""));
+            Assert.Equal("0123456789".Select(c => (int)c), Allowed("integer", "-"));
+            Assert.Contains(258, Allowed("integer", "-5"));
+            Assert.Equal("0123".Select(c => (int)c), Allowed("time", "2"));
+            Assert.Equal([(int)':'], Allowed("time", "23"));
+            Assert.DoesNotContain((int)'6', Allowed("time", "23:"));
+            Assert.All(Allowed("time", "23:59"), id => Assert.True(tokenizer.IsEnd(id)));
+            var request = new AnswerBenchmark.Case("A", "00:00", Format: "time");
+            var options = new SamplingOptions(Temperature: 0);
+            AnswerBenchmark.Result Run(string expected, int limit) =>
+                AnswerBenchmark.Measure(model, request with { Expected = expected }, new(false), limit, options, constrain: true);
+            Assert.Equal("correct", Run("00:00", 6).Status);
+            Assert.Equal("wrong", Run("23:59", 6).Status);
+            Assert.Equal("truncated", Run("00:00", 5).Status);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void ConversationTasksValidateEveryStepBeforeRunning()
     {
         var task = Assert.Single(AnswerBenchmark.Parse("""
@@ -152,6 +223,28 @@ public class AnswerTests
         Assert.Equal(1, metrics.RepeatedTails);
         Assert.Equal(10, metrics.FailedTokens);
         Assert.Equal(13, metrics.TokensPerCorrect);
+    }
+
+    [Fact]
+    public void ContentDiagnosticsDoNotChangeStrictScores()
+    {
+        var number = new AnswerBenchmark.Case("calculate", "593");
+        Assert.True(AnswerBenchmark.FormatOnly("47 × 13 - 18 = 611 - 18 = 593", number));
+        foreach (var s in new[] { "593", "Answer 593", "1=593", "592 or 593", "593 is wrong", "1 / 0 = 593" })
+            Assert.False(AnswerBenchmark.FormatOnly(s, number));
+        var list = new AnswerBenchmark.Case("sort", "apple,mint,zebra");
+        Assert.True(AnswerBenchmark.FormatOnly("apple, mint, zebra", list));
+        Assert.False(AnswerBenchmark.FormatOnly("apple, zebra, mint", list));
+        var regex = new AnswerBenchmark.Case("regex", Matches: ["A"], Rejects: ["a"]);
+        Assert.True(AnswerBenchmark.FormatOnly("```regex\n^[A-Z]$\n```", regex));
+        Assert.False(AnswerBenchmark.FormatOnly("```regex\n.\n```", regex));
+        Assert.False(AnswerBenchmark.FormatOnly("```\n^A$\n```\nmore", regex));
+        var m = AnswerBenchmark.Metrics([new("wrong", 1, 8, 0, null, 50, FormatMiss: true),
+            new("truncated", 1, 8, 0, null, 50), new("correct", 1, 1, 0, null, 10)]);
+        Assert.Equal(1, m.Correct);
+        Assert.Equal(2, m.VerifiedAnswers);
+        Assert.Equal(110, m.MsPerCorrect);
+        Assert.Equal(16, m.FailedTokens);
     }
 
     [Fact]

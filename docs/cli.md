@@ -1,6 +1,6 @@
 # Switchyard CLI design
 
-**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). Use `run --chat` for Qwen3 history. CUDA serving is experimental. Downloads and automatic tuning are planned.
+**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan`, `bench` and `compare`. See the [runnable examples](../README.md#run-locally). Use `run --chat` for Qwen3 history. CUDA serving is experimental. Downloads and automatic tuning are planned.
 
 ## Choose where inference runs
 
@@ -36,9 +36,13 @@ The URL port is the Switchyard port on the remote loopback interface. The client
 
 `run --chat` uses the [Qwen3 template](../src/Switchyard/QwenTurn.cs) directly or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Each turn supplies the complete history. The engine can reuse an identical token prefix. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
 
+## Answer formats and comparisons
+
+Use `run --format integer` or `run --format time` for local direct Qwen chat. With task files, `bench --tasks tests/qwen-formats.json --effort none --constrain` enables the format declared on each turn. See [strict scoring and comparisons](correctness.md) for examples and exit codes.
+
 ## Prompt caching
 
-Local interactive chat keeps recent prompt prefixes in RAM. The default is up to 512 distinct positions, capped at 128 MiB of KV and the aggregate context limit. `--prompt-cache N` overrides this limit in tokens. Set it to zero to disable reuse. A one-shot command cannot reuse state across processes. Only prompt tokens enter the cache, so the next turn still evaluates the previous answer where it appears in the new history.
+Local interactive chat keeps recent prompt prefixes in RAM. The default is up to 512 distinct positions, capped at 128 MiB of KV and the aggregate context limit. `--prompt-cache N` overrides this limit in tokens. Set it to zero to disable reuse. A one-shot command cannot reuse state across processes. By default, only prompt tokens enter the cache. With an explicit cache budget, `--cache-continuations` can also retain completed direct answers for a compatible template.
 
 Servers and benchmarks default to zero. Set a token budget or use `--prompt-cache-mib N` to budget retained KV by size. `--prompt-cache-entries N` accepts 1–1,024 with an explicit budget, default 16. See [prefix sharing and eviction](prompt-cache.md). Configure [service caching](http-api.md#prompt-caching) on the host. Remote interactive chat sends a fresh `prompt_cache_key` for each conversation. `/clear` drops the local snapshot or rotates the remote key. It cannot erase server memory. Use `--stats` or `top` to see how many prompt tokens were reused.
 
@@ -114,6 +118,9 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--weights packed` | Packed | Keep Q8_0, Q3_K, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
 | `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
+| `--prompt-cache auto` | Off | Keep up to one context of positions within 1/64 of the runtime memory limit and 512 MiB. |
+| `--cache-continuations` | Off | Reuse [completed direct answers](prompt-cache.md#completed-answers) within the explicit prompt cache budget. |
+| `--cuda-kv N` | Off | Reserve the first N positions of Qwen FP32 attention on the GPU, within the combined device weight and KV budget. |
 | `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
 | `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
 

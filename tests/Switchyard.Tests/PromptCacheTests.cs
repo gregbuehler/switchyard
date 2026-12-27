@@ -2,6 +2,59 @@ namespace Switchyard.Tests;
 
 public class PromptCacheTests
 {
+    [Fact]
+    public void OnlyCompletedDirectTurnsPublishCommittedTokensUnderTheSameKey()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path, generated: ["hello", "world"], direct: true, attention: true);
+            using var file = new Gguf(path);
+            using var model = new DenseModel(file, cpu: new CpuOptions(threads: 1));
+            var cache = model.CreatePromptCache(256, continuations: true)!;
+            ChatMessage user = new("user", "A");
+            DenseModel.Session Start(int limit) => model.CreateChat([user], default, new(Temperature: 0), limit);
+            var shortTurn = Start(2);
+            shortTurn.Prefill(default, cache, "a");
+            shortTurn.Decode(default);
+            shortTurn.Decode(default);
+            Assert.Equal("length", shortTurn.FinishReason);
+            Assert.Equal(0, cache.Stats.ContinuationTokens);
+            var first = Start(4);
+            first.Prefill(default, cache, "a");
+            Assert.Equal("hello", first.Decode(default).Text);
+            Assert.Equal("world", first.Decode(default).Text);
+            Assert.Equal(0, cache.Stats.ContinuationTokens);
+            first.Decode(default);
+            Assert.Equal("stop", first.FinishReason);
+            Assert.Equal(2, cache.Stats.ContinuationTokens);
+            Assert.Equal(1, cache.Stats.Hits);
+            Assert.Equal(1, cache.Stats.Misses);
+            ChatMessage[] history = [user, new("assistant", "helloworld"), new("user", "B")];
+            var warm = model.CreateChat(history, default, new(Temperature: 0), 4);
+            var cold = model.CreateChat(history, default, new(Temperature: 0), 4);
+            warm.Prefill(default, cache, "a");
+            cold.Prefill(default, cache, "b");
+            Assert.Equal(first.PromptTokens + 2, warm.CachedTokens);
+            Assert.Equal(0, cold.CachedTokens);
+            Assert.Equal(cold.Decode(default), warm.Decode(default));
+            Assert.Equal(cold.LastLogits.ToArray(), warm.LastLogits.ToArray());
+            cache.Clear();
+            Assert.Equal(0, cache.Stats.ContinuationTokens);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void ContinuationsNeedAnExplicitBudget()
+    {
+        var options = Options.Parse(["serve", "model", "--prompt-cache", "auto", "--cache-continuations"]);
+        Assert.InRange(options.CacheTokens(1024 * 1024, 1024), 1, 512);
+        Assert.True(options.CacheContinuations);
+        Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "model", "--cache-continuations"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "model", "--prompt-cache", "auto", "--prompt-cache-mib", "1"]));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

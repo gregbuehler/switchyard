@@ -13,19 +13,23 @@ namespace Switchyard;
 internal static class Service
 {
     public static async Task Run(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
-        int promptCacheEntries = 16)
+        int promptCacheEntries = 16, bool cacheContinuations = false)
     {
         if (promptCacheTokens > 0)
         {
             var capacity = DenseModel.PromptCacheCapacity(promptCacheTokens, model.ContextLength, promptCacheEntries);
             Console.Error.WriteLine($"Prompt cache · {promptCacheEntries} entries · {capacity} tokens · up to {checked(model.KvBytesPerToken * capacity) / 1048576.0:F2} MiB additional KV");
         }
+        if (cacheContinuations && promptCacheTokens > 0)
+            Console.Error.WriteLine(model.SupportsThinking
+                ? "This template changes assistant history. Only prompt tokens are cached."
+                : "Prompt caching includes completed direct answers.");
         // Exercise the loaded weights before publishing the endpoint.
         var warmup = model.CreateSession("a", 1);
         warmup.Prefill(default);
         warmup.Decode(default);
 
-        await using var app = Create(model, id, port, monitor, promptCacheTokens, promptCacheEntries);
+        await using var app = Create(model, id, port, monitor, promptCacheTokens, promptCacheEntries, cacheContinuations);
         await app.StartAsync();
         Console.Error.WriteLine($"Serving {id} at {app.Urls.Single()}");
         await app.WaitForShutdownAsync();
@@ -47,10 +51,10 @@ internal static class Service
     }
 
     public static WebApplication Create(DenseModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
-        int promptCacheEntries = 16)
+        int promptCacheEntries = 16, bool cacheContinuations = false)
     {
         var builder = Loopback(port);
-        var cache = model.CreatePromptCache(promptCacheTokens, promptCacheEntries);
+        var cache = model.CreatePromptCache(promptCacheTokens, promptCacheEntries, cacheContinuations);
         var activity = new ActivitySnapshot(id, model.ContextLength);
         if (monitor)
             builder.Services.AddHostedService(_ => activity);

@@ -4,7 +4,7 @@ internal sealed partial class DenseModel
 {
     public CudaBackend? Cuda { get; }
 
-    private CudaBackend LoadCuda(CudaOptions options)
+    private CudaBackend LoadCuda(CudaOptions options, DenseConfig config, LayerPlan plan)
     {
         // Sparse batches use one tile per four assignments to the same
         // expert, at worst one per assignment. Allow distinct float and
@@ -13,9 +13,15 @@ internal sealed partial class DenseModel
             Cpu.BatchSize * Math.Max(Math.Max(width + queryWidth + 2 * kvWidth, queryWidth + width),
                 expertCount == 0 ? 2 * (width + hiddenWidth) :
                 2 * width + expertsUsed * (CudaBackend.TileFloats + 1 + width + hiddenWidth))));
+        var kvBytes = CudaBackend.KvReservation(options, config, plan, Cpu);
+        if (kvBytes != 0)
+            elements = Math.Max(elements, checked(2 * headWidth +
+                Cpu.BatchSize * (headWidth + 2 * width + 2 * queryWidth + 2 * kvWidth)));
         var device = new CudaBackend(options, elements);
         try
         {
+            if (kvBytes != 0)
+                device.ReserveKv(options.KvTokens, layers.Length, kvBytes);
             device.Reserve(false, output);
             foreach (var layer in layers)
             {
@@ -46,6 +52,8 @@ internal sealed partial class DenseModel
                 }
             }
             device.Upload();
+            if (kvBytes != 0 && !layers.Any(CanOffload))
+                throw new ArgumentException("CUDA KV needs a complete resident attention layer. Increase the GPU budget.");
             return device;
         }
         catch
@@ -106,7 +114,7 @@ internal sealed partial class DenseModel
             var width = owner.width;
             var ranks = owner.expertsUsed;
             int selected = 0, tiles = 0;
-            for (var id = 0; id < layer.Experts.Length; id++)
+            foreach (var id in groups.Active)
                 if (layer.Experts[id].Resident)
                 {
                     var count = groups.For(id).Length;
@@ -122,11 +130,11 @@ internal sealed partial class DenseModel
             int tile = 0, slot = 0;
             Span<int> indices = stackalloc int[4];
             Span<int> slots = stackalloc int[4];
-            for (var id = 0; id < layer.Experts.Length; id++)
+            foreach (var id in groups.Active)
             {
                 var group = groups.For(id);
                 var e = layer.Experts[id];
-                if (group.IsEmpty || !e.Resident)
+                if (!e.Resident)
                     continue;
                 cancellation.ThrowIfCancellationRequested();
                 for (var j = 0; j < group.Length; j += 4)
@@ -175,7 +183,7 @@ internal sealed partial class DenseModel
                 return;
             }
 
-            for (var id = 0; id < layer.Experts.Length; id++)
+            foreach (var id in groups.Active)
             {
                 if (!layer.Experts[id].Resident)
                     continue;

@@ -7,6 +7,7 @@ Switchyard is a C# inference engine for local models. Run dense and mixture-of-e
 - [Optional inference controls](docs/inference-options.md) explains which experiments change model behavior and how to verify cheaper drafts with the full model.
 - [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
+- [Correctness and speed](docs/correctness.md) pairs strict task scoring with CPU and CUDA benchmarks and an independent llama.cpp reference.
 - [MoE performance](docs/moe-performance.md) compares prefill, decode and time per correct answer across CPU and CUDA placements.
 - [Sustained MoE decode](docs/sustained-moe.md) tracks placement, transfer costs and token latency over longer responses.
 - [CUDA decode measurements](docs/cuda-decode.md) compare projection and synchronization changes with the previous build and llama.cpp.
@@ -156,6 +157,8 @@ switchyard serve Qwen3-0.6B-Q8_0 --model-id qwen --prompt-cache 1024 --monitor
 
 Server caching is opt-in. Use it on a trusted host. The [in-memory cache](docs/prompt-cache.md) shares prefix pages across up to 16 prompts by default. The token budget applies across all retained prompts. Each request still supplies its full history. See [cache controls and usage](docs/http-api.md#prompt-caching) and [measurements against llama.cpp](docs/prefill.md).
 
+For eligible Qwen models, `--cuda-kv 512` moves attention for the first 512 positions onto CUDA and counts the mirror against the same GPU budget. The [device attention measurements](docs/correctness.md#device-attention) show the trade-off with expert residency.
+
 ### Qwen3 thinking and answer quality
 
 Use `run --chat` to keep a conversation open locally or remotely. Type `/clear` to reset history. Chat defaults to direct answers. `--effort` implies chat and caps thinking as a [share of the output limit](docs/cli.md#effort). Low, medium and high allow a quarter, half and three quarters respectively. `--stats` reports the thinking tokens and time to first visible text.
@@ -169,6 +172,8 @@ switchyard serve Qwen3-0.6B-Q8_0 --model-id qwen
 switchyard run qwen --effort low --remote http://127.0.0.1:8080 --seed 42
 switchyard bench --tasks tests/qwen-tasks.json --effort low --activations q8 --max-tokens 128 --report results.json
 ```
+
+Use `switchyard compare baseline.json candidate.json` to compare two task reports, identify lost passes and see time per strict success. [Numeric formats](docs/correctness.md#constrained-answers) are opt-in for local chat and annotated benchmarks.
 
 `bench --tasks` scores [exact answers and executable regex tests](tests/qwen-tasks.json). Omit `--effort` to compare the direct and unrestricted thinking baselines. It reports correct answers per minute, elapsed time and tokens per correct answer, including failed attempts. `--report` writes per-task metrics to a new JSON file. See the [four-model results](docs/qwen-quality.md) and [earlier greedy measurements](docs/attention.md#time-and-tokens-per-correct-answer).
 

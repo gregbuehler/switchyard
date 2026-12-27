@@ -86,7 +86,7 @@ internal sealed class Sampler
 
     private double Score(int id, double logit)
     {
-        if (seen == null || !seen[id])
+        if (seen == null || !seen[id] || double.IsNegativeInfinity(logit))
             return logit;
         var adjusted = logit >= 0 ? logit / settings.RepetitionPenalty : logit * settings.RepetitionPenalty;
         return Math.Clamp(adjusted, double.MinValue, double.MaxValue);

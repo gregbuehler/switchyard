@@ -223,6 +223,10 @@ public class KQuantTests
         if (CpuOptions.Native == CpuKernel.Avx2)
         {
             KQuant.Lane Lane(int i) => new(codes[i], scales[i], sums[i], actual[i]);
+            KQuant.MultiplyTwoAvx(type, data, Lane(0), Lane(1));
+            Assert.Equal(expected[0], actual[0]);
+            Assert.Equal(expected[1], actual[1]);
+            Assert.Throws<ArgumentException>(() => KQuant.MultiplyTwoAvx(type, data.AsSpan(1), Lane(0), Lane(1)));
             KQuant.MultiplyFourAvx(type, data, Lane(0), Lane(1), Lane(2), Lane(3));
             for (var i = 0; i < 4; i++)
                 Assert.Equal(expected[i], actual[i]);

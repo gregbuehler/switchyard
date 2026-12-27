@@ -40,6 +40,24 @@ internal sealed class KvCache
         : (long)halfKeys!.Length * sizeof(ushort)) * 2;
 
     // [head, position, channel] keeps successive tokens of a head contiguous.
+    // The GPU keeps only this identity, never a reference to the session's arrays.
+    internal object Identity { get; } = new();
+
+    internal void CopyInterleaved(int start, Span<float> target)
+    {
+        if (keys == null || start < 0 || target.Length % (2 * width) != 0 ||
+            target.Length / (2 * width) > headStride / headWidth - start)
+            throw new ArgumentException("Invalid device KV prefix.");
+        for (var i = 0; i < target.Length; i += 2 * width, start++)
+            for (var h = 0; h < width / headWidth; h++)
+            {
+                var offset = HeadOffset(h) + start * headWidth;
+                var dest = i + h * headWidth;
+                keys.AsSpan(offset, headWidth).CopyTo(target[dest..]);
+                values.AsSpan(offset, headWidth).CopyTo(target[(dest + width)..]);
+            }
+    }
+
     public int HeadOffset(int head) => head * headStride;
 
     // Head-major caches may have different position capacities. Copy the

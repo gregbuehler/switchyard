@@ -27,6 +27,12 @@ static async Task<int> MainAsync(string[] args)
     }
 
     var remotes = new Remotes(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".switchyard"));
+    if (args[0] == "compare")
+    {
+        if (args.Length != 3)
+            throw new ArgumentException("Use switchyard compare <baseline.json> <candidate.json>.");
+        return AnswerComparison.Compare(File.ReadAllText(args[1]), File.ReadAllText(args[2]), Console.Out) ? 0 : 3;
+    }
     if (args[0] == "remote")
     {
         remotes.Configure(args.AsSpan(1));
@@ -115,14 +121,14 @@ static async Task<int> MainAsync(string[] args)
     if (options.Command == "serve")
     {
         await Service.Run(model!, name, options.Port, options.Monitor,
-            options.CacheTokens(model!.KvBytesPerToken, model.ContextLength), options.PromptCacheEntries);
+            options.CacheTokens(model!.KvBytesPerToken, model.ContextLength), options.PromptCacheEntries, options.CacheContinuations);
         return 0;
     }
 
     var interactive = options.Prompt == null && !Console.IsInputRedirected;
     var chatLoop = interactive && options.Chat;
     var cache = model?.CreatePromptCache(options.CacheTokens(model.KvBytesPerToken, model.ContextLength, chatLoop),
-        options.PromptCacheEntries);
+        options.PromptCacheEntries, options.CacheContinuations);
     var cacheKey = chatLoop && remote != null ? Guid.NewGuid().ToString("N") : null;
     var history = new List<ChatMessage>();
     var stats = options.Stats;
@@ -202,7 +208,7 @@ static async Task<int> MainAsync(string[] args)
             else
             {
                 var session = options.Chat
-                    ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit, cancellation: cancel.Token)
+                    ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit, cancellation: cancel.Token, format: options.AnswerFormat)
                     : model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
                         legacy: options.Command == "legacy", sampling: options.Sampling.Resolve());
                 session.Prefill(cancel.Token, cache);

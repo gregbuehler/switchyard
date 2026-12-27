@@ -9,7 +9,7 @@ internal static class MoeFixture
     internal sealed record KLayers(uint[] Types, float Router = 0.25f, int Eos = 258, float Head = 1, int Padding = 256);
 
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
-        string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null)
+        string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null, bool attention = false, bool direct = false)
     {
         const int experts = 3;
         if (layers != null)
@@ -50,7 +50,13 @@ internal static class MoeFixture
         foreach (var name in new[] { "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm" })
             Add(name, [width], Enumerable.Repeat(1f, width).ToArray());
         foreach (var name in new[] { "attn_q", "attn_k", "attn_v", "attn_output" })
-            Add("blk.0." + name, [width, width], new float[width * width]);
+        {
+            var matrix = new float[width * width];
+            if (attention)
+                for (var i = 0; i < width; i++)
+                    matrix[i * width + i] = 0.25f;
+            Add("blk.0." + name, [width, width], matrix);
+        }
 
         var router = new float[width * experts];
         var gate = new float[width * width * experts];
@@ -145,7 +151,7 @@ internal static class MoeFixture
             writer.Write(i < 256 ? 1 : 3);
         Field("tokenizer.ggml.merges", 9); writer.Write(8); writer.Write(0L);
         Field("tokenizer.chat_template", 8);
-        Text(generated == null ? "<|im_start|>user\n{{ content }}<|im_end|>\n<|im_start|>assistant\n" :
+        Text(generated == null || direct ? "<|im_start|>user\n{{ content }}<|im_end|>\n<|im_start|>assistant\n" :
             """
             {{- "# Tools\n<tools>" }}
             {{- tool | tojson }}

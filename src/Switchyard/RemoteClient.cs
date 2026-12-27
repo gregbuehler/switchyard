@@ -165,11 +165,15 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                         Console.WriteLine($"Settings  {status.CpuSettings}");
                     if (status.PromptCache is { } cache)
                         Console.WriteLine($"KV cache  {cache.Tokens}/{cache.Capacity} tokens · {cache.Entries}/{cache.MaxEntries} entries · {cache.KvBytes / 1048576.0:F1} MiB · {cache.Hits} hits · {cache.Misses} misses · {cache.Evictions} evictions");
+                    if (status.PromptCache is { Continuations: true } responses)
+                        Console.WriteLine($"Cached answers  {responses.ContinuationTokens} generated positions stored cumulatively");
                     if (status.Cuda is { } gpu)
                     {
                         var cap = gpu.Budget is long bytes ? $"/{bytes / 1048576.0:F1}" : "";
                         var placement = gpu.Placement == null ? "" : $" · {gpu.Placement}";
                         Console.WriteLine($"CUDA  {gpu.Device} · {gpu.WeightBytes / 1048576.0:F1}{cap} MiB weights{placement}");
+                        if (gpu.KvBytes > 0)
+                            Console.WriteLine($"GPU attention  {gpu.KvBytes / 1048576.0:F1} MiB KV · {gpu.AttentionTokens} token/layer pairs");
                         var total = gpu.DeviceAssignments + gpu.HostAssignments;
                         var share = total > 0 ? $" · {100.0 * gpu.DeviceAssignments / total:F1}% of assignments on GPU" : "";
                         Console.WriteLine($"GPU   {gpu.Experts} resident experts · {gpu.Launches} launches{share}");

@@ -11,6 +11,77 @@ public class CudaTests
         }
     }
 
+    [Fact]
+    public void DeviceKvValidatesWindowAndBudgetBeforeOpeningCuda()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            MoeFixture.Write(path);
+            using var file = new Gguf(path);
+            var config = new DenseConfig(file);
+            var plan = LayerPlan.Create(config.Depth);
+            var cpu = new CpuOptions();
+            long Reserve(int tokens, long cap) => CudaBackend.KvReservation(new(WeightLimit: cap, KvTokens: tokens), config, plan, cpu);
+            Assert.Throws<ArgumentException>(() => Reserve(257, long.MaxValue));
+            Assert.Throws<ArgumentException>(() => Reserve(16, 4096));
+            Assert.Equal(4096, Reserve(16, 4097));
+            CudaPlacementPreview Plan(long cap, int tokens) =>
+                CudaPlacementPreview.Create(file, config, plan, cpu, new(WeightLimit: cap, KvTokens: tokens));
+            Assert.Throws<ArgumentException>(() => Plan(4097, 16));
+            var all = Plan(long.MaxValue, 0);
+            var limit = all.SharedBytes + all.ExpertBytes;
+            Assert.Equal(all.Resident, Plan(limit + 4096, 16).Resident);
+            Assert.True(Plan(limit, 16).Resident.Length < all.Resident.Length);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [CudaFact]
+    public void DeviceAttentionMirrorsHostAcrossTileBoundaryBranchesAndFallback()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            foreach (var d in new[] { 32, 128 })
+            {
+                MoeFixture.Write(path, width: d, expertWidth: d, attention: true);
+                using var file = new Gguf(path);
+                var options = new CpuOptions(threads: 1, quantize: false);
+                using var host = new DenseModel(file, cpu: options, cuda: new CudaOptions());
+                using var gpu = new DenseModel(file, cpu: options, cuda: new CudaOptions(KvTokens: 135));
+                var cache = gpu.CreatePromptCache(256);
+                Assert.Equal(135 * gpu.KvBytesPerToken, gpu.Cuda!.Stats.KvBytes);
+                var prefix = string.Concat(Enumerable.Repeat("ABC", 44));
+                var a = Start(prefix);
+                var b = Start(prefix + "B");
+                Assert.Equal(132, b.Device.CachedTokens);
+                for (var i = 0; i < 7; i++)
+                {
+                    Step(a.Host, a.Device);
+                    Step(b.Host, b.Device);
+                }
+                Assert.Equal(138, gpu.Cuda.Stats.AttentionTokens);
+
+                (DenseModel.Session Host, DenseModel.Session Device) Start(string input)
+                {
+                    var x = host.CreateSession(input, 7);
+                    var y = gpu.CreateSession(input, 7);
+                    x.Prefill(default);
+                    y.Prefill(default, cache);
+                    return (x, y);
+                }
+                static void Step(DenseModel.Session x, DenseModel.Session y)
+                {
+                    Assert.Equal(x.Decode(default), y.Decode(default));
+                    for (var j = 0; j < y.LastLogits.Length; j++)
+                        Assert.InRange(Math.Abs(x.LastLogits[j] - y.LastLogits[j]), 0, 0.0001f);
+                }
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
     [CudaFact]
     public void MatricesMatchAcrossActivationTypes() => CudaProbe.CheckProjections();
 

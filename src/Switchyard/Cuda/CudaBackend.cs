@@ -5,7 +5,7 @@ namespace Switchyard;
 
 internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
     CudaPlacement Placement = CudaPlacement.RoundRobin, RoutingTrace? Calibration = null, bool Graphs = false,
-    double[]? SavingsUs = null, string? MeasuredDevice = null)
+    double[]? SavingsUs = null, string? MeasuredDevice = null, int KvTokens = 0)
 {
     public void CheckPlatform()
     {
@@ -18,7 +18,8 @@ internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
 internal sealed record CudaStats(string Device, long WeightBytes, long WorkspaceBytes, int Projections,
     int Experts, long Launches, long UploadedBytes, long DownloadedBytes, long DeviceAssignments, long HostAssignments,
     long GraphReplays, long ExpertReplacements, string? Placement = null, long? Budget = null,
-    long PrefetchBytes = 0, long PrefetchHits = 0, long PrefetchEvaluated = 0, long PrefetchSkipped = 0);
+    long PrefetchBytes = 0, long PrefetchHits = 0, long PrefetchEvaluated = 0, long PrefetchSkipped = 0,
+    long KvBytes = 0, long AttentionTokens = 0);
 
 internal sealed partial class WeightMatrix
 {
@@ -49,7 +50,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
         Interlocked.Read(ref deviceAssignments), Interlocked.Read(ref hostAssignments),
         Interlocked.Read(ref graphReplays), Interlocked.Read(ref replacements), placement, Budget,
         Interlocked.Read(ref prefetchBytes), Interlocked.Read(ref hits), Interlocked.Read(ref predictions),
-        Interlocked.Read(ref skipped));
+        Interlocked.Read(ref skipped), KvBytes, Interlocked.Read(ref attentionTokens));
 
     public void Routed(int onDevice, int total)
     {
@@ -58,7 +59,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     }
 
     public override string ToString() =>
-        $"CUDA          {Name} · {WeightBytes / 1048576.0:F2} MiB resident · {WorkspaceBytes / 1048576.0:F2} MiB scratch · {projections} matrices · {experts} experts";
+        $"CUDA          {Name} · {WeightBytes / 1048576.0:F2} MiB resident · {WorkspaceBytes / 1048576.0:F2} MiB scratch · {KvBytes / 1048576.0:F2} MiB device KV · {projections} matrices · {experts} experts";
 
     public CudaBackend(CudaOptions options, int elements)
     {
@@ -273,6 +274,8 @@ internal sealed unsafe partial class CudaBackend : IDisposable
             if (stream != 0)
                 cuStreamSynchronize(stream);
             transfers?.Release();
+            if (kvArena != 0)
+                cuMemFree_v2(kvArena);
             ReleaseGrouped();
             if (arena != 0)
                 cuMemFree_v2(arena);

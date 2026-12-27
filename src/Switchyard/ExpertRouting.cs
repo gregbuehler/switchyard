@@ -52,12 +52,30 @@ internal sealed partial class DenseModel
     private sealed class ExpertGroups(DenseModel model)
     {
         private readonly int[] ends = new int[model.expertCount];
+        private readonly int[] active = new int[model.expertCount];
+        private int used;
+        private bool single;
+        public ReadOnlySpan<int> Active => active.AsSpan(0, used);
         private readonly Assignment[] assignments = new Assignment[checked(model.Cpu.BatchSize * model.expertsUsed)];
 
         // Counting sort by expert. Routing rank is kept with each token so the
         // final reduction order is independent of grouping and device placement.
         public void Group(ReadOnlySpan<Lane> tokens)
         {
+            used = 0;
+            single = tokens.Length == 1;
+            if (single)
+            {
+                // Top-k contains distinct IDs. Index these assignments by
+                // rank instead of clearing and scanning the entire router.
+                foreach (var choice in tokens[0].Choices)
+                {
+                    active[used] = choice.Id;
+                    assignments[used] = new Assignment(0, used);
+                    ends[choice.Id] = ++used;
+                }
+                return;
+            }
             Array.Clear(ends);
             foreach (var lane in tokens)
                 foreach (var choice in lane.Choices)
@@ -66,6 +84,7 @@ internal sealed partial class DenseModel
             for (var i = 0; i < ends.Length; i++)
             {
                 var count = ends[i];
+                if (count != 0) active[used++] = i;
                 ends[i] = offset;
                 offset += count;
             }
@@ -78,7 +97,7 @@ internal sealed partial class DenseModel
         }
 
         public ReadOnlySpan<Assignment> For(int id) =>
-            assignments.AsSpan()[(id == 0 ? 0 : ends[id - 1])..ends[id]];
+            single ? assignments.AsSpan(ends[id] - 1, 1) : assignments.AsSpan()[(id == 0 ? 0 : ends[id - 1])..ends[id]];
     }
 
     private sealed partial class State

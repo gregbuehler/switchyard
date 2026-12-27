@@ -60,6 +60,8 @@ The [CUDA backend](cuda.md) can keep groups of projections and whole experts on 
 
 Run initial prompts, decode, and short follow-up prompts on held-out tasks. Include an agent tool return with a long shared prefix. Check the answer and measure the follow-up latency and total task time. Compare with the same message history replayed directly over HTTP to separate client and tool time from inference.
 
+**Speed and correctness.** [Paired benchmarks](correctness.md) check task-level regressions, verified formatting errors, and time per strict pass. Test optional device attention against the same model, task hash and total GPU cap. Keep the independent token, top-logit and routing check alongside the task tests. Extend it to longer prefixes and a reasoning-capable MoE before changing defaults.
+
 **Measured workloads.** [CUDA decode measurements](cuda-decode.md) separate projection waits from expert work and compare the same C# completion with llama.cpp. [Coder measurements](moe-performance.md) cover five expert placement policies and compare time per correct answer with the previous engine. Compare the [multi-turn and tool fixtures](workflows.md) with [prompt caching](prompt-cache.md) enabled and disabled. Track hits, actual KV use, evictions and time per correct workflow.
 
 **Decision.** Use the [benchmark protocol](#benchmark-protocol) to compare working configurations. If repeated prompt processing dominates tool turns, test prefix reuse. If CPU expert reads dominate, test more GPU residency. If the mixed split spends most of its time waiting, reduce crossings. Keep the simpler policy when differences fall inside run-to-run variation.

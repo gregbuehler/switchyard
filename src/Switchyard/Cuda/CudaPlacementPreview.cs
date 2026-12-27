@@ -8,6 +8,7 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
         CudaOptions options)
     {
         var cap = options.WeightLimit ?? throw new ArgumentException("Set --cuda-mib to simulate CUDA residency.");
+        cap -= CudaBackend.KvReservation(options, config, plan, cpu);
         long used = 0;
         bool Reserve(long size)
         {
@@ -22,6 +23,7 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
         long Expert(Gguf source, string name, int width, int height) =>
             Align(source.StorageBytes(name, cpu.Packed, width, height, config.ExpertCount) / config.ExpertCount);
 
+        var hasAttention = false;
         var expertBytes = new long[plan.Layers.Length];
         checked
         {
@@ -30,10 +32,15 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
             for (var i = 0; i < plan.Layers.Length; i++)
             {
                 var prefix = $"blk.{plan.Layers[i]}.";
-                Reserve(Matrix(prefix + "attn_q.weight", config.Width, config.QueryWidth) +
+                var qkv = Reserve(Matrix(prefix + "attn_q.weight", config.Width, config.QueryWidth) +
                     Matrix(prefix + "attn_k.weight", config.Width, config.KvWidth) +
                     Matrix(prefix + "attn_v.weight", config.Width, config.KvWidth));
-                Reserve(Matrix(prefix + "attn_output.weight", config.QueryWidth, config.Width));
+                var projection = Reserve(Matrix(prefix + "attn_output.weight", config.QueryWidth, config.Width));
+                if (options.KvTokens > 0 && qkv && projection)
+                {
+                    bool Packed(string name) => cpu.Packed && file.TensorType(prefix + name + ".weight") != 0;
+                    hasAttention |= !cpu.Quantize || Packed("attn_q") == Packed("attn_k") && Packed("attn_q") == Packed("attn_v");
+                }
                 if (config.ExpertCount == 0)
                 {
                     Reserve(Matrix(prefix + "ffn_gate.weight", config.Width, config.Hidden) +
@@ -50,6 +57,8 @@ internal sealed record CudaPlacementPreview(long SharedBytes, long ExpertBytes, 
             }
         }
 
+        if (options.KvTokens > 0 && !hasAttention)
+            throw new ArgumentException("CUDA KV needs a complete resident attention layer. Increase the GPU budget.");
         var shared = used;
         var order = CudaPlacementPlanner.Order(options, plan.Layers, config.ExpertCount, expertBytes);
         var resident = new List<(int LayerIndex, int ExpertId)>();

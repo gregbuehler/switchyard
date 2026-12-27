@@ -1,0 +1,174 @@
+[
+  {
+    "category": "arithmetic",
+    "prompt": "A box contains 17 rows with 23 parts each. How many parts are there? Reply with one integer only.",
+    "format": "integer",
+    "expected": "391"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "A worker earns 32 dollars per hour for 7 hours and pays 19 dollars for travel. How many dollars remain? Reply with one integer only.",
+    "format": "integer",
+    "expected": "205"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "A price of 120 is reduced by 15 percent. What is the new price? Reply with one integer only.",
+    "format": "integer",
+    "expected": "102"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "How many whole groups of 9 can be made from 143 people? Reply with one integer only.",
+    "format": "integer",
+    "expected": "15"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "Compute 92 minus 7 times 16. Reply with one integer only.",
+    "format": "integer",
+    "expected": "-20"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "A tank starts with 28 liters. It fills at 11 liters per minute and leaks 3 liters per minute. How many liters after 9 minutes? Reply with one integer only.",
+    "format": "integer",
+    "expected": "100"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "A team packages 24 items every 8 minutes. At that rate how many items are packaged in 42 minutes? Reply with one integer only.",
+    "format": "integer",
+    "expected": "126"
+  },
+  {
+    "category": "arithmetic",
+    "prompt": "A store buys 48 pens at 7 cents each and sells them all at 12 cents each. What is the profit in cents? Reply with one integer only.",
+    "format": "integer",
+    "expected": "240"
+  },
+  {
+    "category": "code",
+    "prompt": "What does Python print?\nprint(sum(range(2, 12, 3))) Reply with one integer only.",
+    "format": "integer",
+    "expected": "26"
+  },
+  {
+    "category": "code",
+    "prompt": "What does Python print?\nprint(len('bananas'.replace('an', ''))) Reply with one integer only.",
+    "format": "integer",
+    "expected": "3"
+  },
+  {
+    "category": "code",
+    "prompt": "What does Python print?\nprint(-17 // 5) Reply with one integer only.",
+    "format": "integer",
+    "expected": "-4"
+  },
+  {
+    "category": "code",
+    "prompt": "What is the C# value of x?\nint x = 25 / 4 + 25 % 4; Reply with one integer only.",
+    "format": "integer",
+    "expected": "7"
+  },
+  {
+    "category": "code",
+    "prompt": "What is the JavaScript result?\n[2,4,7,9].filter(x => x % 2).reduce((a,b) => a+b, 0) Reply with one integer only.",
+    "format": "integer",
+    "expected": "16"
+  },
+  {
+    "category": "code",
+    "prompt": "What is the C# value of n?\nint n = 2; for (int i = 0; i < 4; i++) n = n * 2 - 1; Reply with one integer only.",
+    "format": "integer",
+    "expected": "17"
+  },
+  {
+    "category": "clock",
+    "prompt": "A train departs at 23:52 and travels for 41 minutes. When does it arrive? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "00:33"
+  },
+  {
+    "category": "clock",
+    "prompt": "What time was it 77 minutes before 05:09? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "03:52"
+  },
+  {
+    "category": "clock",
+    "prompt": "A timer starts at 18:07 and runs for 146 minutes. When does it finish? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "20:33"
+  },
+  {
+    "category": "clock",
+    "prompt": "A meeting ends at 00:04 after 45 minutes. When did it start? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "23:19"
+  },
+  {
+    "category": "clock",
+    "prompt": "A deployment begins at 06:35, takes 25 minutes, then pauses for 10 minutes. When does it resume? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "07:10"
+  },
+  {
+    "category": "clock",
+    "prompt": "A shift starts at 11:51 and lasts 8 hours and 37 minutes. When does it end? Reply only in 24-hour HH:MM format.",
+    "format": "time",
+    "expected": "20:28"
+  },
+  {
+    "category": "history",
+    "prompt": "Set the counter to 19. What is its value? Reply with one integer only.",
+    "format": "integer",
+    "expected": "19",
+    "followUps": [
+      {
+        "prompt": "Double the previous value and add 3. Reply with one integer only.",
+        "format": "integer",
+        "expected": "41"
+      }
+    ]
+  },
+  {
+    "category": "history",
+    "prompt": "Save the numbers 12, 8, and 5. Return their sum. Reply with one integer only.",
+    "format": "integer",
+    "expected": "25",
+    "followUps": [
+      {
+        "prompt": "Subtract the smallest saved number from that sum. Reply with one integer only.",
+        "format": "integer",
+        "expected": "20"
+      }
+    ]
+  },
+  {
+    "category": "history",
+    "prompt": "The starting temperature is 7 degrees. It drops by 12 degrees. What is the new temperature? Reply with one integer only.",
+    "format": "integer",
+    "expected": "-5",
+    "followUps": [
+      {
+        "prompt": "It rises by 9 degrees. What is it now? Reply with one integer only.",
+        "format": "integer",
+        "expected": "4"
+      }
+    ]
+  },
+  {
+    "category": "history",
+    "prompt": "Remember the identifier 739251. Repeat it. Reply with one integer only.",
+    "format": "integer",
+    "expected": "739251",
+    "followUps": [
+      {
+        "prompt": "Reverse the digits of the original identifier. Reply with one integer only.",
+        "format": "integer",
+        "expected": "152937"
+      }
+    ]
+  }
+]

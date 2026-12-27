@@ -14,16 +14,20 @@ internal static class AnswerBenchmark
 
     internal sealed record Case(string Prompt, string? Expected = null, string[]? Matches = null,
         string[]? Rejects = null, Case[]? FollowUps = null, ToolFixture? Tool = null, string? System = null,
-        string? Category = null, int[][]? IntegerTests = null);
+        string? Category = null, int[][]? IntegerTests = null, string? Format = null);
     internal readonly record struct Result(string Status, int Prompt, int Generated, int Thinking,
         double? FirstAnswerMs, double TotalMs, int Answer = 0, double FirstTokenMs = 0, bool Capped = false,
-        int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0, bool RepeatedTail = false);
+        int Cached = 0, int Requests = 1, int ToolCalls = 0, int CompletedTurns = 0, bool RepeatedTail = false,
+        bool FormatMiss = false);
 
     public static void Run(DenseModel model, string name, Options options, double loadMs, Action? afterWarmup = null,
         BenchmarkMonitor? monitor = null, ExpertMap? map = null)
     {
         var taskBytes = File.ReadAllBytes(options.Tasks!);
         var cases = Parse(Encoding.UTF8.GetString(taskBytes).TrimStart('\uFEFF'));
+        var formatted = cases.Sum(c => Turns(c).Count(t => t.Format != null));
+        if (options.Constrain && formatted == 0)
+            throw new ArgumentException("No tasks declare a format to constrain.");
         if (!model.SupportsTools && cases.Any(c => Turns(c).Any(t => t.Tool != null)))
             throw new ArgumentException("Tool tasks require a model with a supported function template.");
         var limit = options.Limit!.Value;
@@ -32,11 +36,13 @@ internal static class AnswerBenchmark
             throw new ArgumentException("This model does not support thinking.");
         bool[] modes = options.Thinking is bool mode ? [mode] : model.SupportsThinking ? [false, true] : [false];
         var cacheSize = options.CacheTokens(model.KvBytesPerToken, model.ContextLength);
-        var caches = modes.ToDictionary(enabled => enabled, _ => model.CreatePromptCache(cacheSize, options.PromptCacheEntries));
+        var caches = modes.ToDictionary(enabled => enabled, _ => model.CreatePromptCache(cacheSize, options.PromptCacheEntries, options.CacheContinuations));
         var results = modes.ToDictionary(enabled => enabled, _ => new List<Result>());
         Reasoning Mode(bool enabled) => options.Thinking == null ? new Reasoning(enabled) : options.Reasoning;
         using var report = options.Report == null ? null : new FileStream(options.Report, FileMode.CreateNew, FileAccess.Write);
         Console.WriteLine($"Tasks         {cases.Length} tasks · {limit} generated tokens per request");
+        if (options.Constrain)
+            Console.WriteLine($"Constrained   {formatted} turns using declared formats");
         monitor?.Step("task warm-up");
         foreach (var enabled in modes)
         {
@@ -55,7 +61,7 @@ internal static class AnswerBenchmark
             {
                 var enabled = modes[(i + pass) % modes.Length];
                 monitor?.Step($"task {i + 1}/{cases.Length} · {Mode(enabled).Effort}");
-                var item = Measure(model, cases[i], Mode(enabled), limit, sampling, caches[enabled], monitor);
+                var item = Measure(model, cases[i], Mode(enabled), limit, sampling, caches[enabled], monitor, options.Constrain);
                 results[enabled].Add(item);
                 var first = item.FirstAnswerMs is double ms
                     ? FormattableString.Invariant($"{ms:F1} ms first answer") : "no answer text";
@@ -77,6 +83,9 @@ internal static class AnswerBenchmark
                 model = name,
                 expertMap = map == null ? null : new { map.Id, map.BaseSha256, map.DonorSha256, map.DonorLayers },
                 tasks = Path.GetFileName(options.Tasks),
+                cacheSize,
+                options.CacheContinuations,
+                options.Constrain,
                 tasksSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(taskBytes)),
                 limit,
                 cpu = model.Cpu.ToString(),
@@ -137,6 +146,7 @@ internal static class AnswerBenchmark
         static bool Valid(string[]? inputs) => inputs is { Length: > 0 } && inputs.All(s => s != null);
         static bool ValidTurn(Case? turn) =>
             turn != null && !string.IsNullOrWhiteSpace(turn.Prompt) &&
+            (turn.Format == null || QwenTokenizer.SupportsFormat(turn.Format) && turn.Tool == null) &&
             (turn.Expected != null
                 ? !string.IsNullOrWhiteSpace(turn.Expected) && turn.Matches == null && turn.Rejects == null && turn.IntegerTests == null
                 : turn.IntegerTests != null
@@ -147,7 +157,7 @@ internal static class AnswerBenchmark
                 tool.Parameters.ValueKind == JsonValueKind.Object && tool.Arguments.ValueKind == JsonValueKind.Object));
         if (cases == null || cases.Length == 0 || cases.Any(c => !ValidTurn(c) ||
             c.FollowUps?.Any(t => !ValidTurn(t) || t.FollowUps != null || t.System != null || t.Category != null) == true))
-            throw new InvalidDataException("Each turn needs a prompt and an expected answer, regex matches and rejects, or integerTests triples. Tool fixtures require object parameters, arguments and a string result.");
+            throw new InvalidDataException("Each turn needs a prompt and an expected answer, regex matches and rejects, or integerTests triples. Optional integer or time formats require a turn without tools. Tool fixtures require object parameters, arguments and a string result.");
         return cases;
     }
 
@@ -161,7 +171,7 @@ internal static class AnswerBenchmark
     // Each tool fixture supplies a fixed client-side response. Model text can
     // never trigger shell commands, network access or code execution.
     internal static Result Measure(DenseModel model, Case task, Reasoning reasoning, int limit,
-        SamplingOptions sampling, DenseModel.PromptCache? cache = null, BenchmarkMonitor? monitor = null)
+        SamplingOptions sampling, DenseModel.PromptCache? cache = null, BenchmarkMonitor? monitor = null, bool constrain = false)
     {
         var timer = Stopwatch.StartNew();
         var history = new List<ChatMessage>();
@@ -187,7 +197,8 @@ internal static class AnswerBenchmark
                 DenseModel.Session session;
                 try
                 {
-                    session = model.CreateChat(history, reasoning, sampling, limit, tools: definitions, parallelToolCalls: false);
+                    session = model.CreateChat(history, reasoning, sampling, limit, tools: definitions, parallelToolCalls: false,
+                        format: constrain ? step.Format : null);
                 }
                 catch (ContextLengthException)
                 {
@@ -245,7 +256,12 @@ internal static class AnswerBenchmark
                     return Finish("missing_tool_call");
                 var status = Score(session.FinishReason!, turn, textAnswer, step);
                 if (status != "correct")
-                    return Finish(status);
+                {
+                    // Never infer success for unattempted follow-ups. This extra
+                    // verdict does not change the original stop or pass rules.
+                    var last = completed == (task.FollowUps?.Length ?? 0);
+                    return Finish(status) with { FormatMiss = last && status == "wrong" && FormatOnly(textAnswer, step) };
+                }
                 completed++;
                 history.Add(new("assistant", textAnswer));
                 break;
@@ -260,12 +276,45 @@ internal static class AnswerBenchmark
             return "truncated";
         if (turn.Unfinished)
             return "unfinished";
-        var result = answer.Trim();
-        var correct = task.Expected is string expected
+        return Strict(answer.Trim(), task) ? "correct" : "wrong";
+    }
+
+    private static bool Strict(string result, Case task) =>
+        task.Expected is string expected
             ? result == expected.Trim()
             : task.IntegerTests != null ? IntegerExpression.Passes(result, task.IntegerTests)
             : PassesTests(result, task.Matches!, task.Rejects!);
-        return correct ? "correct" : "wrong";
+
+    // Count only unambiguous transformations of the complete answer. Never
+    // search prose for a substring, drop extra lines, or relax an executable test.
+    internal static bool FormatOnly(string answer, Case task)
+    {
+        var text = answer.Trim();
+        if (text.Length is 0 or > 4096 || Strict(text, task))
+            return false;
+        var firstLine = text.IndexOf('\n');
+        if (firstLine >= 3 && text.StartsWith("```", StringComparison.Ordinal) &&
+            text.EndsWith("\n```", StringComparison.Ordinal) && text.Length > firstLine + 5 &&
+            text.AsSpan(3, firstLine - 3).Trim().IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#+-") < 0)
+        {
+            var body = text[(firstLine + 1)..^3].Trim();
+            return !body.Contains("```", StringComparison.Ordinal) && Strict(body, task);
+        }
+        if (task.Expected is not { } expected)
+            return false;
+        expected = expected.Trim();
+        if (expected.Contains(',') && expected.All(c => char.IsAsciiLetterOrDigit(c) || c == ','))
+            return text.Split(',', StringSplitOptions.TrimEntries).SequenceEqual(expected.Split(','));
+
+        // An integer equation must end in the literal answer, and every
+        // equality must hold. Restrict to integer arithmetic without division.
+        if (!int.TryParse(expected, System.Globalization.CultureInfo.InvariantCulture, out var value) ||
+            !text.EndsWith(expected, StringComparison.Ordinal) || !text.Contains('='))
+            return false;
+        var sides = text.Replace('×', '*').Replace('−', '-').Split('=', StringSplitOptions.TrimEntries);
+        return sides[^1] == expected && sides.All(side =>
+            side.All(c => char.IsAsciiDigit(c) || " +-()*".Contains(c)) &&
+            IntegerExpression.Passes(side, [[0, 0, value]]));
     }
 
     // Execute only bounded, non-backtracking regular expressions. Never launch
@@ -301,7 +350,10 @@ internal static class AnswerBenchmark
 
     internal sealed record Totals(int Correct, int Truncated, double TotalMs, long Generated, long Thinking,
         long Answer, double CorrectPerMinute, double? MsPerCorrect, double? TokensPerCorrect,
-        int Attempts, int RepeatedTails, long FailedTokens);
+        int Attempts, int RepeatedTails, long FailedTokens, int FormatMisses)
+    {
+        public int VerifiedAnswers => Correct + FormatMisses;
+    }
 
     internal static Totals Metrics(IReadOnlyList<Result> runs)
     {
@@ -311,7 +363,8 @@ internal static class AnswerBenchmark
         return new Totals(correct, runs.Count(r => r.Status == "truncated"), elapsed, generated,
             runs.Sum(r => (long)r.Thinking), runs.Sum(r => (long)r.Answer), elapsed > 0 ? 60000.0 * correct / elapsed : 0,
             correct == 0 ? null : elapsed / correct, correct == 0 ? null : (double)generated / correct, runs.Count,
-            runs.Count(r => r.RepeatedTail), runs.Where(r => r.Status != "correct").Sum(r => (long)r.Generated));
+            runs.Count(r => r.RepeatedTail), runs.Where(r => r.Status != "correct").Sum(r => (long)r.Generated),
+            runs.Count(r => r.Status == "wrong" && r.FormatMiss));
     }
 
     internal static string Summary(IReadOnlyList<Result> runs)
@@ -320,6 +373,6 @@ internal static class AnswerBenchmark
         var cost = m.Correct == 0 ? "no correct answers" : FormattableString.Invariant(
             $"{m.MsPerCorrect:F1} ms/correct · {m.TokensPerCorrect:F1} generated tokens/correct");
         return FormattableString.Invariant(
-            $"{m.Correct}/{runs.Count} correct · {m.Truncated} truncated · {m.RepeatedTails} repeated tails · {m.FailedTokens} tokens on failed tasks · {m.TotalMs:F1} ms total · {m.Generated} generated · {cost} · {m.CorrectPerMinute:F2} correct/min");
+            $"{m.Correct}/{runs.Count} correct · {m.FormatMisses} format misses · {m.VerifiedAnswers} verified incl. formatting · {m.Truncated} truncated · {m.RepeatedTails} repeated tails · {m.FailedTokens} tokens on failed tasks · {m.TotalMs:F1} ms total · {m.Generated} generated · {cost} · {m.CorrectPerMinute:F2} correct/min");
     }
 }

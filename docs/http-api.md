@@ -30,7 +30,7 @@ The host owns [inference controls](inference-options.md). Give an altered target
 - The optional string `prompt_cache_key` restricts reuse to a matching key. Omitted keys share one default namespace. Separate keys share the total budget. Their token prefixes are isolated.
 - Set `"cache_prompt": false` to bypass lookup and replacement. True permits reuse only when enabled on the host. The `store` option concerns persistent storage and does not control this cache.
 - With caching enabled, `usage.prompt_tokens_details.cached_tokens` counts reused positions, including zero on a miss or bypass. `prompt_tokens` and `total_tokens` include cached positions. Streaming requests receive the same fields in the final usage chunk with `stream_options.include_usage`.
-- The snapshot contains matching token IDs, their KV state and the final activation of a fully retained prompt. Generated answers and random state stay private to the request. A completed prefill can remain cached after a disconnect during decoding.
+- The snapshot contains matching token IDs, their KV state and the final activation of a fully retained prompt. Random state stays private to the request. By default only prompt positions are retained. Hosts that enable [continuation caching](prompt-cache.md#completed-answers) can also retain completed direct assistant turns under the same cache key. A completed prefill can remain cached after a disconnect during decoding.
 
 Enable this feature only for trusted callers. Keys are client-supplied and provide no access control. Latency and hit counts can reveal whether a prefix was recently used. Restarting the host clears all entries.
 

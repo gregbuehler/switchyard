@@ -62,11 +62,11 @@ internal sealed partial class DenseModel
             count = 0;
             Array.Clear(prepared, 0, tokens.Length);
             var assignments = 0;
-            for (var id = 0; id < layer.Experts.Length; id++)
+            foreach (var id in groups.Active)
             {
                 var group = groups.For(id);
                 var expert = layer.Experts[id];
-                if (group.IsEmpty || expert.Resident)
+                if (expert.Resident)
                     continue;
                 assignments += group.Length;
                 while (!group.IsEmpty)

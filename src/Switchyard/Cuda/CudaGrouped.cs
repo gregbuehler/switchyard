@@ -133,14 +133,14 @@ internal sealed unsafe partial class CudaBackend
         }
     }
 
-    public void ProjectQkv(WeightMatrix query, WeightMatrix key, WeightMatrix value, int count)
+    public void ProjectQkv(WeightMatrix query, WeightMatrix key, WeightMatrix value, int count, int start = 0)
     {
         DeviceMatrix q = new(query), k = new(key), v = new(value);
         var width = query.Columns;
         int qr = query.Rows, kr = key.Rows;
         var rows = checked(qr + 2 * kr);
-        var x = At(0, count * width);
-        var y = At(count * width, count * rows);
+        var x = At(start, count * width);
+        var y = At(start + count * width, count * rows);
         void** args = stackalloc void*[9] { &q, &k, &v, &x, &y, &width, &qr, &kr, &count };
         Check(cuLaunchKernel(qkv, (uint)(rows + 3) / 4, (uint)(count + 3) / 4, 1, 128, 1, 1, 0, stream, args, null));
         Interlocked.Increment(ref launches);

@@ -11,7 +11,7 @@ internal sealed partial class DenseModel
         private int batchLength, batchStart, layerIndex;
         private Action<int>? runStage;
         private Stage stage;
-        private enum Stage { QueryKeyValue, Commit, Attention, GateUp, Down, DeviceFeedForward }
+        private enum Stage { DeviceInput, QueryKeyValue, Commit, Attention, GateUp, Down, DeviceFeedForward }
 
         public void Prefill(IReadOnlyList<int> ids, int start, int end, CancellationToken cancellation)
         {
@@ -73,12 +73,19 @@ internal sealed partial class DenseModel
             for (layerIndex = 0; layerIndex < owner.layers.Length; layerIndex++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                Run(Stage.QueryKeyValue);
-                // Every earlier key/value must be available before attention.
-                // Each query still sees only the causal prefix and its own FP32 K/V.
-                Run(Stage.Commit);
-                Run(Stage.Attention);
                 var layer = owner.layers[layerIndex];
+                if (owner.UseDeviceAttention(layer, start + batchLength))
+                {
+                    Run(Stage.DeviceInput);
+                    owner.DeviceAttention(layer, layerIndex, Cache[layerIndex], lanes.AsSpan(0, batchLength), start);
+                }
+                else
+                {
+                    Run(Stage.QueryKeyValue);
+                    // Commit every earlier K/V before evaluating causal attention.
+                    Run(Stage.Commit);
+                    Run(Stage.Attention);
+                }
                 if (layer.Router == null && layer.Experts[0].Resident)
                 {
                     Run(Stage.DeviceFeedForward);
@@ -113,7 +120,7 @@ internal sealed partial class DenseModel
                 ProcessStage(0);
             else
                 owner.workers.Run(runStage ??= ProcessStage);
-            if (next is not (Stage.Commit or Stage.DeviceFeedForward))
+            if (next is not (Stage.DeviceInput or Stage.Commit or Stage.DeviceFeedForward))
                 CpuMatVec.ProjectBatch(products, batchLength);
         }
 
@@ -129,10 +136,13 @@ internal sealed partial class DenseModel
                 var pos = batchStart + t;
                 switch (stage)
                 {
+                    case Stage.DeviceInput:
                     case Stage.QueryKeyValue:
                         if (layerIndex > 0)
                             AddResidual(x.X, x.Projected);
                         owner.Normalize(x.X, layer.AttentionNorm, x.Normalized);
+                        if (stage == Stage.DeviceInput)
+                            break;
                         x.MatVec.Prepare(x.Normalized, new(layer.Query, x.Query),
                             new(layer.Key, x.Key), new(layer.Value, x.Value));
                         break;

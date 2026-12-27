@@ -104,7 +104,7 @@ internal sealed partial class DenseModel : IDisposable
         if (metalOutput)
             Metal = output.CreateMetalOutput(Cpu.Quantize);
         if (cuda != null)
-            Cuda = LoadCuda(cuda);
+            Cuda = LoadCuda(cuda, config, plan);
     }
 
     private Expert[] LoadExperts(Gguf source, int layer, bool interleave, LayerScratch? scratch = null)
@@ -175,15 +175,20 @@ internal sealed partial class DenseModel : IDisposable
             var layer = layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
             var cache = state.Cache[i];
-            state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
-                new(layer.Key, state.Key), new(layer.Value, state.Value));
-            TransformHeads(state, layer);
-            state.Profile?.Projections();
-            if (!replay)
-                cache.Commit(position, state.Key, state.Value);
-            state.Attend(cache, position);
-            state.Profile?.Attention();
-            state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
+            if (UseDeviceAttention(layer, position + 1))
+                DeviceAttention(layer, i, cache, [state], position);
+            else
+            {
+                state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
+                    new(layer.Key, state.Key), new(layer.Value, state.Value));
+                TransformHeads(state, layer);
+                state.Profile?.Projections();
+                if (!replay)
+                    cache.Commit(position, state.Key, state.Value);
+                state.Attend(cache, position);
+                state.Profile?.Attention();
+                state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
+            }
             AddResidual(state.X, state.Projected);
             state.Profile?.Projections();
 

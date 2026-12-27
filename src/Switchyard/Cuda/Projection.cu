@@ -293,3 +293,85 @@ extern "C" __global__ void stage(const unsigned *src, unsigned *dst, int count, 
         dst[i - rounded] = src[i - rounded];
     }
 }
+
+// Qwen split-half rotary embedding after per-head RMS normalization.
+// One warp owns a head. All reads precede in-place writes to that head.
+extern "C" __global__ void prepare_heads(float *q, const float *params, float *history,
+                                        int first, int n, int heads, int kvHeads, int d, float epsilon) {
+    int t = blockIdx.y, h = blockIdx.x, lane = threadIdx.x;
+    bool key = h >= heads;
+    int k = h - heads;
+    float *x = key ? q + (n * heads + t * kvHeads + k) * d : q + (t * heads + h) * d;
+    const float *w = params + (key ? d : 0);
+    const float *rotation = params + (2 + t) * d;
+    float energy = 0;
+    for (int j = lane; j < d; j += 32) energy += x[j] * x[j];
+    float norm = 1.f / sqrtf(__shfl_sync(0xffffffff, sum_warp(energy), 0) / d + epsilon);
+    for (int j = lane; j < d / 2; j += 32) {
+        int b = j + d / 2;
+        float a0 = x[j] * norm * w[j], b0 = x[b] * norm * w[b];
+        float sn = rotation[j], cs = rotation[b];
+        x[j] = a0 * cs - b0 * sn;
+        x[b] = a0 * sn + b0 * cs;
+    }
+    __syncwarp();
+    if (key) {
+        float *dest = history + ((long long)(first + t) * 2 * kvHeads + k) * d;
+        for (int j = lane; j < d; j += 32) {
+            dest[j] = x[j];
+            dest[kvHeads * d + j] = x[n * kvHeads * d + j];
+        }
+    }
+}
+
+// One block per query head and token. Tile the causal prefix so shared
+// memory stays constant as context grows. Accumulate a running softmax
+// denominator and value sum in the same scale, rescaling at tile boundaries.
+extern "C" __global__ void attend_heads(const float *q, const float *history, float *out,
+                                       int first, int heads, int kvHeads, int d) {
+    int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    int warp = i / 32, lane = i & 31, length = first + t + 1;
+    int stride = 2 * kvHeads * d;
+    int offset = (t * heads + h) * d;
+    q += offset;
+    history += (h / (heads / kvHeads)) * d;
+    __shared__ float scores[128], peaks[8], sums[8];
+    float peak = -3.402823466e+38F, denom = 0, acc = 0;
+    for (int start = 0; start < length; start += 128) {
+        int count = min(128, length - start);
+        const float *block = history + (long long)start * stride;
+        float local = -3.402823466e+38F;
+        for (int j = warp; j < count; j += 8) {
+            const float *key = block + (long long)j * stride;
+            float dot = 0;
+            for (int c = lane; c < d; c += 32) dot += q[c] * key[c];
+            float score = sum_warp(dot) / sqrtf((float)d);
+            if (!lane) {
+                scores[j] = score;
+                local = fmaxf(local, score);
+            }
+        }
+        if (!lane) peaks[warp] = local;
+        __syncthreads();
+        float next = peak;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) next = fmaxf(next, peaks[j]);
+        float factor = expf(peak - next);
+        peak = next;
+        float p = i < count ? expf(scores[i] - peak) : 0;
+        if (i < count) scores[i] = p;
+        float total = sum_warp(p);
+        if (!lane) sums[warp] = total;
+        __syncthreads();
+        if (i < d) {
+            acc *= factor;
+            denom *= factor;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) denom += sums[j];
+            for (int j = 0; j < count; j++)
+                acc += scores[j] * block[(long long)j * stride + kvHeads * d + i];
+        }
+        __syncthreads();
+    }
+    if (i < d) out[offset + i] = acc / denom;
+}

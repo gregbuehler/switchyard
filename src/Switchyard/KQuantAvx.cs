@@ -35,15 +35,47 @@ internal static partial class KQuant
             float sum = 0;
             for (var j = 0; j < x.Scales.Length; j += Groups, p += bytes)
             {
-                var block = new AvxBlock(type, ref Unsafe.Add(ref raw, p));
-                var parts = block.Project(x, j);
+                ref var dataBlock = ref Unsafe.Add(ref raw, p);
+                var parts = type == 12 ? AvxBlock.ProjectQ4(ref dataBlock, x, j)
+                    : new AvxBlock(type, ref dataBlock).Project(x, j);
                 // Retain the reference evaluator's left-to-right FP32 order.
-                var lo = parts.GetLower();
-                var hi = parts.GetUpper();
-                sum = sum + lo[0] + lo[1] + lo[2] + lo[3];
-                sum = sum + hi[0] + hi[1] + hi[2] + hi[3];
+                sum = Accumulate(sum, parts);
             }
             x.Output[row] = sum;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float Accumulate(float sum, Vector256<float> parts)
+    {
+        var lo = parts.GetLower();
+        var hi = parts.GetUpper();
+        return sum + lo[0] + lo[1] + lo[2] + lo[3] + hi[0] + hi[1] + hi[2] + hi[3];
+    }
+
+    // Two- and three-token groups are common in sparse prompt batches.
+    // Decode the superblock once for a pair, with a serial tail if needed.
+    internal static void MultiplyTwoAvx(uint type, ReadOnlySpan<byte> data, Lane a, Lane b)
+    {
+        var bytes = BlockBytes(type);
+        var width = a.Codes.Length;
+        var rows = a.Output.Length;
+        if (!Avx2.IsSupported || width % Block != 0 || data.Length != (long)rows * (width / Block) * bytes)
+            throw new ArgumentException("Invalid AVX2 K-quant matrix.");
+        a.Validate(width, rows);
+        b.Validate(width, rows);
+        ref var raw = ref MemoryMarshal.GetReference(data);
+        for (int row = 0, p = 0; row < rows; row++)
+        {
+            float first = 0, second = 0;
+            for (var j = 0; j < a.Scales.Length; j += Groups, p += bytes)
+            {
+                var block = new AvxBlock(type, ref Unsafe.Add(ref raw, p));
+                first = Accumulate(first, block.Project(a, j));
+                second = Accumulate(second, block.Project(b, j));
+            }
+            a.Output[row] = first;
+            b.Output[row] = second;
         }
     }
 
@@ -126,16 +158,7 @@ internal static partial class KQuant
                 return;
             }
 
-            // Four low fields and four split fields per coefficient. Extract
-            // four packed bytes at a time, then widen eight codes together.
-            var s = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 4));
-            var m = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 8));
-            var packed = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 12));
-            var highS = (packed & 0x0f0f0f0fu) | ((s & 0xc0c0c0c0u) >> 2);
-            var highM = ((packed >> 4) & 0x0f0f0f0fu) | ((m & 0xc0c0c0c0u) >> 2);
-            scale = Coefficients(s, highS) * (float)Unsafe.ReadUnaligned<Half>(ref block);
-            other = Coefficients(m, highM) * (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref block, 2));
-
+            Affine(ref block, out scale, out other);
             ref var codes = ref Unsafe.Add(ref block, type == 12 ? 16 : 48);
             var ab = Vector256.LoadUnsafe(ref codes);
             var cd = Vector256.LoadUnsafe(ref codes, 32);
@@ -163,6 +186,20 @@ internal static partial class KQuant
                 w6 |= Avx2.ShiftRightLogical(high, 2).AsByte() & bit;
                 w7 |= Avx2.ShiftRightLogical(high, 3).AsByte() & bit;
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void Affine(ref byte block, out Vector256<float> scale, out Vector256<float> other)
+        {
+            // Four low fields and four split fields per coefficient. Extract
+            // four packed bytes at a time, then widen eight codes together.
+            var s = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 4));
+            var m = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 8));
+            var packed = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 12));
+            var highS = (packed & 0x0f0f0f0fu) | ((s & 0xc0c0c0c0u) >> 2);
+            var highM = ((packed >> 4) & 0x0f0f0f0fu) | ((m & 0xc0c0c0c0u) >> 2);
+            scale = Coefficients(s, highS) * (float)Unsafe.ReadUnaligned<Half>(ref block);
+            other = Coefficients(m, highM) * (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref block, 2));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -211,7 +248,7 @@ internal static partial class KQuant
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private Vector256<int> Dot(Vector256<byte> weight, Vector256<sbyte> input)
+        private static Vector256<int> Dot(Vector256<byte> weight, Vector256<sbyte> input, byte bias)
         {
             // VPMADDUBSW cannot saturate here: 2 * 63 * 128 < 32768.
             // Q3_K and Q6_K store biased codes. Remove that bias per pair
@@ -223,20 +260,49 @@ internal static partial class KQuant
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private Vector256<int> FourSums(Vector256<byte> a, Vector256<byte> b, Vector256<byte> c, Vector256<byte> d,
-            ref sbyte x)
+        private static Vector256<int> FourSums(Vector256<byte> a, Vector256<byte> b, Vector256<byte> c, Vector256<byte> d,
+            ref sbyte x, byte bias)
         {
-            var ab = Avx2.HorizontalAdd(Dot(a, Vector256.LoadUnsafe(ref x)), Dot(b, Vector256.LoadUnsafe(ref x, 32)));
-            var cd = Avx2.HorizontalAdd(Dot(c, Vector256.LoadUnsafe(ref x, 64)), Dot(d, Vector256.LoadUnsafe(ref x, 96)));
+            var ab = Avx2.HorizontalAdd(Dot(a, Vector256.LoadUnsafe(ref x), bias), Dot(b, Vector256.LoadUnsafe(ref x, 32), bias));
+            var cd = Avx2.HorizontalAdd(Dot(c, Vector256.LoadUnsafe(ref x, 64), bias), Dot(d, Vector256.LoadUnsafe(ref x, 96), bias));
             return Avx2.HorizontalAdd(ab, cd);
+        }
+
+        // Single-position Q4_K consumes each pair of nibbles immediately.
+        // Keep four groups live instead of materializing eight code vectors.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector256<int> Q4Sums(ref byte codes, ref sbyte x)
+        {
+            var mask = Vector256.Create((byte)15);
+            var ab = Vector256.LoadUnsafe(ref codes);
+            var cd = Vector256.LoadUnsafe(ref codes, 32);
+            return FourSums(ab & mask, Avx2.ShiftRightLogical(ab.AsUInt16(), 4).AsByte() & mask,
+                cd & mask, Avx2.ShiftRightLogical(cd.AsUInt16(), 4).AsByte() & mask, ref x, 0);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector256<float> ProjectQ4(ref byte block, Lane lane, int group)
+        {
+            ref var x = ref Unsafe.Add(ref MemoryMarshal.GetReference(lane.Codes), group * WeightMatrix.Block);
+            Affine(ref block, out var scale, out var other);
+            var first = Q4Sums(ref Unsafe.Add(ref block, 16), ref x);
+            var last = Q4Sums(ref Unsafe.Add(ref block, 80), ref Unsafe.Add(ref x, 128));
+            return Combine(lane, group, first, last, scale, other, 0);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Vector256<float> Project(Lane lane, int group)
         {
             ref var x = ref Unsafe.Add(ref MemoryMarshal.GetReference(lane.Codes), group * WeightMatrix.Block);
-            var first = FourSums(w0, w1, w2, w3, ref x);
-            var last = FourSums(w4, w5, w6, w7, ref Unsafe.Add(ref x, 128));
+            var first = FourSums(w0, w1, w2, w3, ref x, bias);
+            var last = FourSums(w4, w5, w6, w7, ref Unsafe.Add(ref x, 128), bias);
+            return Combine(lane, group, first, last, scale, other, bias);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector256<float> Combine(Lane lane, int group, Vector256<int> first, Vector256<int> last,
+            Vector256<float> scale, Vector256<float> other, byte bias)
+        {
             var lo = Vector256.Create(first.GetLower(), last.GetLower());
             var hi = Vector256.Create(first.GetUpper(), last.GetUpper());
             var activation = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(lane.Scales), (nuint)group);

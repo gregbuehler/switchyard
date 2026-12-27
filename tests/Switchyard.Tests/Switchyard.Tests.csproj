@@ -11,5 +11,6 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
     <ProjectReference Include="../../src/Switchyard/Switchyard.csproj" />
     <Using Include="Xunit" />
+    <EmbeddedResource Include="../peer/coder.json" LogicalName="coder.json" />
   </ItemGroup>
 </Project>

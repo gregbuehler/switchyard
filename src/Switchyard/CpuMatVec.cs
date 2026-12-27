@@ -212,6 +212,12 @@ internal sealed partial class CpuMatVec
                     KQuant.MultiplyFourAvx(matrix.Type, data,
                         batch[t].KInput(i, start, stop, length), batch[t + 1].KInput(i, start, stop, length),
                         batch[t + 2].KInput(i, start, stop, length), batch[t + 3].KInput(i, start, stop, length));
+                if (t + 2 <= batchCount)
+                {
+                    KQuant.MultiplyTwoAvx(matrix.Type, data,
+                        batch[t].KInput(i, start, stop, length), batch[t + 1].KInput(i, start, stop, length));
+                    t += 2;
+                }
             }
             else if (length != 0 && packed.Length > 0 &&
                 (matrix.Type != 8 || matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2))

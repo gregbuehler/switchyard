@@ -8,7 +8,7 @@ internal sealed class Options
         Switchyard · local GGUF inference
           switchyard list
           switchyard inspect <model>
-          switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--max-tokens N] [--stats] [--remote name-or-URL]
+          switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--format integer|time] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
           switchyard pack <model> --expert-map map.json --output mixed.gguf
           switchyard bench <model> --expert-map candidates.json --expert-sweep texts.json --select-layers N --output map.json
@@ -16,7 +16,8 @@ internal sealed class Options
           switchyard bench <model> --cuda-mib N --measure-costs costs.json
           switchyard bench <model> --expert-map map.json --expert-sweep texts.json [--report scores.json]
           switchyard bench <model> --expert-map ref.json --expert-sweep heldout.json --compare-maps a.json,b.json
-          switchyard bench [model] --tasks cases.json [--effort LEVEL] [--report results.json]
+          switchyard bench [model] --tasks cases.json [--effort LEVEL] [--constrain] [--report results.json]
+          switchyard compare <baseline.json> <candidate.json>
           switchyard bench <target> [prompt] --draft-model <draft> [--draft-tokens N]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
           switchyard remote add <name> <URL> | list | remove <name>
@@ -40,12 +41,14 @@ internal sealed class Options
         Local execution options for run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
           --batch-size N                   prompt tokens per batch (1 to 128, default 32)
-          --prompt-cache N                 total retained prefix tokens (0 disables)
+          --prompt-cache N|auto            total retained prefix tokens (0 disables)
+          --cache-continuations            keep completed direct chat prefixes in that budget
           --prompt-cache-mib N             alternatively limit retained KV by MiB
           --prompt-cache-entries N         maximum cached prompts (default 16)
           --cuda                           offload projections to NVIDIA (experimental)
           --cuda-device N                  select device ordinal (default 0, implies --cuda)
-          --cuda-mib N                     cap resident weight MiB (implies --cuda)
+          --cuda-mib N                     cap device weights plus KV in MiB (implies --cuda)
+          --cuda-kv N                      keep up to N positions on CUDA for Qwen FP32 attention
           --cuda-graphs                    replay eligible decode projections (implies --cuda)
           --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
                                            frequency, balanced, adaptive, rolling, prefetch or cost placement
@@ -76,6 +79,8 @@ internal sealed class Options
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
+    public bool CacheContinuations { get; private set; }
+    public bool AutoCache { get; private set; }
     public int? PromptCacheTokens { get; private set; }
     public int? PromptCacheMiB { get; private set; }
     public int PromptCacheEntries { get; private set; } = 16;
@@ -93,6 +98,15 @@ internal sealed class Options
 
     public int CacheTokens(long bytesPerToken, int context, bool interactiveChat = false)
     {
+        if (AutoCache)
+        {
+            // Bound a single conversation by a fraction of the runtime's
+            // memory limit. This is an upper bound, not a reservation.
+            var bytes = Math.Min(512L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 64);
+            if (bytes < bytesPerToken)
+                throw new ArgumentException("The automatic prompt cache cannot fit a single KV position.");
+            return (int)Math.Min(context, bytes / bytesPerToken);
+        }
         var tokens = PromptCacheTokens ?? (PromptCacheMiB is int mib
             ? (int)Math.Min(int.MaxValue, (mib * 1048576L) / bytesPerToken)
             : interactiveChat ? (int)Math.Min(512, 128L * 1048576 / bytesPerToken) : 0);
@@ -109,6 +123,8 @@ internal sealed class Options
     public int Runs { get; private set; } = 5;
     public string? DraftModel { get; private set; }
     public int DraftTokens { get; private set; } = 2;
+    public bool Constrain { get; private set; }
+    public string? AnswerFormat { get; private set; }
     public string? Tasks { get; private set; }
     public bool MetalOutput { get; private set; }
     public bool Monitor { get; private set; }
@@ -175,6 +191,11 @@ internal sealed class Options
             {
                 case "--batch-size" when cpuCommand: batchSize = Integer(); break;
                 case "--cuda" when cpuCommand: options.Cuda ??= new(); break;
+                case "--cuda-kv" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { KvTokens = Integer() };
+                    if (options.Cuda.KvTokens <= 0)
+                        throw new ArgumentException("Use a positive CUDA KV position count.");
+                    break;
                 case "--cuda-graphs" when cpuCommand:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Graphs = true };
                     break;
@@ -203,6 +224,13 @@ internal sealed class Options
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { WeightLimit = (long)Integer() << 20 };
                     if (options.Cuda.WeightLimit <= 0)
                         throw new ArgumentException("Expected a positive CUDA weight budget in MiB.");
+                    break;
+                case "--cache-continuations" when cpuCommand:
+                    options.CacheContinuations = true;
+                    break;
+                case "--prompt-cache" when cpuCommand && i + 1 < args.Length && args[i + 1] == "auto":
+                    i++;
+                    options.AutoCache = true;
                     break;
                 case "--prompt-cache-entries" when cpuCommand:
                     options.PromptCacheEntries = Integer();
@@ -283,6 +311,11 @@ internal sealed class Options
                     };
                     options.Reasoning = options.Reasoning with { Enabled = enabled };
                     break;
+                case "--format" when options.Command == "run":
+                    options.AnswerFormat = Value();
+                    options.Chat = true;
+                    break;
+                case "--constrain" when options.Command == "bench": options.Constrain = true; break;
                 case "--tasks" when options.Command == "bench": options.Tasks = Value(); break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
                 case "--metal-output" when options.Command == "bench": options.MetalOutput = true; break;
@@ -318,9 +351,12 @@ internal sealed class Options
             Path.GetFullPath(options.Output).Equals(Path.GetFullPath(options.Report), StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Choose a new output file distinct from the report.");
         var cacheOption = seen.Overlaps(["--prompt-cache", "--prompt-cache-mib", "--prompt-cache-entries"]);
-        if (options.PromptCacheTokens != null && options.PromptCacheMiB != null)
+        if (seen.Contains("--prompt-cache") && options.PromptCacheMiB != null)
             throw new ArgumentException("Choose either --prompt-cache or --prompt-cache-mib.");
-        if (seen.Contains("--prompt-cache-entries") && options.PromptCacheTokens == null && options.PromptCacheMiB == null)
+        if (options.CacheContinuations && (!options.AutoCache && options.PromptCacheTokens is not > 0 && options.PromptCacheMiB is not > 0 ||
+            options.Command == "bench" && options.Tasks == null || options.Command == "run" && !options.Chat && options.Thinking == null))
+            throw new ArgumentException("Use --cache-continuations with a positive prompt cache budget and chat, serve or task benchmarks.");
+        if (seen.Contains("--prompt-cache-entries") && !seen.Contains("--prompt-cache") && options.PromptCacheMiB == null)
             throw new ArgumentException("Set a token or MiB budget with --prompt-cache-entries.");
         if (options.MeasureCosts != null && (options.Cuda == null || !packed || positional.Count != 1 ||
             seen.Except(["--measure-costs", "--cuda-mib", "--cuda-device", "--cuda", "--threads", "--kernel",
@@ -358,6 +394,10 @@ internal sealed class Options
         if (options.Remote != null && (options.Cuda != null || options.ExpertMap != null || cacheOption ||
             seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size"])))
             throw new ArgumentException("Configure execution options on the server when using --remote.");
+        if (options.AnswerFormat is { } format && (!QwenTokenizer.SupportsFormat(format) || options.Thinking == true || options.Remote != null))
+            throw new ArgumentException("Use --format integer or time for direct local chat.");
+        if (options.Constrain && (options.Tasks == null || options.Thinking != false))
+            throw new ArgumentException("Use --constrain with --tasks and --effort none.");
         options.Sampling.Validate();
         if (options.DraftModel == null && seen.Contains("--draft-tokens"))
             throw new ArgumentException("--draft-tokens requires --draft-model.");

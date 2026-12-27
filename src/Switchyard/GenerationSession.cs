@@ -17,7 +17,7 @@ internal sealed partial class DenseModel
 
     public Session CreateChat(IReadOnlyList<ChatMessage> messages, Reasoning reasoning, SamplingOptions sampling,
         int? limit = null, string[]? stops = null, CancellationToken cancellation = default,
-        ToolDefinition[]? tools = null, bool parallelToolCalls = true)
+        ToolDefinition[]? tools = null, bool parallelToolCalls = true, string? format = null)
     {
         if (!SupportsChat)
             throw new NotSupportedException("This model does not support Qwen3 chat.");
@@ -27,10 +27,14 @@ internal sealed partial class DenseModel
                 reasoning.Effort != null ? "reasoning_effort" : "enable_thinking");
         if (!SupportsTools && (tools is { Length: > 0 } || messages.Any(m => m.ToolCalls != null || m.Role == "tool")))
             throw new NotSupportedException("This model does not support tool calls.");
+        if (format != null && (thinking || tools is { Length: > 0 } || !QwenTokenizer.SupportsFormat(format)))
+            throw new ArgumentException("Use integer or time for direct answers without tools.");
         var prompt = QwenTurn.Render(messages, thinking, SupportsThinking, toolTemplate, tools);
         var parser = tools is { Length: > 0 } ? new ToolCallParser(tools, parallelToolCalls) : null;
-        return CreateSession(prompt, limit, stops, cancellation,
+        var session = CreateSession(prompt, limit, stops, cancellation,
             sampling: sampling.Resolve(thinking), chat: reasoning, parser: parser);
+        session.AnswerFormat = format;
+        return session;
     }
 
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
@@ -69,6 +73,9 @@ internal sealed partial class DenseModel
         private string pending = "";
         private int position;
         private int nextInput;
+        private PromptCache? continuationCache;
+        private string? continuationKey;
+        private List<int>? continuation;
 
         internal Session(DenseModel model, IReadOnlyList<int> prompt, int limit, string[] stops, Sampling sampling,
             Reasoning? chat, ToolCallParser? parser)
@@ -94,6 +101,7 @@ internal sealed partial class DenseModel
         public string? FinishReason { get; private set; }
         internal ReadOnlySpan<float> LastLogits => state.Logits;
         internal DecodeProfile? Profile { set => state.Profile = value; }
+        internal string? AnswerFormat { private get; set; }
         internal bool LearnDuringDecode { get; set; } = true;
 
         public void Prefill(CancellationToken cancellation, PromptCache? cache = null, string? cacheKey = null)
@@ -106,6 +114,15 @@ internal sealed partial class DenseModel
             state.Prefill(prompt, CachedTokens, PromptTokens, cancellation);
             cancellation.ThrowIfCancellationRequested();
             cache?.Store(cacheKey, prompt, CachedTokens, state.Cache, state.X, cancellation);
+            // Hybrid templates drop the empty thinking preamble from
+            // assistant history, so their generated prefix cannot match.
+            if (cache is { Continuations: true } && Turn != null && !model.SupportsThinking &&
+                parser == null && stops.Length == 0 && PromptTokens < cache.Capacity)
+            {
+                continuationCache = cache;
+                continuationKey = cacheKey;
+                continuation = new List<int>(prompt);
+            }
             position = PromptTokens;
         }
 
@@ -134,10 +151,23 @@ internal sealed partial class DenseModel
             else
             {
                 model.ProjectLogits(state);
+                if (AnswerFormat != null)
+                    ((QwenTokenizer)model.Tokenizer).MaskFormat(state.Logits, AnswerFormat, CompletionTokens, nextInput);
                 token = sampler.Next(state.Logits);
             }
 
             var result = Commit(token);
+            if (continuationCache is { } cache && continuation is { } ids)
+            {
+                // On EOS the last visible token has already run through
+                // Forward. The sampled EOS itself has no KV position.
+                if (FinishReason == "stop" && ids.Count > PromptTokens)
+                    cache.Store(continuationKey, ids, PromptTokens, state.Cache, state.X, cancellation, continuation: true);
+                else if (FinishReason == null && ids.Count < cache.Capacity)
+                    ids.Add(token);
+                else
+                    continuation = null;
+            }
             if (FinishReason == null && Remaining >= RollingRouting.Interval && state.Rolling is { } rolling)
             {
                 state.Profile?.Start();
