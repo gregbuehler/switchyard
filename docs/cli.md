@@ -1,6 +1,6 @@
 # Switchyard CLI design
 
-**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). The initial model completes each prompt independently. Chat history, downloads, tuning, and GPU serving are planned.
+**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). Use `run --chat` for Qwen3 history. Downloads, tuning and GPU serving are planned.
 
 ## Choose where inference runs
 
@@ -9,7 +9,7 @@
 | `switchyard run ./models/stories15M-q8_0.gguf "Once upon a time"` | The CLI loads a local file, streams the completion, then exits. |
 | `switchyard run coder` | The CLI keeps a local model loaded across interactive prompts. |
 | `switchyard serve coder` | A persistent service loads the model and accepts requests. |
-| `switchyard run coder --remote my-server` | The service runs the model it exposes as `coder`. The CLI owns the conversation. |
+| `switchyard run coder --chat --remote my-server` | The service runs the model it exposes as `coder`. The CLI owns the conversation. |
 | `switchyard top --remote my-server` | The CLI observes the named service while other clients use it. |
 
 Local `run` works offline without a daemon, even when a service is running. It uses the same generation code as `serve`. Remote `run` uses the [OpenAI-compatible API](http-api.md). It sends the served model ID and history, keeps weights on the server, and reports connection failures without retrying locally.
@@ -24,11 +24,49 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 - **Grow the library.** Add aliases for existing files without copying weights. Later, support explicit `search` and `pull` from Hugging Face with quantization selection, resumable downloads, and digest verification. Keep downloads opt-in.
 - **Plan a run.** As placement support develops, use `hardware` to list available devices and `plan` to preview a model's memory requirements before loading it. Use `bench` to measure a plan and `tune` to compare alternatives under the [benchmark protocol](plan.md#benchmark-protocol).
 
-## Qwen3 single-turn answers
+## Qwen3 chat
 
-Local `run --thinking on|off` opts into the [single-user Qwen3 template](../src/Switchyard/QwenTurn.cs). Direct mode supplies an empty thinking block as part of the prompt. Thinking mode leaves room for the model to generate one. The CLI omits a leading thinking block from stdout and counts every sampled token, including both markers, against `--max-tokens`. Reaching the cap inside the block yields a diagnostic on stderr. `--stats` distinguishes first answer text from overall time. This option leaves the HTTP contract unchanged.
+`run --chat` uses the [Qwen3 template](../src/Switchyard/QwenTurn.cs) directly or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Every turn processes the full history again. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
 
-`bench --tasks cases.json` runs both modes against a JSON array of `{"prompt":"...","expected":"..."}` objects. Use the [example cases](../tests/qwen-answers.json) as a starting point. The benchmark rejects a positional prompt or `--profile` in this mode. It scores the final answer with exact case-sensitive comparison after trimming outer whitespace. See the [task results](attention.md#time-and-tokens-per-correct-answer). Both options default to 256 generated tokens.
+## Effort
+
+`--effort` implies chat. The [HTTP field](http-api.md#text-chat) is `reasoning_effort`. Switchyard applies a ceiling to the leading Qwen3 thinking block based on the effective output limit. Increasing the context or adding more history does not independently raise it. A model can finish thinking early and use all remaining tokens for the answer.
+
+| Effort | Share | Thinking limit at 256 output tokens |
+| --- | ---: | ---: |
+| `none` | 0% | 0 |
+| `minimal` | 12.5% | 32 |
+| `low` | 25% | 64 |
+| `medium` | 50% | 128 |
+| `high` | 75% | 192 |
+| `xhigh` | 87.5% | 224 |
+
+Chat and task runs default to 256 generated tokens. Round shares down with a minimum of two tokens for the opening and closing markers when thinking is enabled. Nonzero effort needs at least three output tokens. The ceiling controls the block length. The model can still give a long answer or run out of space.
+
+`none` is the chat default. It supplies an empty thinking block in the prompt. With positive effort the engine counts generated markers and any forced transition inside the allowance. Near the limit it commits a short final-answer instruction and the closing marker through the normal token and KV path. Small allowances that cannot spare half their space for the transition use only the closing marker. This follows the budget-control approach in the [Qwen3 technical report](https://arxiv.org/html/2505.09388v1). The instruction is in English. `--stats` reports the block size and time to first visible text.
+
+For compatibility `--thinking off` is direct and `--thinking on` allows thinking up to the full generation limit. Choose one control per request. The percentages are Switchyard policy. They make no assumption about other providers' internal token allocations.
+
+## Sampling
+
+The [sampler](../src/Switchyard/Sampler.cs) belongs to a single session. Local and remote `run` and `bench` accept these options. Direct and thinking columns follow the [Qwen3 recommendations](https://huggingface.co/Qwen/Qwen3-0.6B). An explicit value overrides just that column entry.
+
+| Option | Raw | Direct chat | Thinking chat | Meaning |
+| --- | ---: | ---: | ---: | --- |
+| `--temperature` | 0 | 0.7 | 0.6 | 0 through 2. Zero chooses the largest adjusted logit and bypasses probability filters. |
+| `--top-k` | 0 | 20 | 20 | Retain at most K highest logits. Zero disables the cap. |
+| `--min-p` | 0 | 0 | 0 | Retain probabilities at least this fraction of the largest, from 0 through 1. |
+| `--top-p` | 1 | 0.8 | 0.95 | Retain the smallest descending prefix covering this probability mass, greater than 0 and at most 1. |
+| `--repeat-penalty` | 1 | 1 | 1 | Positive multiplier. Above 1 discourages previously seen token IDs. |
+| `--seed` | random | random | random | Signed 32-bit integer, reset per request. Task benchmarks default to 42 per attempt. |
+
+For raw prompts an active probability filter without an explicit temperature selects temperature 1. Repetition applies once per distinct ID across the rendered prompt and generated sequence. Positive logits divide by the penalty and negative logits multiply by it. The sampler then applies top-k, temperature scaling, min-p and top-p in that order. A seed repeats the random draws on the same runtime. Different kernels or weight formats can still change the text.
+
+## Answer benchmarks
+
+`bench --tasks cases.json` alternates direct and unrestricted thinking baselines. Use `--effort LEVEL` to benchmark a single policy. Supply a JSON array of `{"prompt":"...","expected":"..."}` for case-sensitive exact comparison after trimming outer whitespace. For regex tasks replace `expected` with nonempty `matches` and `rejects` string arrays. Only the prompt reaches the model. The answer must be a bare .NET pattern of at most 256 characters. Each test uses `Regex.IsMatch` with non-backtracking execution and a 100 ms timeout. Invalid or unsupported patterns fail. See the [examples](../tests/qwen-tasks.json).
+
+`--report results.json` creates a new file with settings, counters, verdicts and timings in input order. It omits prompts and generated text. Truncated or unfinished answers always fail. Elapsed time covers chat rendering through scoring, including prefill. Divide all attempts' time and generated tokens by total successes. With no successes the ratios are null. The [model comparison](qwen-quality.md) explains the separate raw sustained decode measurement. Use `--runs N` for raw benchmarks, including [serial draft verification](inference-options.md#multi-token-prediction-and-external-drafts). Task runs reject `--runs`, a positional prompt and `--profile`.
 
 ## CPU options
 

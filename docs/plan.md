@@ -9,7 +9,7 @@ The first release targets the [HTTP contract](http-api.md) on CPU, including fun
 Develop the [CLI](cli.md) alongside the runtime. Keep the HTTP release checks independent of the terminal UI.
 
 - **Stage 1.** Add local `list`, `inspect`, and `run` around the shared generation session. Once `serve` is available, test `run --remote` with the same prompt. Collect phase, token, CPU, and memory counters on the host.
-- **Stage 2.** Add interactive chat history. The read-only CPU snapshot, `status --json` and `top --remote my-server` landed alongside stage 1. Extend the [CLI acceptance checks](cli.md#acceptance-checks) to chat history, reconnection and service restarts.
+- **Stage 2.** Local and remote `run --chat` retain interactive history until `/clear`. The read-only CPU snapshot, `status --json` and `top --remote my-server` landed alongside stage 1. Extend the [CLI acceptance checks](cli.md#acceptance-checks) to reconnection and service restarts.
 - **Stages 3–5.** Extend snapshots with observed expert selections, device budgets, residency, and transfer counters as each backend exposes them. Compare the effective settings with the planner's estimates.
 
 ## 1. Stream TinyStories through the service
@@ -38,7 +38,7 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 **Implemented for benchmarking.** The [Qwen3 dimensions and tokenizer](design.md#model-support) run on CPU. [Reference tests](../tests/Switchyard.Tests/QwenTests.cs) cover byte-level BPE, Unicode, whitespace, special tokens, greedy generation, and selected raw logits.
 
-**Chat.** The [local single-turn adapter](cli.md#qwen3-single-turn-answers) exercises both thinking modes. Use Qwen3-0.6B with `enable_thinking=false` as the first HTTP chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history. Add sampling controls and check the model's turn boundaries against the existing stop handling. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
+**Text chat implemented.** The [Qwen3 adapter](cli.md#qwen3-chat) renders conversation history and supports both thinking modes. Qwen3-0.6B tests compare seeded local, JSON and streaming responses and exercise hidden stops. The [four-model benchmark](qwen-quality.md) measures successful tasks per minute, tokens per success and first visible text. Expand the task set and repeat across seeds before using these results to select defaults. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
 
 **Functions.** Implement tool definitions, assistant calls, and result history at the API boundary. Test each model adapter against its own template and recorded token fragments. Check split delimiters, multiline and typed arguments, malformed output, and unknown call IDs. Use a controlled generator to force error paths. Verify at least one real function-capable model end to end. The 0.6B model's template is a starting point for that check. [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)
 
@@ -72,6 +72,8 @@ Run initial prompts, decode, and short follow-up prompts on held-out tasks. Incl
 ## Optional inference experiments
 
 Keep the [inference controls](inference-options.md) outside the first HTTP release criteria. Introduce them in `plan` and `bench` first. Keep the default execution path as a reproducible control for each artifact and backend.
+
+**Multi-token verification.** The [external draft benchmark](inference-options.md#multi-token-prediction-and-external-drafts) now supplies an exact serial control for greedy proposals. Next, score a short causal block with one traversal of each packed weight tile and compare each position with serial logits. Reuse that verifier for a checkpoint with trained multi-token prediction heads once its architecture, tensors and token offsets have reference tests.
 
 1. **After the CPU reference works**, check that an unchanged block schedule reproduces the original token IDs. Use a small dense model for skip and loop mechanics. Compare looped cache contents and logits at each prefix across serial, chunked, and fresh evaluation. Verify that a repeated block shares weights and retains one KV entry per position. Check allocated bytes against the plan.
 2. **After stage 3**, sweep one change at a time on the same held-out tasks. For Coder, start with eight, seven, and six experts. Separately test a single skipped block and one repeated range. Check router ranking and renormalization against a scalar reference. Score any collapsed GGUF as a separate artifact.

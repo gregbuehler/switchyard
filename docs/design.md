@@ -2,7 +2,7 @@
 
 Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. The CLI can [render a single Qwen3 turn](../README.md#qwen3-thinking-and-answer-quality). The [experimental Metal benchmark](../README.md#experimental-metal-projection) offloads the vocabulary projection. Multi-turn chat, tool calling and hybrid serving remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
+**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) support raw completion models and [multi-turn Qwen3 chat](../README.md#qwen3-thinking-and-answer-quality) on CPU. The host accepts one active generation. The [experimental Metal benchmark](../README.md#experimental-metal-projection) offloads the vocabulary projection. Tool calling and hybrid serving remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
 
 ## Scope and constraints
 
@@ -41,9 +41,11 @@ When a KV head serves an even number of vector-aligned queries, [paired attentio
 
 **Prefill.** For chat, render the selected model's template once. Tokenize the complete prompt and check the context budget including requested output. Process the prompt into the session's KV cache. The final prompt position produces the first logits. Start with serial evaluation for parity, then batch prompt tokens so they can reuse weights. In an MoE layer, group prompt tokens by selected expert and scatter weighted results back to their original positions.
 
-**Decode.** Sample from the logits, emit each complete piece of text, and advance the cache with the new token if another step is needed. Keep incomplete UTF-8 sequences across token boundaries. A single completion and a stream consume the same events. Check cancellation during prefill and decode. Release the session after outstanding device work and writes have stopped, including on disconnect.
+**Decode.** Each [session](../src/Switchyard/GenerationSession.cs) owns its [sampler](../src/Switchyard/Sampler.cs), repetition state, optional seed, KV and UTF-8 decoder. Greedy selection needs no probability buffer. With a small top-k, keep a bounded heap and compute probabilities over the surviving IDs. Strip a leading Qwen3 thinking block before matching user stops. CLI, JSON and SSE consume the same pieces of visible text. Count all sampled tokens against the budget, including reasoning and end markers. Cancellation during prefill or decode discards the session.
 
 **Follow-up turns.** Start each request from its supplied history. Clients can resend a long shared prefix after each tool call. If processing that prefix dominates follow-up latency, test reuse of the longest identical token prefix for the same model, template, and execution settings. Invalidate the divergent cache suffix and bound retained memory.
+
+**Reasoning effort.** Derive the [thinking ceiling](cli.md#effort) from the effective output allowance after prompt validation. A large context window alone should never lengthen a response. The Qwen3 adapter can force a short transition and closing token at the ceiling, with both included in usage. A natural early close releases the unused allowance for visible text. Evaluate these policies on correctness, time and generated tokens per successful task.
 
 ## HTTP service
 
@@ -55,7 +57,7 @@ The service can publish [read-only status snapshots](cli.md#status-snapshots) fo
 
 ## Model support
 
-TinyStories has a 128-token context and serves as the fast smoke fixture. [Qwen3-0.6B Q8_0](../README.md#benchmark-qwen3-06b) is the default CPU benchmark. Both paths pass through the prompt text unchanged, including the single user message accepted by the HTTP host.
+TinyStories has a 128-token context and serves as the fast smoke fixture. [Qwen3-0.6B Q8_0](../README.md#benchmark-qwen3-06b) is the default CPU benchmark. For text chat, the [Qwen3 adapter](../src/Switchyard/QwenTurn.cs) implements the switchable template's no-tools branch in C#. The HTTP host applies it automatically and falls back to one raw user message for completion-only models. Local raw runs preserve the supplied text.
 
 The [dense forward pass](../src/Switchyard/DenseModel.cs) reads key and value lengths from [GGUF metadata](../src/Switchyard/DenseConfig.cs). Qwen3-0.6B has 128 values per head. Its query projection and attention result each span 2,048 values while the residual stream holds 1,024. Apply per-head Q/K RMS normalization before rotating pairs from the two halves of each head. Llama GGUF uses adjacent pairs. [Qwen3 configuration](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json) · [Coder configuration](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json) · [Attention implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3/modeling_qwen3.py)
 

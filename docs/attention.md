@@ -50,9 +50,9 @@ for kv in f32 f16; do
 done
 
 for mode in q8 f32; do
-  switchyard bench --threads 4 --activations "$mode" --tasks tests/qwen-answers.json --max-tokens 256
+  switchyard bench --threads 4 --activations "$mode" --tasks tests/qwen-answers.json --temperature 0 --max-tokens 256
 done
-switchyard bench --threads 4 --activations q8 --tasks tests/qwen-answers.json --max-tokens 1024
+switchyard bench --threads 4 --activations q8 --tasks tests/qwen-answers.json --temperature 0 --max-tokens 1024
 ```
 
-The [single-turn adapter](../src/Switchyard/QwenTurn.cs) follows the no-tools branch of the [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json). The off mode inserts an empty block in the prompt, which adds four prompt tokens per case. Generated thinking tokens include the delimiters. The completion count includes all samples, including the end token when emitted. The API and untemplated CLI still accept raw prompts.
+The [Qwen3 adapter](../src/Switchyard/QwenTurn.cs) follows the no-tools branch of the [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json). The off mode inserts an empty block in the prompt, which adds four prompt tokens per case. Generated thinking tokens include the delimiters. The completion count includes all samples, including the end token when emitted. The untemplated local CLI accepts raw prompts. The HTTP host now applies the chat adapter automatically.

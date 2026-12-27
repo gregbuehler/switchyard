@@ -1,6 +1,6 @@
 # Switchyard
 
-Switchyard is a C# inference engine for local models. Run a small GGUF on CPU, keep it loaded for interactive prompts, or serve completions over HTTP. The longer-term goal is to serve MoE models larger than GPU memory.
+Switchyard is a C# inference engine for local models. Run a GGUF on CPU, [chat with Qwen3](#qwen3-thinking-and-answer-quality), or serve streaming Chat Completions over HTTP. The longer-term goal is to serve MoE models larger than GPU memory.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
 - [CLI design](docs/cli.md) describes standalone and remote inference, model selection, and `switchyard top`.
@@ -60,7 +60,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"stories15m","messages":[{"role":"user","content":"Once upon a time"}],"temperature":0,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-Set `stream` to false and omit `stream_options` for a single JSON response. This is a [limited Chat Completions endpoint](docs/http-api.md) for one user message, greedy decoding and text stops. Concurrent generation requests return `429`. Multi-turn chat, tool use, sampling, MoE, and GPU execution are future work.
+Set `stream` to false and omit `stream_options` for a single JSON response. The [Chat Completions endpoint](docs/http-api.md) accepts one raw user message for TinyStories or full text history for a supported Qwen3 chat model. The client supplies history on each request. Concurrent generation requests return `429`. Function calling and hybrid serving remain in development.
 
 The CLI accepts service root URLs or names saved in `~/.switchyard/remotes.json`. A remote client needs no weights. The monitor reports CPU, resident RAM, phase, token counts, first-token latency, and decode rate. Press Ctrl+C to leave it.
 
@@ -104,17 +104,29 @@ KV history defaults to FP32. `--kv-cache f16` halves history storage and can cha
 
 ### Qwen3 thinking and answer quality
 
-Use `--thinking off` for a direct reply or `--thinking on` to let Qwen3 generate a thinking block before the answer. Both apply the single-turn chat template. Each local prompt starts a fresh turn. The CLI prints the answer and counts the thinking block against the output limit. `--stats` reports the block size and time to the first answer text.
+Use `run --chat` to keep a conversation open locally or remotely. Type `/clear` to reset history. Chat defaults to direct answers. `--effort` implies chat and caps thinking as a [share of the output limit](docs/cli.md#effort). Low, medium and high allow a quarter, half and three quarters respectively. `--stats` reports the thinking tokens and time to first visible text.
 
 ```sh
-switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --thinking off --stats
-switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --thinking on --max-tokens 1024 --stats
-switchyard bench --tasks tests/qwen-answers.json --activations q8 --max-tokens 256
+switchyard run Qwen3-0.6B-Q8_0 --chat --stats
+switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --effort none --stats
+switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --effort medium --max-tokens 256 --stats
+switchyard serve Qwen3-0.6B-Q8_0 --model-id qwen
+# In another terminal
+switchyard run qwen --effort low --remote http://127.0.0.1:8080 --seed 42
+switchyard bench --tasks tests/qwen-tasks.json --effort low --activations q8 --max-tokens 128 --report results.json
 ```
 
-`bench --tasks` compares both modes on the same [prompts and exact answers](tests/qwen-answers.json). It reports successes, truncations, elapsed time and generated tokens per correct answer. Failed attempts count toward the cost. See the [results and scoring rules](docs/attention.md#time-and-tokens-per-correct-answer).
+`bench --tasks` scores [exact answers and executable regex tests](tests/qwen-tasks.json). Omit `--effort` to compare the direct and unrestricted thinking baselines. It reports correct answers per minute, elapsed time and tokens per correct answer, including failed attempts. `--report` writes per-task metrics to a new JSON file. See the [four-model results](docs/qwen-quality.md) and [earlier greedy measurements](docs/attention.md#time-and-tokens-per-correct-answer).
 
-`--thinking` and `--tasks` default to 256 generated tokens and require a Qwen3 GGUF with a switchable thinking template. Switchyard uses greedy decoding. [Qwen recommends sampling for thinking](https://huggingface.co/Qwen/Qwen3-0.6B#enable_thinkingtrue). Ordinary `run`, the HTTP service and `run --remote` still use raw prompts and default to 24 tokens.
+Chat and task runs use [Qwen3 sampling defaults](docs/cli.md#sampling) and a shared 256-token budget for thinking and answering. Override with `--temperature 0` for greedy output. Local `run` without chat and raw `bench` still default to greedy completion with 24 tokens. The HTTP host applies the supported Qwen3 template automatically.
+
+### Experimental draft benchmark
+
+With two GGUFs sharing the same token IDs, measure how many draft tokens the greedy target accepts. The [serial verifier](docs/inference-options.md#multi-token-prediction-and-external-drafts) checks every emitted ID against a target-only run. This experiment does extra CPU work and stays out of serving.
+
+```sh
+switchyard bench Qwen3-1.7B-Q8_0 --draft-model Qwen3-0.6B-Q8_0 --draft-tokens 2 --max-tokens 64 --activations q8
+```
 
 ### Experimental Metal projection
 

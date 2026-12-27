@@ -1,6 +1,6 @@
 # Optional inference controls
 
-**Status.** With no options, Switchyard visits every layer and decodes one token at a time. [CPU benchmarks](../README.md#benchmark-qwen3-06b) default to Qwen3-0.6B and support `--skip-layers`, `--loop-layers` and `--iterations` on dense Qwen3 and Llama models. Expert routing, layer collapse, and speculative decoding remain proposals.
+**Status.** With no options, Switchyard visits every layer and decodes one token at a time. [CPU benchmarks](../README.md#benchmark-qwen3-06b) default to Qwen3-0.6B and support `--skip-layers`, `--loop-layers` and `--iterations` on dense Qwen3 and Llama models. A [serial draft benchmark](#multi-token-prediction-and-external-drafts) checks greedy proposals. Expert routing, layer collapse and accelerated speculation remain proposals.
 
 The **target** is the model whose answers the caller wants. A **draft** is a cheaper way to guess upcoming tokens. The target checks those guesses before they can affect output. Placement decides where each operation runs. Keep these three decisions independent.
 
@@ -61,7 +61,21 @@ Layer collapse combines parameters and produces a different model. Treat it as a
 
 ## Verify a cheaper draft
 
-Start with greedy generation on supported MoE models. Both modes share immutable weights with the target and use a smaller top-k during drafting. Each path prefills its own KV cache once per request because reduced routing changes hidden states. Include both prefills in startup latency.
+### Multi-token prediction and external drafts
+
+**Native multi-token prediction (MTP)** uses additional trained weights. [Gloeckle et al.](https://arxiv.org/abs/2404.19737) train independent heads for future positions on a shared trunk. [DeepSeek-V3, section 2.2](https://arxiv.org/html/2412.19437v1) chains prediction modules so later guesses depend on earlier ones. Taking the top four logits from an ordinary head would give four alternatives for the same next token. None of the four [Qwen3 Q8_0 files tested here](qwen-quality.md) contains additional prediction modules.
+
+**Implemented control.** `bench TARGET --draft-model DRAFT --draft-tokens 2` uses [two full models](../src/Switchyard/DraftBenchmark.cs) with matching token IDs, types and end markers. Both receive the target's prompt IDs. The smaller model writes a tentative KV suffix. The target decodes greedily one position at a time, committing a correction at the first mismatch or a bonus token after a full match when space remains. Subsequent draft writes overwrite the rejected suffix. Only the target supplies output. Compare all token IDs and the finish reason with a separate greedy baseline on every run. This path uses raw prompts and CPU weights. It rejects sampling, layer changes and Metal output.
+
+The benchmark measures agreement and serial costs. Each total includes session setup, prompt evaluation and generation after loading. Drafting and verification timers exclude prefill. Count discarded proposals against the draft. Include target corrections and bonuses in committed tokens per round. See [measured acceptance and elapsed time](qwen-quality.md#greedy-draft-experiment).
+
+**Next experiment.** Give the target a short causal block evaluator. Read a packed weight tile once for several positions, keep their attention masks causal, and compare every row's logits to the serial evaluator at identical prefixes. Start at width two. Benchmark draft setup, verification, KV repair and total elapsed time independently. Only enable a faster path if it reproduces the control and improves time per successful task on representative workloads.
+
+For a checkpoint with MTP tensors, load the architecture's declared prediction depth, projection shapes, shared embeddings and output weights explicitly. Validate each head against reference logits at its own offset. Feed its proposals into the same verifier. Keep auxiliary module state separate from target KV and discard uncommitted suffixes on rejection or cancellation. Measure extra weight bytes and cache traffic. A training objective alone gives no guarantee that the exported weights include usable heads.
+
+### Proposed MoE drafts
+
+Both modes share immutable weights with the target and use a smaller top-k during drafting. Each path prefills its own KV cache once per request because reduced routing changes hidden states. Include both prefills in startup latency.
 
 - **`self`** ranks all experts and can execute them on either device. Later, compare skipping selected feed-forward sublayers in the draft while keeping attention. [Draft & Verify](https://arxiv.org/abs/2309.08168) · [RIVET](https://arxiv.org/html/2612.01990v1)
 - **`resident`** ranks only experts in a fixed GPU-resident set for each layer. Require enough resident experts in every routed layer and a device path for the remaining draft operations. Pin that set during a round. The target still ranks all experts and runs misses, including on CPU. [SpecMoE](https://arxiv.org/html/2604.10152v1)

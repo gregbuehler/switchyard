@@ -1,8 +1,12 @@
 # HTTP API proposal
 
-**Status** — The [CPU host](../README.md#serve-and-observe) implements discovery and one user message as a string or text parts. TinyStories and Qwen3-0.6B both use the message text as a raw prompt. The host supports greedy decoding (temperature omitted or zero), both token-limit names, stops, JSON, SSE and usage. The default output limit is 24 tokens or the remaining context, whichever is smaller. Active tool requests return `400 unsupported_tools`. Multi-turn templates, sampling and the function exchange below are release goals.
+**Status** — The [CPU host](../README.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. Models without this adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. Active tool requests and tool history return `400 unsupported_tools`. The function exchange below is a release goal.
 
-The [Qwen3 thinking controls](cli.md#qwen3-single-turn-answers) apply to local CLI execution only. The current API passes any generated thinking markers and enclosed text through as ordinary content. Every sampled token counts toward the completion limit and usage. There is no separate reasoning budget or field.
+**Effort.** For Qwen3, `reasoning_effort` accepts `none` (default), `minimal`, `low`, `medium`, `high` or `xhigh`. Switchyard maps these to [fractions of the output limit](cli.md#effort). With `"max_completion_tokens": 128` and `"reasoning_effort": "medium"`, the thinking block can use at most 64 tokens. The legacy `enable_thinking` boolean works alone. True permits the model to spend the entire output allowance on thinking. False requests direct answers.
+
+The host removes a leading thinking block before matching text stops and emitting content. Every committed token counts toward `completion_tokens` and the limit. For chat, `usage.completion_tokens_details.reasoning_tokens` includes both generated markers and any forced transition tokens. The empty block supplied by the direct template counts toward the prompt instead. Running out of space inside a block returns empty content with `finish_reason: "length"`. Check that field before treating an answer as complete.
+
+The option name follows [OpenAI Chat Completions](https://developers.openai.com/api/docs/guides/reasoning/). Anthropic's [effort setting](https://platform.claude.com/docs/en/build-with-claude/effort) uses `output_config.effort`. The fractions are specific to Switchyard. The host implements the Chat Completions wire format.
 
 An application should be able to point an OpenAI client at a Switchyard base URL ending in `/v1`, discover a served model, and chat using JSON or streaming. A model with a verified function-calling adapter can also request tools. The client owns conversation history and tool execution. Each request stands alone, including a follow-up after a tool call.
 
@@ -35,9 +39,10 @@ The host owns [inference controls](inference-options.md). Give an altered target
 }
 ```
 
-- Require `model` and a nonempty `messages` array. Accept an optional leading `system` or `developer` instruction followed by `user` and `assistant` turns. Accept strings and ordered arrays of text parts. Preserve whitespace and render the model's template once. The caller supplies prior turns on each request.
+- Require `model` and a nonempty `messages` array. Qwen3 accepts one optional leading `system` or `developer` instruction, followed by alternating `user` and `assistant` messages ending with a user. Developer maps to system. Accept strings and ordered arrays of text parts. Preserve whitespace and render the model's template once. Prior assistant messages contribute only the answer after any closing `</think>`. Reject embedded Qwen role and end markers. The caller supplies prior turns on each request.
 - Accept a positive integer `max_completion_tokens` or the legacy `max_tokens`. Reject requests supplying both. Count the rendered prompt, including tool schemas, against the effective context. Reject explicit limits that cannot fit. If omitted, use the smaller of the configured output default and remaining context. Reject a prompt that leaves no output space.
-- For repeatable tests use `temperature: 0`. The proposed chat release supports temperature from 0 to 2 and `top_p` in (0, 1], both defaulting to 1. Apply nucleus sampling after temperature scaling for nonzero temperature. Accept `stop` as one nonempty string or a list of up to four. Withhold possible stop prefixes across token boundaries so the matched sequence never appears in the output.
+- For greedy tests use `temperature: 0`. Accept `temperature` from 0 to 2, `top_p` in (0, 1], and a signed 32-bit `seed`. Switchyard extensions `top_k`, `min_p` and `repetition_penalty` use the [CLI ranges and profiles](cli.md#sampling). Direct chat defaults to temperature 0.7, top-p 0.8 and top-k 20. Thinking uses 0.6, 0.95 and 20. Raw completion defaults to greedy.
+- Accept `stop` as one nonempty string or a list of up to four. Withhold possible stop prefixes across token boundaries so the matched sequence never appears in the output.
 - Accept `n: 1` and `store: false`. Treat null optional settings as omitted. Reject unsupported generation controls explicitly. Responses API, Anthropic Messages, multimodal input, and persistent conversation storage are separate extensions.
 
 ## Function calling
@@ -111,4 +116,6 @@ Run the same tests with each applicable execution backend. Use raw HTTP to verif
 
 The OpenAI JavaScript SDK 7.82.1 and Pi 1.12.0 were checked against a temporary fixture server. The SDK parsed discovery, JSON, SSE usage, and a function exchange. It surfaced `404 model_not_found`, `400 unsupported_tools`, and both JSON and streaming `invalid_tool_call` errors. Pi sent text parts, `store: false` and a request for streamed usage, then completed a streamed read call and returned its result by ID. Repeat these checks against Switchyard before claiming support.
 
-The same SDK passed discovery, one-message JSON and streaming completions, matching usage, and the unsupported-tools error against the actual TinyStories service. Pi and real model function calling remain pending.
+The same SDK passed discovery, one-message JSON and streaming completions, matching usage, and the unsupported-tools error against the actual TinyStories service. Against Qwen3-0.6B Q8_0 it also passed a two-turn history with developer instructions and text parts, seeded JSON and SSE equivalence, visible stops, hidden reasoning and invalid options. These are protocol checks. Model answer quality is measured [separately](qwen-quality.md).
+
+Pi 1.12.0 streamed a text reply against the same Qwen3 host using `openai-completions`, the `/v1` base URL, the served model ID, a 40,960-token context and a 64-token output cap. This check used `--no-tools --no-session`. The real-model function exchange remains pending.
