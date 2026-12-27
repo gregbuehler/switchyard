@@ -49,6 +49,19 @@ switchyard run
 
 `run` accepts a file path or a name from `./models`. Without a name it selects the only available model or presents a picker. With a terminal and no prompt, type a line to generate. Try `/info`, `/stats`, `/help`, or `/exit`. Ctrl+C interrupts generation and keeps the weights loaded. Progress and stats go to stderr.
 
+### Install on Apple silicon
+
+From the repo root in a fresh shell, publish a self-contained client with the optional Metal bridge. The same executable runs models locally. This example assumes `~/.local/bin` is on your PATH and `switchyard` is available as a new command name.
+
+```sh
+build="$HOME/.local/share/switchyard/builds/$(git rev-parse --short HEAD)"
+mkdir -p "$HOME/.local/bin"
+dotnet publish src/Switchyard -c Release -r osx-arm64 --self-contained true \
+  -p:PublishSingleFile=true -p:EnableMetal=true -o "$build"
+ln -s "$build/Switchyard" "$HOME/.local/bin/switchyard"
+switchyard --help
+```
+
 ## Serve and observe
 
 ```sh

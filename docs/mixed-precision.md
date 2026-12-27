@@ -58,6 +58,35 @@ The [calibration summary](../tests/mixed-precision/scores-summary.json) covers 4
 
 Four selected layers reduced divergence by 88.5% relative to base and used 6,534 MiB less host weight storage than the reference. Both random controls were much closer to base. These 262 positions form a small exploratory sample with correlated tokens within each example. The results do not establish a general quality gain.
 
+The initial sweep allocated another set of packed buffers on each layer trial. Working set reached at least 36,525 MiB before collection. Reusing those buffers kept the repeat sweep at a measured peak of 25,820 MiB and produced a byte-identical score report across all 48 layers. This memory measurement covers offline calibration.
+
+### Answer quality and cost
+
+All five configurations got the same seven [short answers](../tests/qwen-answers.json) correct, truncated tasks 4 and 6 and missed task 7. This test used a Windows Ryzen 7 5800X3D, eight CPU threads, AVX2, Q8 activations, FP32 KV, batch 32, greedy direct answers and a 32-token output cap. Each configuration ran in its own process with monitoring enabled. Time per success includes failures and excludes startup and warm-up.
+
+| Expert selection | Generated tokens | Seconds per success | Peak working set, MiB | Map open and verification, s | Weight load, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base Q4_K | 94 | 2.110 | 17,467 | — | 14.74 |
+| Selected four | 94 | 2.093 | 18,087 | 25.60 | 13.20 |
+| Seed 41 | 94 | 2.046 | 18,086 | 30.65 | 13.00 |
+| Seed 42 | 94 | 2.046 | 18,087 | 30.68 | 13.08 |
+| All Q6_K experts | 93 | 2.382 | 24,623 | 30.66 | 10.98 |
+
+The small timing differences among four-layer maps are inconclusive. File caching was uncontrolled. Map validation alone takes longer than answering all ten questions here, so repeated one-shot loads are expensive.
+
+### CUDA decode
+
+We repeated the [C# sorting prefix](sustained-moe.md#reproduce) with the same saved route counts, rolling placement and a 6,144 MiB CUDA weight cap on an RTX 3080. Each process did one warm-up and one profiled run with `--monitor`. Both generated the same completion text after trimming outer whitespace. Each run matched its own warm-up for all 257 token IDs.
+
+| Expert selection | GPU weights, MiB | Resident experts | First token, ms | Decode, tokens/s | p95 gap, ms | Last 64 steps on GPU | Sent in last 64 steps, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base Q4_K | 6,143.92 | 1,940 | 385 | 41.03 | 29.8 | 73.7% | 427 |
+| Selected four | 6,142.66 | 1,868 | 418 | 38.87 | 31.5 | 72.7% | 471 |
+
+The GPU percentages count expert assignments. With this cap the mixed run held 72 fewer experts and took 5.3% off the measured decode rate. This is one workload and one measurement per configuration. Keep the original single-file default while testing longer code tasks, a larger held-out corpus and a one-layer control for layer 46.
+
+The [CPU fixtures](../tests/Switchyard.Tests/ExpertMapTests.cs) compare all-base, one-layer and all-donor-expert maps against independently assembled single-file controls with the base output head. They check storage, CUDA placement previews, logits and greedy outputs. The [CUDA test](../tests/Switchyard.Tests/CudaTests.cs) also compares a mixed map under partial residency. These controlled tests use small synthetic GGUFs.
+
 ## Compare equal memory budgets
 
 The [reference Coder model](design.md#worked-example) has 48 layers, 128 experts per layer and three matrices with 2,048 × 768 weights per expert. All 144 routed tensors use Q4_K. Each layer holds 2,359,296 groups of 256 weights. These estimates use the [GGML block layouts](https://github.com/ggml-org/llama.cpp/blob/b13729/ggml/src/ggml-common.h) and exclude shared weights, KV, alignment, workspace and any device copy.
