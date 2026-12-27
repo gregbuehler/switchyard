@@ -2,4 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Switchyard/Switchyard.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Switchyard.Tests/Switchyard.Tests.csproj" />
+  </Folder>
 </Solution>

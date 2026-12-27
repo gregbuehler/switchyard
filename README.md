@@ -1,9 +1,9 @@
 # Switchyard
 
-Switchyard is a C# inference engine for local models. The goal is to serve an OpenAI-compatible chat API on a range of machines, including systems where the model exceeds GPU memory. The current .NET 10 CLI runs a small GGUF model on CPU.
+Switchyard is a C# inference engine for local models. Run a small GGUF on CPU, keep it loaded for interactive prompts, or serve completions over HTTP. The longer-term goal is to serve MoE models larger than GPU memory.
 
 - [Runtime design](docs/design.md) covers the headless service, model support, and how context length affects expert placement.
-- [CLI design](docs/cli.md) describes standalone and remote inference, model selection, and the proposed `switchyard top` monitor.
+- [CLI design](docs/cli.md) describes standalone and remote inference, model selection, and `switchyard top`.
 - [Optional inference controls](docs/inference-options.md) explains which experiments change model behavior and how to verify cheaper drafts with the full model.
 - [HTTP API proposal](docs/http-api.md) defines model discovery, chat, streaming, and model-dependent function calling.
 - [Implementation plan](docs/plan.md) covers service compatibility, CPU and GPU execution, and performance evaluation.
@@ -27,6 +27,68 @@ The CLI should print this continuation.
 , there was a little girl named Lily. She loved to play outside in the sunshine. One day,
 ```
 
-The [TinyStories fixture](https://huggingface.co/ggml-org/tiny-llamas/blob/main/stories15M-q8_0.gguf) is about 27 MB and lives under the ignored `models/` directory. After the download, generation runs offline. The CLI prints the completion only and uses greedy decoding. The optional final argument sets the maximum number of generated tokens and defaults to 24.
+The [TinyStories fixture](https://huggingface.co/ggml-org/tiny-llamas/blob/main/stories15M-q8_0.gguf) is about 27 MB. After the download, generation runs offline. TinyStories completes text with a 128-token context. Each prompt starts fresh. The positional command prints only the continuation and defaults to 24 generated tokens.
 
-The runner implements little-endian GGUF v3 loading, the Llama SentencePiece vocabulary, a CPU transformer forward pass with a KV cache, and greedy generation in C# without external packages. It accepts F32 and Q8_0 weights and expands Q8_0 weights to FP32 at load time. This path is intended for the TinyStories smoke fixture. MoE routing and CUDA execution are future milestones.
+## Run locally
+
+The smoke run builds the CLI. For the following examples define a shortcut in each terminal from the repository root.
+
+```sh
+switchyard() { dotnet src/Switchyard/bin/Release/net10.0/Switchyard.dll "$@"; }
+
+switchyard list
+switchyard inspect stories15M-q8_0
+switchyard run stories15M-q8_0 "The little dog" --max-tokens 12 --stats
+printf 'Once upon a time' | switchyard run stories15M-q8_0
+switchyard run
+```
+
+`run` accepts a file path or a name from `./models`. Without a name it selects the only available model or presents a picker. With a terminal and no prompt, type a line to generate. Try `/info`, `/stats`, `/help`, or `/exit`. Ctrl+C interrupts generation and keeps the weights loaded. Progress and stats go to stderr.
+
+## Serve and observe
+
+```sh
+switchyard serve stories15M-q8_0 --model-id stories15m --monitor
+```
+
+This starts one model on `127.0.0.1:8080`. Choose another port with `--port`. Monitoring is optional. The current host binds to loopback and has no authentication. In a second terminal, try a request.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/models
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"stories15m","messages":[{"role":"user","content":"Once upon a time"}],"temperature":0,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Set `stream` to false and omit `stream_options` for a single JSON response. This is a [limited Chat Completions endpoint](docs/http-api.md) for one user message, greedy decoding and text stops. Concurrent generation requests return `429`. Multi-turn chat, tool use, sampling, MoE, and GPU execution are future work.
+
+The CLI accepts service root URLs or names saved in `~/.switchyard/remotes.json`. A remote client needs no weights. The monitor reports CPU, resident RAM, phase, token counts, first-token latency, and decode rate. Press Ctrl+C to leave it.
+
+```sh
+switchyard remote add my-server http://127.0.0.1:8080
+switchyard run stories15m "Once upon a time" --remote my-server
+switchyard status --remote my-server --json
+switchyard top --remote my-server
+```
+
+## Try a layer experiment
+
+```sh
+switchyard plan stories15M-q8_0 --skip-layers 2
+switchyard bench stories15M-q8_0
+switchyard bench stories15M-q8_0 --skip-layers 2
+switchyard bench stories15M-q8_0 --loop-layers 2-3 --iterations 2
+```
+
+`plan` reads metadata and estimates the FP32 weight and KV arrays. `bench` runs one warm-up and five timed completions. Supply a prompt after the model name or use the default `Once upon a time`. Layers are zero-based, ranges are inclusive, and iterations count total damped passes. **Both experiments can change the text.** They are available only in `plan` and `bench`.
+
+## Test
+
+```sh
+dotnet test -c Release
+python3 tests/smoke.py
+```
+
+The .NET tests use a tiny generated GGUF and add regression cases when the downloaded TinyStories file is present. The Python 3.9+ smoke test uses the standard library, the Release build, and the pinned fixture. It starts its own server on an ephemeral port and checks streaming, busy responses, cancellation, and recovery.
+
+The .NET 10 runner uses the ASP.NET Core shared framework and C# CPU kernels. It supports a subset of little-endian GGUF v3 dense Llama models with SentencePiece, F32 and Q8_0 tensors. Q8_0 expands to FP32 on load. Start with the small fixture above.

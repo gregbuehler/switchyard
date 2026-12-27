@@ -17,6 +17,7 @@ internal sealed class LlamaTokenizer
     private readonly bool addBos;
     private readonly bool addSpacePrefix;
     private readonly int bos;
+    private readonly int longestPiece;
 
     public LlamaTokenizer(Gguf model)
     {
@@ -37,7 +38,10 @@ internal sealed class LlamaTokenizer
         for (var i = 0; i < Count; i++)
         {
             if (types[i] == NormalToken)
+            {
                 ids.TryAdd(pieces[i], i);
+                longestPiece = Math.Max(longestPiece, pieces[i].Length);
+            }
             else if (types[i] == ByteToken)
                 byteIds.Add(ParseByte(pieces[i]), i);
         }
@@ -49,7 +53,7 @@ internal sealed class LlamaTokenizer
     public int Count => pieces.Length;
     public int Eos { get; }
 
-    public List<int> Encode(string text)
+    public List<int> Encode(string text, CancellationToken cancellation = default)
     {
         var result = new List<int>();
         if (addBos)
@@ -64,6 +68,7 @@ internal sealed class LlamaTokenizer
 
         while (true)
         {
+            cancellation.ThrowIfCancellationRequested();
             var best = -1;
             var bestScore = float.NegativeInfinity;
             string? merged = null;
@@ -96,18 +101,29 @@ internal sealed class LlamaTokenizer
         return result;
     }
 
-    public string Decode(IEnumerable<int> tokens)
-    {
-        using var bytes = new MemoryStream();
-        foreach (var token in tokens)
-        {
-            if (types[token] == ByteToken)
-                bytes.WriteByte(ParseByte(pieces[token]));
-            else if (types[token] == NormalToken)
-                bytes.Write(Encoding.UTF8.GetBytes(pieces[token].Replace(Space, ' ')));
-        }
+    // Bound work before the pair-merging loop even for very large HTTP inputs.
+    public bool CanFit(string text, int context) =>
+        text.Length <= (long)context * Math.Max(1, longestPiece);
 
-        return Encoding.UTF8.GetString(bytes.GetBuffer().AsSpan(0, checked((int)bytes.Length)));
+    public sealed class TextDecoder(LlamaTokenizer tokenizer)
+    {
+        private readonly Decoder utf8 = Encoding.UTF8.GetDecoder();
+
+        public string Append(int token, bool final)
+        {
+            // A single rune may span several fallback tokens.
+            Span<char> chars = stackalloc char[2];
+            var piece = tokenizer.pieces[token];
+            if (tokenizer.types[token] == ByteToken)
+            {
+                var length = utf8.GetChars([ParseByte(piece)], chars, final);
+                return new string(chars[..length]);
+            }
+
+            var pending = utf8.GetChars([], chars, flush: true);
+            var text = token != tokenizer.Eos && tokenizer.types[token] == NormalToken ? piece.Replace(Space, ' ') : "";
+            return pending == 0 ? text : new string(chars[..pending]) + text;
+        }
     }
 
     private static byte ParseByte(string piece)

@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace Switchyard;
 
-internal sealed class LlamaModel
+internal sealed partial class LlamaModel
 {
     private sealed record Layer(
         float[] AttentionNorm, float[] Query, float[] Key, float[] Value, float[] AttentionOutput,
@@ -20,12 +20,24 @@ internal sealed class LlamaModel
     private readonly float[] outputNorm;
     private readonly float[] output;
     private readonly Layer[] layers;
+    private readonly LayerPlan.Loop? loop;
 
-    public LlamaModel(Gguf file)
+    public static LayerPlan Plan(Gguf file, string? skip = null, string? loop = null, int? iterations = null)
     {
         if (file.Get<string>("general.architecture") != "llama" || file.Get("llama.expert_count", 0u) != 0)
             throw new NotSupportedException("This runner supports dense Llama models.");
+        if (file.TensorTypes.Any(t => t is not (0 or 8)))
+            throw new NotSupportedException("This runner supports F32 and Q8_0 tensors.");
+        var depth = Dimension(file, "llama.block_count");
+        if (depth > file.TensorCount)
+            throw new InvalidDataException("Layer count exceeds the GGUF tensor count.");
+        return LayerPlan.Create(depth, skip, loop, iterations);
+    }
 
+    public LlamaModel(Gguf file, LayerPlan? plan = null)
+    {
+        plan ??= Plan(file);
+        loop = plan.Repeat;
         Tokenizer = new LlamaTokenizer(file);
         ContextLength = Dimension(file, "llama.context_length");
         width = Dimension(file, "llama.embedding_length");
@@ -52,10 +64,10 @@ internal sealed class LlamaModel
             ? file.ReadTensor("output.weight", width, Tokenizer.Count)
             : embeddings;
 
-        layers = new Layer[Dimension(file, "llama.block_count")];
+        layers = new Layer[plan.Layers.Length];
         for (var i = 0; i < layers.Length; i++)
         {
-            var prefix = $"blk.{i}.";
+            var prefix = $"blk.{plan.Layers[i]}.";
             layers[i] = new Layer(
                 file.ReadTensor(prefix + "attn_norm.weight", width),
                 file.ReadTensor(prefix + "attn_q.weight", width, width),
@@ -72,50 +84,42 @@ internal sealed class LlamaModel
     public LlamaTokenizer Tokenizer { get; }
     public int ContextLength { get; }
 
-    public List<int> Generate(IReadOnlyList<int> prompt, int count)
-    {
-        if (prompt.Count == 0 || count <= 0 || (long)prompt.Count + count - 1 > ContextLength)
-            throw new ArgumentException($"Prompt and generation exceed the supported {ContextLength}-token context or are empty.");
-
-        var state = new State(this, prompt.Count + count - 1);
-        for (var i = 0; i < prompt.Count - 1; i++)
-            Forward(state, prompt[i], i);
-
-        var generated = new List<int>();
-        var token = prompt[^1];
-        for (var i = 0; i < count; i++)
-        {
-            Forward(state, token, prompt.Count - 1 + i);
-            Multiply(state.X, output, state.Logits);
-            token = 0;
-            for (var candidate = 1; candidate < state.Logits.Length; candidate++)
-            {
-                if (state.Logits[candidate] > state.Logits[token])
-                    token = candidate;
-            }
-
-            if (token == Tokenizer.Eos)
-                break;
-            generated.Add(token);
-        }
-        return generated;
-    }
-
-    private void Forward(State state, int token, int position)
+    private void Forward(State state, int token, int position, CancellationToken cancellation)
     {
         embeddings.AsSpan(token * width, width).CopyTo(state.X);
-        for (var i = 0; i < layers.Length; i++)
+        if (loop == null)
+            RunLayers(state, position, 0, layers.Length, cancellation);
+        else
         {
+            RunLayers(state, position, 0, loop.First, cancellation);
+            for (var pass = 0; pass < loop.Passes; pass++)
+            {
+                state.X.AsSpan().CopyTo(state.LoopInput);
+                RunLayers(state, position, loop.First, loop.Last + 1, cancellation, replay: pass > 0);
+                for (var j = 0; j < width; j++)
+                    state.X[j] = state.LoopInput[j] + (state.X[j] - state.LoopInput[j]) / loop.Passes;
+            }
+            RunLayers(state, position, loop.Last + 1, layers.Length, cancellation);
+        }
+        Normalize(state.X, outputNorm, state.X);
+    }
+
+    private void RunLayers(State state, int position, int start, int end, CancellationToken cancellation, bool replay = false)
+    {
+        for (var i = start; i < end; i++)
+        {
+            cancellation.ThrowIfCancellationRequested();
             var layer = layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
-            var key = state.Keys[i].AsSpan(position * kvWidth, kvWidth);
-            var value = state.Values[i].AsSpan(position * kvWidth, kvWidth);
+            // Only the first pass writes history. Replays use a single scratch pair.
+            var key = replay ? state.ReplayKV.AsSpan(0, kvWidth) : state.Keys[i].AsSpan(position * kvWidth, kvWidth);
+            var value = replay ? state.ReplayKV.AsSpan(kvWidth) : state.Values[i].AsSpan(position * kvWidth, kvWidth);
             Multiply(state.Normalized, layer.Query, state.Query);
             Multiply(state.Normalized, layer.Key, key);
             Multiply(state.Normalized, layer.Value, value);
             Rotate(state.Query, position);
             Rotate(key, position);
-            Attend(state, i, position);
+            Attend(state, i, position, key, value);
             Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             AddResidual(state.X, state.Projected);
 
@@ -130,11 +134,12 @@ internal sealed class LlamaModel
             Multiply(state.Gate, layer.Down, state.Projected);
             AddResidual(state.X, state.Projected);
         }
-        Normalize(state.X, outputNorm, state.X);
     }
 
-    private void Attend(State state, int layer, int position)
+    private void Attend(State state, int layer, int position, ReadOnlySpan<float> currentKey, ReadOnlySpan<float> currentValue)
     {
+        ReadOnlySpan<float> keys = state.Keys[layer].AsSpan(0, position * kvWidth);
+        ReadOnlySpan<float> values = state.Values[layer].AsSpan(0, position * kvWidth);
         var scores = state.Scores.AsSpan(0, position + 1);
         var scale = 1 / MathF.Sqrt(headWidth);
         for (var head = 0; head < heads; head++)
@@ -143,11 +148,12 @@ internal sealed class LlamaModel
             var kvOffset = head / (heads / kvHeads) * headWidth;
             var query = state.Query.AsSpan(offset, headWidth);
             var result = state.Attention.AsSpan(offset, headWidth);
-            var max = float.NegativeInfinity;
+            scores[position] = Dot(query, currentKey.Slice(kvOffset, headWidth)) * scale;
+            var max = scores[position];
 
-            for (var t = 0; t <= position; t++)
+            for (var t = 0; t < position; t++)
             {
-                var key = state.Keys[layer].AsSpan(t * kvWidth + kvOffset, headWidth);
+                var key = keys.Slice(t * kvWidth + kvOffset, headWidth);
                 scores[t] = Dot(query, key) * scale;
                 max = MathF.Max(max, scores[t]);
             }
@@ -162,7 +168,8 @@ internal sealed class LlamaModel
             result.Clear();
             for (var t = 0; t <= position; t++)
             {
-                var value = state.Values[layer].AsSpan(t * kvWidth + kvOffset, headWidth);
+                var value = t == position ? currentValue.Slice(kvOffset, headWidth)
+                    : values.Slice(t * kvWidth + kvOffset, headWidth);
                 var probability = scores[t] / total;
                 for (var j = 0; j < headWidth; j++)
                     result[j] += probability * value[j];
@@ -234,6 +241,8 @@ internal sealed class LlamaModel
         public float[] Up { get; } = new float[model.hiddenWidth];
         public float[] Scores { get; } = new float[positions];
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
+        public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
+        public float[] ReplayKV { get; } = model.loop == null ? [] : new float[checked(2 * model.kvWidth)];
         public float[][] Keys { get; } = CreateCache(model, positions);
         public float[][] Values { get; } = CreateCache(model, positions);
 

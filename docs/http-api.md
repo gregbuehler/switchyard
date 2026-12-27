@@ -1,6 +1,6 @@
 # HTTP API proposal
 
-**Status** — Design for the first service release. The current [CLI](../README.md#cpu-smoke-run) runs local inference. HTTP implementation and model-backed compatibility tests are pending.
+**Status** — The [TinyStories host](../README.md#serve-and-observe) implements discovery and one user message as a string or text parts. It supports greedy decoding (temperature omitted or zero), both token-limit names, stops, JSON, SSE and usage. The default output limit is 24 tokens or the remaining context, whichever is smaller. Active tool requests return `400 unsupported_tools`. Multi-turn templates, sampling and the function exchange below are release goals.
 
 An application should be able to point an OpenAI client at a Switchyard base URL ending in `/v1`, discover a served model, and chat using JSON or streaming. A model with a verified function-calling adapter can also request tools. The client owns conversation history and tool execution. Each request stands alone, including a follow-up after a tool call.
 
@@ -13,7 +13,7 @@ An application should be able to point an OpenAI client at a Switchyard base URL
 
 The model ID names a configured model. The host owns paths, device selection, memory budgets, and placement. The same request works on any backend that supports the selected model. The initial host can expose one model and run one generation at a time. Deployment, network access, and authentication are separate decisions. [Models reference](https://developers.openai.com/api/reference/resources/models/methods/list/) · [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)
 
-The proposed [service monitor](cli.md#watch-a-service) uses a separate, optional Switchyard endpoint outside `/v1`. Remote chat works with monitoring disabled.
+The [service monitor](cli.md#watch-a-service) uses a separate, optional `GET /switchyard/v1/status` endpoint enabled by `--monitor`. Inference works with monitoring disabled.
 
 The host owns [inference controls](inference-options.md). Give an altered target its own model ID and verify each advertised capability again. Verified drafting is transparent to the caller. Reject engine-specific controls in chat requests. Only committed tokens count toward generated usage or enter text decoding, stop matching, and tool-call parsing. A rejected proposal can never trigger a client tool.
 
@@ -108,3 +108,5 @@ Run the same tests with each applicable execution backend. Use raw HTTP to verif
 | Pi | Configure `openai-completions` with the served ID and limits. Check plain chat with `--no-tools` and a read-only file lookup with `--tools read` on a tool-capable model. [Pi configuration](https://docs.earendil.com/pi/latest/models-configuration) |
 
 The OpenAI JavaScript SDK 7.82.1 and Pi 1.12.0 were checked against a temporary fixture server. The SDK parsed discovery, JSON, SSE usage, and a function exchange. It surfaced `404 model_not_found`, `400 unsupported_tools`, and both JSON and streaming `invalid_tool_call` errors. Pi sent text parts, `store: false` and a request for streamed usage, then completed a streamed read call and returned its result by ID. Repeat these checks against Switchyard before claiming support.
+
+The same SDK passed discovery, one-message JSON and streaming completions, matching usage, and the unsupported-tools error against the actual TinyStories service. Pi and real model function calling remain pending.

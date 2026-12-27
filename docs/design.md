@@ -2,7 +2,7 @@
 
 Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI](../README.md#cpu-smoke-run) generates text with a small, dense Llama model on CPU. The service, Qwen support, and hybrid execution below are proposed. The [implementation plan](plan.md) gives the order of work and the evidence required at each step.
+**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from a small dense Llama model on CPU. The host accepts one active generation. Qwen chat, tool calling, and CPU/GPU execution remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
 
 ## Scope and constraints
 
@@ -14,7 +14,7 @@ Switchyard is a C# inference engine for laptops, desktops, and servers. An appli
 
 ## From a request to a token
 
-The standalone CLI and HTTP host share one generation loop. Model weights persist across requests. Each request gets its own mutable state so a cancelled turn cannot affect the next one.
+The standalone CLI and HTTP host share the [generation session](../src/Switchyard/GenerationSession.cs). Model weights persist across requests. Each request gets its own mutable state so a cancelled turn cannot affect the next one.
 
 | Lifetime | Owner | Responsibilities |
 | --- | --- | --- |
@@ -22,6 +22,8 @@ The standalone CLI and HTTP host share one generation loop. Model weights persis
 | Model | Execution plan | Resolve target and optional draft operations, assign weights and operations to devices, reserve memory for the configured context, and own device buffers and transfer resources. |
 | Request | Generation session | Own token position, target and optional draft key/value (KV) caches, scratch space, sampling state, incremental text decoder, and cancellation. |
 | Invocation | CLI or HTTP adapter | Translate input, consume incremental output, and format the final stop reason and usage. |
+
+**CPU buffer ownership.** Arrays hold model weights and session state across calls and asynchronous writes. Synchronous kernels borrow `ReadOnlySpan<float>` inputs and `Span<float>` destinations over that storage. The [loader](../src/Switchyard/Gguf.cs) reads batches of Q8_0 blocks into a bounded stack buffer. A repeated block uses scratch spans for the current token's temporary keys and values and reads prior positions from the committed cache.
 
 **Load once.** Read the tensor directory before allocating weights. Validate block sizes, offsets, bounds, and required tensors with checked 64-bit arithmetic. Resolve the architecture and a feasible device plan before loading. Keep large weights packed in mapped or bounded storage. A backend can unpack tiles into reusable scratch. Use the existing expanded FP32 path as a small-model reference.
 

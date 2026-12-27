@@ -1,0 +1,171 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace Switchyard;
+
+internal static class Service
+{
+    public static async Task Run(LlamaModel model, string id, int port, bool monitor)
+    {
+        // Exercise the loaded weights before publishing the endpoint.
+        var warmup = model.CreateSession("a", 1);
+        warmup.Prefill(default);
+        warmup.Decode(default);
+
+        await using var app = Create(model, id, port, monitor);
+        await app.StartAsync();
+        Console.Error.WriteLine($"Serving {id} at {app.Urls.Single()}");
+        await app.WaitForShutdownAsync();
+    }
+
+    public static WebApplication Create(LlamaModel model, string id, int port, bool monitor)
+    {
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = AppContext.BaseDirectory
+        });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(server =>
+        {
+            server.Listen(IPAddress.Loopback, port);
+            server.Limits.MaxRequestBodySize = 64 * 1024;
+        });
+        var activity = new ActivitySnapshot(id, model.ContextLength);
+        if (monitor)
+            builder.Services.AddHostedService(_ => activity);
+        var app = builder.Build();
+        if (monitor)
+            app.MapGet("/switchyard/v1/status", () => activity.Read());
+
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        app.MapGet("/v1/models", () => new
+        {
+            @object = "list",
+            data = new[] { new { id, @object = "model", created, owned_by = "switchyard" } }
+        });
+        app.MapPost("/v1/chat/completions", async (HttpContext http) =>
+        {
+            var cancellation = http.RequestAborted;
+            try
+            {
+                if (!http.Request.HasJsonContentType())
+                    throw new RequestError("Use application/json.");
+                var request = await ChatRequest.Read(http.Request.Body, cancellation);
+                if (!activity.TryBegin())
+                    throw new RequestError("Generation slot is busy.", "server_busy", status: 429);
+                try
+                {
+                    var session = request.Prepare(id, model, cancellation);
+                    await Complete(http.Response, id, session, request, activity, cancellation);
+                }
+                finally
+                {
+                    activity.End();
+                }
+            }
+            catch (Exception) when (cancellation.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                var failure = ex switch
+                {
+                    RequestError e => e,
+                    JsonException e => new RequestError("Invalid JSON or unsupported field.", param: e.Path),
+                    BadHttpRequestException e => new RequestError("Invalid request body.", status: e.StatusCode),
+                    _ => new RequestError("Generation failed.", "server_error", status: 500)
+                };
+                if (failure.Status == 500)
+                    Console.Error.WriteLine($"Generation failed ({ex.GetType().Name}).");
+                var error = new
+                {
+                    error = new
+                    {
+                        message = failure.Message,
+                        code = failure.Code,
+                        param = failure.Param,
+                        type = failure.Status == 500 ? "server_error" : "invalid_request_error"
+                    }
+                };
+                if (!http.Response.HasStarted)
+                {
+                    http.Response.StatusCode = failure.Status;
+                    await http.Response.WriteAsJsonAsync(error, cancellation);
+                }
+                else
+                {
+                    await SendEvent(http.Response, error, cancellation);
+                }
+            }
+        });
+        return app;
+    }
+
+    private static async Task Complete(HttpResponse response, string model, LlamaModel.Session session,
+        ChatRequest request, ActivitySnapshot activity, CancellationToken cancellation)
+    {
+        var id = $"chatcmpl-{Guid.NewGuid():N}";
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var stream = request.Stream == true;
+        var includeUsage = request.StreamOptions?.IncludeUsage == true;
+        var content = stream ? null : new StringBuilder();
+
+        Task Chunk(object delta, string? reason = null)
+        {
+            var choices = new[] { new { index = 0, delta, finish_reason = reason, logprobs = (object?)null } };
+            object body = includeUsage
+                ? new { id, created, model, @object = "chat.completion.chunk", choices, usage = (object?)null }
+                : new { id, created, model, @object = "chat.completion.chunk", choices };
+            return SendEvent(response, body, cancellation);
+        }
+
+        if (stream)
+        {
+            response.ContentType = "text/event-stream";
+            response.Headers.CacheControl = "no-cache";
+            await Chunk(new { role = "assistant" });
+        }
+
+        activity.Prefill(session.PromptTokens);
+        session.Prefill(cancellation);
+        while (session.FinishReason == null)
+        {
+            var (_, text) = session.Decode(cancellation);
+            activity.Decoded(session.CompletionTokens);
+            if (!stream)
+                content!.Append(text);
+            else if (text.Length != 0)
+                await Chunk(new { content = text });
+        }
+
+        var usage = new
+        {
+            prompt_tokens = session.PromptTokens,
+            completion_tokens = session.CompletionTokens,
+            total_tokens = session.PromptTokens + session.CompletionTokens
+        };
+        if (!stream)
+        {
+            var message = new { role = "assistant", content = content!.ToString() };
+            var choices = new[] { new { index = 0, message, finish_reason = session.FinishReason, logprobs = (object?)null } };
+            await response.WriteAsJsonAsync(new { id, created, model, @object = "chat.completion", choices, usage }, cancellation);
+            return;
+        }
+
+        await Chunk(new { }, session.FinishReason);
+        if (includeUsage)
+            await SendEvent(response, new { id, created, model, @object = "chat.completion.chunk", choices = Array.Empty<object>(), usage }, cancellation);
+        await response.WriteAsync("data: [DONE]\n\n", cancellation);
+    }
+
+    private static async Task SendEvent(HttpResponse response, object value, CancellationToken cancellation)
+    {
+        await response.WriteAsync($"data: {JsonSerializer.Serialize(value)}\n\n", cancellation);
+        await response.Body.FlushAsync(cancellation);
+    }
+}

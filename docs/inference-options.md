@@ -1,6 +1,6 @@
 # Optional inference controls
 
-**Design proposal.** With no options, Switchyard follows the GGUF architecture, uses every layer and the model's native routing, and decodes one token at a time. All examples below describe future experiments. The [current CLI](../README.md#cpu-smoke-run) has no such controls.
+**Status.** With no options, Switchyard visits every layer and decodes one token at a time. [CPU benchmarks](../README.md#try-a-layer-experiment) support `--skip-layers`, `--loop-layers` and `--iterations` on dense Llama. Expert routing, layer collapse, and speculative decoding remain proposals.
 
 The **target** is the model whose answers the caller wants. A **draft** is a cheaper way to guess upcoming tokens. The target checks those guesses before they can affect output. Placement decides where each operation runs. Keep these three decisions independent.
 

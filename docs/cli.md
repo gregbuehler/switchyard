@@ -1,6 +1,6 @@
 # Switchyard CLI design
 
-**Decision** — Support standalone execution and explicit connections to a service. Standalone is the default. The commands below are proposed. The [current CLI](../README.md#cpu-smoke-run) takes a GGUF path, a prompt, and an optional token limit.
+**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, and CPU `plan` and `bench`. See the [runnable examples](../README.md#run-locally). The initial model completes each prompt independently. Chat history, downloads, tuning, and GPU features below are planned.
 
 ## Choose where inference runs
 
@@ -26,6 +26,8 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 
 ## Inference controls
 
+Today `plan` and `bench` accept layer skipping and damped repetition on dense Llama. The expert-count and speculative flags below are proposals.
+
 Use `plan` to preview an experiment, then compare it against an unmodified `bench` run. These examples assume a model that normally selects eight experts.
 
 ```sh
@@ -43,6 +45,8 @@ Print the effective target and draft separately. Mark any altered target as **ex
 When serving an altered target, require a distinct model ID such as `switchyard serve coder --experts 6 --model-id coder-k6`. A remote client selects it with `switchyard run coder-k6 --remote my-server`. Reject local execution flags on remote requests. Verified drafting retains the target's ID.
 
 ## Watch a service
+
+The current CPU view needs `serve --monitor`. It refreshes once a second and exits on Ctrl+C. The GPU metrics, interactive settings view, stale-data warnings, and reconnection behavior below are planned.
 
 `switchyard top` observes a local service. `switchyard top --remote my-server` shows the same view from another machine. Neither command starts a server or loads a model. Use `switchyard status --remote my-server --json` for a single machine-readable snapshot.
 

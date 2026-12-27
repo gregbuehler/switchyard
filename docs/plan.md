@@ -1,6 +1,6 @@
 # Switchyard implementation plan
 
-The first release delivers the [HTTP contract](http-api.md) on CPU, including function calling for capable models. Stages 1 and 2 establish that contract. Stages 3–5 extend the [runtime](design.md) to sparse models and accelerated execution. Each stage is proposed.
+The first release targets the [HTTP contract](http-api.md) on CPU, including function calling for capable models. Stage 1 is implemented. Stage 2 completes that contract. Stages 3–5 extend the [runtime](design.md) to sparse models and accelerated execution.
 
 **Verified starting point.** On Apple Silicon, the Release CLI at `c387edf` matched llama.cpp `a730967` on 24-token greedy TinyStories continuations for `Once upon a time`, `One day, Lily`, and `The little dog`. This check compares text. The numerical checks below will cover intermediate values as well.
 
@@ -9,14 +9,14 @@ The first release delivers the [HTTP contract](http-api.md) on CPU, including fu
 Develop the [CLI](cli.md) alongside the runtime. Keep the HTTP release checks independent of the terminal UI.
 
 - **Stage 1.** Add local `list`, `inspect`, and `run` around the shared generation session. Once `serve` is available, test `run --remote` with the same prompt. Collect phase, token, CPU, and memory counters on the host.
-- **Stage 2.** Add interactive chat history and a read-only service snapshot. Build `status --json` and `top --remote my-server` from the same snapshot. Run the [CLI acceptance checks](cli.md#acceptance-checks), including monitoring while the generation slot is occupied.
+- **Stage 2.** Add interactive chat history. The read-only CPU snapshot, `status --json` and `top --remote my-server` landed alongside stage 1. Extend the [CLI acceptance checks](cli.md#acceptance-checks) to chat history, reconnection and service restarts.
 - **Stages 3–5.** Extend snapshots with observed expert selections, device budgets, residency, and transfer counters as each backend exposes them. Compare the effective settings with the planner's estimates.
 
 ## 1. Stream TinyStories through the service
 
-**First change.** Capture the current [smoke run](../README.md#cpu-smoke-run) as a regression check. Extract a request-scoped session from `LlamaModel.Generate` with prompt ingestion, a single decode step, and cancellation. Keep the CLI syntax and completion text. Expose generated token IDs to tests and decode text incrementally.
+**Implemented.** The [session](../src/Switchyard/GenerationSession.cs) supports prompt ingestion, a single decode step, token IDs, incremental text, and cancellation. [Regression tests](../tests/Switchyard.Tests/SmokeTests.cs) capture three greedy continuations from the original runner.
 
-**Second change.** Add a `serve` mode using ASP.NET Core. Load one model at startup, give it a stable ID, and route JSON and streaming requests through the same session path. A script should start the host, wait for the model ID in `GET /v1/models`, then send the following body to `POST /v1/chat/completions` with `stream` both false and true. The fixture passes through one user message as a raw prompt.
+The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup and routes JSON and streaming requests through the same session path. The [smoke test](../tests/smoke.py) starts the host, checks the model ID in `GET /v1/models`, and exercises `POST /v1/chat/completions`. The fixture passes through one user message as a raw prompt.
 
 ```json
 {

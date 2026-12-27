@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Switchyard;
@@ -40,12 +42,17 @@ internal sealed class Gguf : IDisposable
 
     public bool HasTensor(string name) => tensors.ContainsKey(name);
 
-    public float[] ReadTensor(string name, params int[] shape)
+    public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
+    public int TensorCount => tensors.Count;
+
+    public float[] ReadTensor(string name, params ReadOnlySpan<int> shape)
     {
         if (!tensors.TryGetValue(name, out var tensor) || !tensor.Shape.AsSpan().SequenceEqual(shape))
             throw new InvalidDataException($"Missing or incorrectly shaped tensor: {name}.");
 
-        var count = shape.Aggregate(1, (product, size) => checked(product * size));
+        var count = 1;
+        foreach (var size in shape)
+            count = checked(count * size);
         var bytes = tensor.Type switch
         {
             0 => count * 4L, // F32
@@ -61,20 +68,36 @@ internal sealed class Gguf : IDisposable
         var result = new float[count];
         if (tensor.Type == 0)
         {
-            for (var i = 0; i < count; i++)
-                result[i] = reader.ReadSingle();
+            if (BitConverter.IsLittleEndian && bytes <= int.MaxValue)
+                reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(result.AsSpan()));
+            else
+                for (var i = 0; i < count; i++)
+                    result[i] = reader.ReadSingle();
             return result;
         }
 
-        // Each Q8_0 block holds one FP16 scale followed by 32 signed bytes.
-        for (var i = 0; i < count; i += 32)
-        {
-            var scale = (float)reader.ReadHalf();
-            for (var j = 0; j < 32; j++)
-                result[i + j] = scale * reader.ReadSByte();
-        }
-
+        ReadQ8(reader.BaseStream, result);
         return result;
+    }
+
+    private static void ReadQ8(Stream source, Span<float> destination)
+    {
+        // Read whole blocks together. Each holds one FP16 scale and 32 signed bytes.
+        const int blockBytes = 34;
+        Span<byte> buffer = stackalloc byte[64 * blockBytes];
+        while (!destination.IsEmpty)
+        {
+            var blocks = Math.Min(64, destination.Length / 32);
+            source.ReadExactly(buffer[..(blocks * blockBytes)]);
+            for (var b = 0; b < blocks; b++)
+            {
+                var block = buffer.Slice(b * blockBytes, blockBytes);
+                var scale = (float)BinaryPrimitives.ReadHalfLittleEndian(block);
+                for (var j = 0; j < 32; j++)
+                    destination[j] = scale * unchecked((sbyte)block[j + 2]);
+                destination = destination[32..];
+            }
+        }
     }
 
     private void ReadHeader()

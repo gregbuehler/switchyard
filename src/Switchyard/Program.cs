@@ -1,33 +1,168 @@
+using System.Diagnostics;
 using Switchyard;
-
-const string usage = "Usage: Switchyard <model.gguf> <prompt> [max-new-tokens (default 24)]";
-
-if (args is ["--help"] or ["-h"])
-{
-    Console.WriteLine(usage);
-    return 0;
-}
-
-var count = 24;
-if (args.Length is < 2 or > 3 ||
-    (args.Length == 3 && (!int.TryParse(args[2], out count) || count <= 0)))
-{
-    Console.Error.WriteLine(usage);
-    return 2;
-}
 
 try
 {
-    using var file = new Gguf(args[0]);
-    var model = new LlamaModel(file);
-    var prompt = model.Tokenizer.Encode(args[1]);
-    var generated = model.Generate(prompt, count);
-    Console.WriteLine(model.Tokenizer.Decode(generated));
-    return 0;
+    return await MainAsync(args);
 }
-catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-    InvalidDataException or NotSupportedException or ArgumentException or OverflowException or FormatException)
+catch (OperationCanceledException)
+{
+    return 130;
+}
+catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+    or NotSupportedException or ArgumentException or OverflowException or FormatException
+    or HttpRequestException or System.Text.Json.JsonException)
 {
     Console.Error.WriteLine($"Switchyard: {error.Message}");
     return 1;
+}
+
+static async Task<int> MainAsync(string[] args)
+{
+    if (args is [] or ["--help"] or ["-h"] or ["help"])
+    {
+        Console.WriteLine(Options.Help);
+        return 0;
+    }
+
+    var remotes = new Remotes(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".switchyard"));
+    if (args[0] == "remote")
+    {
+        remotes.Configure(args.AsSpan(1));
+        return 0;
+    }
+
+    Options options;
+    try
+    {
+        options = Options.Parse(args);
+    }
+    catch (ArgumentException error)
+    {
+        Console.Error.WriteLine($"Switchyard: {error.Message}\n{Options.Help}");
+        return 2;
+    }
+
+    if (options.Command == "list")
+    {
+        ModelLibrary.List();
+        return 0;
+    }
+    if (options.Command == "inspect")
+    {
+        ModelLibrary.Inspect(ModelLibrary.Resolve(options.Model!));
+        return 0;
+    }
+
+    using var remote = options.Remote == null ? null : new RemoteClient(remotes.Resolve(options.Remote));
+    if (options.Command is "status" or "top")
+    {
+        await remote!.Monitor(options.Command == "top", options.Json);
+        return 0;
+    }
+
+    var name = options.Model ?? ModelLibrary.Choose(remote == null
+        ? ModelLibrary.Names()
+        : await remote.Models());
+    LlamaModel? model = null;
+    if (remote == null)
+    {
+        var path = ModelLibrary.Resolve(name);
+        if (options.Command is "plan" or "bench")
+        {
+            Benchmark.Run(path, options);
+            return 0;
+        }
+        name = options.ModelId ?? Path.GetFileNameWithoutExtension(path);
+        var showLoad = options.Command == "serve" || options.Stats ||
+            (options.Prompt == null && !Console.IsInputRedirected);
+        if (showLoad)
+            Console.Error.WriteLine($"Loading {name} on CPU...");
+        var timer = Stopwatch.StartNew();
+        using var file = new Gguf(path);
+        model = new LlamaModel(file);
+        if (showLoad)
+            Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
+    }
+
+    if (options.Command == "serve")
+    {
+        await Service.Run(model!, name, options.Port, options.Monitor);
+        return 0;
+    }
+
+    var interactive = options.Prompt == null && !Console.IsInputRedirected;
+    var stats = options.Stats;
+    if (interactive)
+        Console.Error.WriteLine($"{name} · Each prompt starts a new completion. Type /help for commands.");
+    do
+    {
+        string? prompt;
+        if (interactive)
+        {
+            Console.Error.Write("> ");
+            prompt = Console.ReadLine();
+            switch (prompt)
+            {
+                case null or "/exit": return 0;
+                case "": continue;
+                case "/help":
+                    Console.Error.WriteLine("/info   /stats   /exit   Ctrl+C cancels the current completion.");
+                    continue;
+                case "/stats":
+                    stats = !stats;
+                    Console.Error.WriteLine(stats ? "Stats on" : "Stats off");
+                    continue;
+                case "/info":
+                    Console.Error.WriteLine(remote == null ? $"{name} · CPU · {model!.ContextLength} tokens" : $"{name} · {options.Remote}");
+                    continue;
+            }
+        }
+        else
+        {
+            prompt = options.Prompt ?? await Console.In.ReadToEndAsync();
+            if (prompt.Length == 0 && options.Prompt == null)
+                throw new ArgumentException("Supply a prompt or pipe text to run.");
+        }
+
+        using var cancel = new CancellationTokenSource();
+        void Interrupt(object? _, ConsoleCancelEventArgs e)
+        {
+            e.Cancel = true;
+            cancel.Cancel();
+        }
+        Console.CancelKeyPress += Interrupt;
+        try
+        {
+            var timer = Stopwatch.StartNew();
+            int count;
+            if (remote != null)
+                count = await remote.Complete(name, prompt, options.Limit, Console.Out, cancel.Token);
+            else
+            {
+                var session = model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
+                    legacy: options.Command == "legacy");
+                session.Prefill(cancel.Token);
+                while (session.FinishReason == null)
+                    Console.Write(session.Decode(cancel.Token).Text);
+                count = session.CompletionTokens;
+            }
+            Console.WriteLine();
+            if (stats)
+                Console.Error.WriteLine($"{count} tokens · {timer.Elapsed.TotalMilliseconds:F0} ms including prompt");
+        }
+        catch (OperationCanceledException) when (interactive && cancel.IsCancellationRequested)
+        {
+            Console.Error.WriteLine("\nCancelled.");
+        }
+        catch (Exception e) when (interactive && e is ContextLengthException or HttpRequestException)
+        {
+            Console.Error.WriteLine(e.Message);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= Interrupt;
+        }
+    } while (interactive);
+    return 0;
 }

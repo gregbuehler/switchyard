@@ -1,0 +1,96 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Switchyard;
+
+internal sealed class RequestError(string message, string code = "invalid_request", string? param = null, int status = 400)
+    : Exception(message)
+{
+    public string Code => code;
+    public string? Param => param;
+    public int Status => status;
+}
+
+// Deliberately small adapter for the one-message completion fixture.
+internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messages,
+    int? MaxCompletionTokens, int? MaxTokens, double? Temperature, double? TopP, int? N,
+    bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store,
+    JsonElement Stop, JsonElement Tools, JsonElement ToolChoice)
+{
+    public sealed record Message(string? Role, JsonElement Content, JsonElement ToolCalls, string? ToolCallId);
+    public sealed record StreamSettings(bool? IncludeUsage);
+    public sealed record Part(string? Type, string? Text);
+
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        MaxDepth = 32
+    };
+
+    public static async Task<ChatRequest> Read(Stream body, CancellationToken cancellation) =>
+        await JsonSerializer.DeserializeAsync<ChatRequest>(body, Json, cancellation)
+        ?? throw new RequestError("Expected a JSON object.");
+
+    public LlamaModel.Session Prepare(string servedId, LlamaModel model, CancellationToken cancellation)
+    {
+        if (string.IsNullOrWhiteSpace(Model))
+            throw new RequestError("Specify a model ID.", param: "model");
+        if (Model != servedId)
+            throw new RequestError("Unknown model. See GET /v1/models.", "model_not_found", "model", 404);
+        if (MaxCompletionTokens != null && MaxTokens != null)
+            throw new RequestError("Supply only one token limit.", param: "max_tokens");
+        if ((MaxCompletionTokens ?? MaxTokens) is <= 0)
+            throw new RequestError("The token limit must be positive.", param: "max_completion_tokens");
+        if (Temperature is not (null or 0) || TopP is not (null or 1) || N is not (null or 1) || Store == true)
+            throw new RequestError("This model supports one greedy completion with temperature 0, top_p 1, and store false.", "unsupported_option");
+        if (StreamOptions != null && Stream != true)
+            throw new RequestError("stream_options requires stream=true.", param: "stream_options");
+
+        var disabled = ToolChoice.ValueKind == JsonValueKind.String && ToolChoice.GetString() == "none";
+        var emptyTools = Missing(Tools) || (Tools.ValueKind == JsonValueKind.Array && Tools.GetArrayLength() == 0);
+        if ((!disabled && (!emptyTools || !Missing(ToolChoice))) ||
+            Messages?.Any(m => m != null && (m.Role == "tool" || !Missing(m.ToolCalls) || m.ToolCallId != null)) == true)
+            throw new RequestError("This completion model does not support tool calls.", "unsupported_tools", "tools");
+
+        if (Messages is not [{ Role: "user" } message])
+            throw new RequestError("This model accepts exactly one user message.", param: "messages");
+        var text = ReadText(message.Content);
+        var stops = ReadStops();
+        try
+        {
+            return model.CreateSession(text, MaxCompletionTokens ?? MaxTokens, stops, cancellation);
+        }
+        catch (ContextLengthException ex)
+        {
+            throw new RequestError(ex.Message, "context_length_exceeded", "messages");
+        }
+    }
+
+    private static bool Missing(JsonElement value) => value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
+
+    private static string ReadText(JsonElement content)
+    {
+        if (content.ValueKind == JsonValueKind.String)
+            return content.GetString()!;
+        if (content.ValueKind == JsonValueKind.Array && content.GetArrayLength() > 0)
+        {
+            var parts = content.Deserialize<Part?[]>(Json)!;
+            if (parts.All(p => p is { Type: "text", Text: not null }))
+                return string.Concat(parts.Select(p => p!.Text));
+        }
+        throw new RequestError("Expected a string or text parts.", param: "messages");
+    }
+
+    private string[] ReadStops()
+    {
+        if (Missing(Stop))
+            return [];
+        var values = Stop.ValueKind == JsonValueKind.String
+            ? [Stop.GetString()!]
+            : Stop.Deserialize<string[]>(Json)!;
+        if (values.Length is < 1 or > 4 || values.Any(string.IsNullOrEmpty))
+            throw new RequestError("Supply one to four nonempty stop strings.", param: "stop");
+        return values;
+    }
+}

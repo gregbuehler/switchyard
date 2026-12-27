@@ -1,0 +1,104 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+
+namespace Switchyard.Tests;
+
+public sealed class ServiceTests : IAsyncLifetime
+{
+    private const string Endpoint = "v1/chat/completions";
+    private readonly WebApplication app = Service.Create(TestModel.Load(), "fixture", 0, monitor: true);
+    private readonly HttpClient client = new();
+
+    public async Task InitializeAsync()
+    {
+        await app.StartAsync();
+        client.BaseAddress = new Uri(app.Urls.Single());
+    }
+
+    public async Task DisposeAsync()
+    {
+        client.Dispose();
+        await app.StopAsync();
+        await app.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DiscoveryJsonAndRemoteStreamingAgree()
+    {
+        using var remote = new RemoteClient(client.BaseAddress!);
+        Assert.Equal(["fixture"], await remote.Models());
+
+        var response = await client.PostAsJsonAsync(Endpoint, new
+        {
+            model = "fixture",
+            messages = new[] { new { role = "user", content = "C" } },
+            max_tokens = 3,
+            temperature = 0
+        });
+        var result = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("chat.completion", result.GetProperty("object").GetString());
+        var choice = result.GetProperty("choices")[0];
+        Assert.Equal("CCC", choice.GetProperty("message").GetProperty("content").GetString());
+        Assert.Equal("length", choice.GetProperty("finish_reason").GetString());
+        Assert.Equal(5, result.GetProperty("usage").GetProperty("total_tokens").GetInt32());
+
+        var writer = new StringWriter();
+        Assert.Equal(3, await remote.Complete("fixture", "C", 3, writer, default));
+        Assert.Equal("CCC", writer.ToString());
+        var status = await client.GetFromJsonAsync<ServiceStatus>("switchyard/v1/status");
+        Assert.Equal("idle", status!.Phase);
+        Assert.Equal(3, status.CompletionTokens);
+    }
+
+    [Fact]
+    public async Task EventFramingAndStop()
+    {
+        var response = await client.PostAsJsonAsync(Endpoint, new
+        {
+            model = "fixture",
+            stream = true,
+            stream_options = new { include_usage = true },
+            messages = new[] { new { role = "user", content = new[] { new { type = "text", text = "" } } } },
+            stop = new[] { "B" }
+        });
+        Assert.Equal("text/event-stream", response.Content.Headers.ContentType!.MediaType);
+        var data = (await response.Content.ReadAsStringAsync()).Split("\n\n");
+        Assert.Equal(6, data.Length);
+        Assert.Equal("data: [DONE]", data[^2]);
+        Assert.Empty(data[^1]);
+        var chunks = data[..^2].Select(line =>
+        {
+            Assert.StartsWith("data: ", line);
+            return JsonSerializer.Deserialize<JsonElement>(line[6..]);
+        }).ToArray();
+        Assert.Single(chunks.Select(c => c.GetProperty("id").GetString()).Distinct());
+        Assert.All(chunks, c => Assert.Equal("chat.completion.chunk", c.GetProperty("object").GetString()));
+        Assert.Equal("assistant", chunks[0].GetProperty("choices")[0].GetProperty("delta").GetProperty("role").GetString());
+        Assert.Equal("A", chunks[1].GetProperty("choices")[0].GetProperty("delta").GetProperty("content").GetString());
+        Assert.Equal("stop", chunks[2].GetProperty("choices")[0].GetProperty("finish_reason").GetString());
+        Assert.Empty(chunks[3].GetProperty("choices").EnumerateArray());
+        Assert.Equal(2, chunks[3].GetProperty("usage").GetProperty("completion_tokens").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("{", 400, "invalid_request")]
+    [InlineData("""{"model":"absent"}""", 404, "model_not_found")]
+    [InlineData("""{"model":"fixture","messages":[]}""", 400, "invalid_request")]
+    [InlineData("""{"model":"fixture","messages":[{"role":"user","content":"A"}],"stream":true,"max_tokens":127}""", 400, "context_length_exceeded")]
+    [InlineData("""{"model":"fixture","max_tokens":2,"max_completion_tokens":2}""", 400, "invalid_request")]
+    [InlineData("""{"model":"fixture","temperature":1}""", 400, "unsupported_option")]
+    [InlineData("""{"model":"fixture","tools":[{"type":"function"}]}""", 400, "unsupported_tools")]
+    [InlineData("""{"model":"fixture","messages":[{"role":"tool","tool_call_id":"id"}]}""", 400, "unsupported_tools")]
+    [InlineData("""{"model":"fixture","experts":6}""", 400, "invalid_request")]
+    public async Task StructuredErrorBeforeStreaming(string json, int status, string code)
+    {
+        using var response = await client.PostAsync(Endpoint, new StringContent(json, Encoding.UTF8, "application/json"));
+        Assert.Equal((HttpStatusCode)status, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType!.MediaType);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(code, result.GetProperty("error").GetProperty("code").GetString());
+    }
+}
