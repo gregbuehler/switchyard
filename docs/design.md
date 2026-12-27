@@ -2,7 +2,7 @@
 
 Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. The [experimental Metal benchmark](../README.md#experimental-metal-projection) offloads the vocabulary projection. Qwen chat templates, tool calling and hybrid serving remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
+**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. The CLI can [render a single Qwen3 turn](../README.md#qwen3-thinking-and-answer-quality). The [experimental Metal benchmark](../README.md#experimental-metal-projection) offloads the vocabulary projection. Multi-turn chat, tool calling and hybrid serving remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
 
 ## Scope and constraints
 
@@ -25,7 +25,9 @@ The standalone CLI and HTTP host share the [generation session](../src/Switchyar
 
 **CPU buffer ownership.** A [matrix](../src/Switchyard/WeightMatrix.cs) owns either FP32 values or packed Q8_0 bytes. The [loader](../src/Switchyard/Gguf.cs) reads packed matrices directly and expands only the selected token row for embedding lookup. The vocabulary projection can reuse the same matrix. Normalization vectors stay in FP32. The optional expanded loader converts blocks in batches.
 
-**Attention and history.** Each active layer has its own [KV cache](../src/Switchyard/KvCache.cs). FP32 projections write directly into it. With `--kv-cache f16`, the current key and value remain FP32 through attention. The first pass commits a rounded copy after key normalization and rotation. A replay uses scratch space and leaves that copy intact. Non-finite half entries fail the request. Past heads expand into per-worker scratch as needed. The matrix workers also split independent query heads for longer histories, preserving the time order of each head's reduction.
+**Attention and history.** Each active layer has its own [KV cache](../src/Switchyard/KvCache.cs) ordered by head, position and channel. A first pass commits its keys and values after key normalization and rotation. The current token stays in FP32. A replay uses scratch space and leaves committed history intact. With `--kv-cache f16`, past entries expand into per-worker scratch as needed. Non-finite half entries fail the request.
+
+When a KV head serves an even number of vector-aligned queries, [paired attention](../src/Switchyard/Attention.cs) reads four consecutive positions for both queries together. Other shapes use individual heads. Matrix workers split whole groups for longer histories, preserving the reduction order within each head. See the [timings and score comparisons](attention.md).
 
 **Experimental Metal output.** On Apple silicon, `bench --metal-output` creates a [model-owned Metal projection](../src/Switchyard/Metal/MetalOutput.cs) with its own packed weight copy. The CPU still handles the decoder layers, KV cache, optional activation quantization and greedy selection. Each sample submits one [compute kernel](../src/Switchyard/Metal/Output.metal) through a [native bridge](../src/Switchyard/Metal/Bridge.m) and waits for the full logits. [Sustained decode measurements](sustained-decode.md) include this wait.
 

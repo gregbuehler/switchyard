@@ -1,5 +1,7 @@
 # Sustained decode, FP16 history and Metal output
 
+The [follow-up attention benchmark](attention.md) measures paired queries and compares time to correct answers with Qwen3 thinking on and off.
+
 On the M1 Pro, the biggest improvement came from splitting attention heads across the CPU workers. For 512 decode steps, Switchyard with FP32 KV went from **42.76 to 72.85 tokens/s**. FP16 history halved cache capacity requirements and reached **58.32 tokens/s**. The CPU with FP32 history was fastest on this workload.
 
 ## End-to-end results

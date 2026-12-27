@@ -82,7 +82,7 @@ curl -fL https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2
 dotnet run --project src/Switchyard -c Release -- bench
 ```
 
-See the [Apple silicon comparison with llama.cpp CPU and Metal](docs/apple-silicon.md), the [Ryzen and M1 Pro CPU comparison](docs/decode-comparison.md), the [initial packed kernel measurements](docs/cpu-comparison.md) and the [earlier layer experiments](docs/qwen3-cpu.md). Use the [CLI shortcut](#run-locally) for subsequent runs.
+See the [paired attention and answer benchmarks](docs/attention.md), the [Apple silicon comparison with llama.cpp CPU and Metal](docs/apple-silicon.md), the [Ryzen and M1 Pro CPU comparison](docs/decode-comparison.md), the [initial packed kernel measurements](docs/cpu-comparison.md) and the [earlier layer experiments](docs/qwen3-cpu.md). Use the [CLI shortcut](#run-locally) for subsequent runs.
 
 ```sh
 switchyard plan Qwen3-0.6B-Q8_0
@@ -101,6 +101,20 @@ switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads, and keeps Q8_0 matrices packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
 
 KV history defaults to FP32. `--kv-cache f16` halves history storage and can change the output. The [sustained decode measurements](docs/sustained-decode.md) compare both modes. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit.
+
+### Qwen3 thinking and answer quality
+
+Use `--thinking off` for a direct reply or `--thinking on` to let Qwen3 generate a thinking block before the answer. Both apply the single-turn chat template. Each local prompt starts a fresh turn. The CLI prints the answer and counts the thinking block against the output limit. `--stats` reports the block size and time to the first answer text.
+
+```sh
+switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --thinking off --stats
+switchyard run Qwen3-0.6B-Q8_0 "What is 17 times 23?" --thinking on --max-tokens 1024 --stats
+switchyard bench --tasks tests/qwen-answers.json --activations q8 --max-tokens 256
+```
+
+`bench --tasks` compares both modes on the same [prompts and exact answers](tests/qwen-answers.json). It reports successes, truncations, elapsed time and generated tokens per correct answer. Failed attempts count toward the cost. See the [results and scoring rules](docs/attention.md#time-and-tokens-per-correct-answer).
+
+`--thinking` and `--tasks` default to 256 generated tokens and require a Qwen3 GGUF with a switchable thinking template. Switchyard uses greedy decoding. [Qwen recommends sampling for thinking](https://huggingface.co/Qwen/Qwen3-0.6B#enable_thinkingtrue). Ordinary `run`, the HTTP service and `run --remote` still use raw prompts and default to 24 tokens.
 
 ### Experimental Metal projection
 

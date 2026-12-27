@@ -24,6 +24,12 @@ Use `switchyard remote add my-server https://inference.example` to save a servic
 - **Grow the library.** Add aliases for existing files without copying weights. Later, support explicit `search` and `pull` from Hugging Face with quantization selection, resumable downloads, and digest verification. Keep downloads opt-in.
 - **Plan a run.** As placement support develops, use `hardware` to list available devices and `plan` to preview a model's memory requirements before loading it. Use `bench` to measure a plan and `tune` to compare alternatives under the [benchmark protocol](plan.md#benchmark-protocol).
 
+## Qwen3 single-turn answers
+
+Local `run --thinking on|off` opts into the [single-user Qwen3 template](../src/Switchyard/QwenTurn.cs). Direct mode supplies an empty thinking block as part of the prompt. Thinking mode leaves room for the model to generate one. The CLI omits a leading thinking block from stdout and counts every sampled token, including both markers, against `--max-tokens`. Reaching the cap inside the block yields a diagnostic on stderr. `--stats` distinguishes first answer text from overall time. This option leaves the HTTP contract unchanged.
+
+`bench --tasks cases.json` runs both modes against a JSON array of `{"prompt":"...","expected":"..."}` objects. Use the [example cases](../tests/qwen-answers.json) as a starting point. The benchmark rejects a positional prompt or `--profile` in this mode. It scores the final answer with exact case-sensitive comparison after trimming outer whitespace. See the [task results](attention.md#time-and-tokens-per-correct-answer). Both options default to 256 generated tokens.
+
 ## CPU options
 
 Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the host's settings. `plan`, `bench`, interactive `/info` and the load log show the resolved settings.

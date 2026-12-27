@@ -38,7 +38,7 @@ The [ASP.NET Core host](../src/Switchyard/Service.cs) loads one model at startup
 
 **Implemented for benchmarking.** The [Qwen3 dimensions and tokenizer](design.md#model-support) run on CPU. [Reference tests](../tests/Switchyard.Tests/QwenTests.cs) cover byte-level BPE, Unicode, whitespace, special tokens, greedy generation, and selected raw logits.
 
-**Chat.** Use Qwen3-0.6B with `enable_thinking=false` as the first chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history. Add sampling controls and check the model's turn boundaries against the existing stop handling. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
+**Chat.** The [local single-turn adapter](cli.md#qwen3-single-turn-answers) exercises both thinking modes. Use Qwen3-0.6B with `enable_thinking=false` as the first HTTP chat fixture. Compare rendered prompt bytes and token IDs on multi-turn history. Add sampling controls and check the model's turn boundaries against the existing stop handling. [Qwen3 chat modes](https://huggingface.co/Qwen/Qwen3-0.6B)
 
 **Functions.** Implement tool definitions, assistant calls, and result history at the API boundary. Test each model adapter against its own template and recorded token fragments. Check split delimiters, multiline and typed arguments, malformed output, and unknown call IDs. Use a controlled generator to force error paths. Verify at least one real function-capable model end to end. The 0.6B model's template is a starting point for that check. [Qwen3 template](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json)
 
@@ -117,6 +117,8 @@ Compare implementations at identical token prefixes. Feed the same next token in
 3. For a different expert or greedy token, inspect the score gap at the selection boundary and find the first divergent layer. Require exact selections on unambiguous fixtures. Investigate near ties separately.
 
 ## Benchmark protocol
+
+**Compare time to a correct result.** For an application workload, agree on success criteria and a minimum acceptable pass rate before selecting the fastest configuration. Hold tasks, scoring and retry policy fixed. Report successes, failures, truncations, time to first visible answer, total elapsed time, prompt tokens, thinking tokens and all generated tokens. Divide total time and generated tokens for all attempts by the number of successes. Report these ratios as unavailable when nothing passes. Include failed calls, retries and tool round trips in agent workloads. Use [`bench --tasks`](attention.md#time-and-tokens-per-correct-answer) for the initial exact-answer checks. For coding agents, extend this to held-out tasks validated by tests.
 
 For the [dense CPU comparison](decode-comparison.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs. The [sustained decode comparison](sustained-decode.md) tracks attention cost over 512 steps with both KV precisions and the optional Metal output projection. The [original layer experiments](qwen3-cpu.md) used the older expanded FP32 runner. The longer workloads below target the later MoE implementation.
 
