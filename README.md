@@ -1,6 +1,6 @@
 # Switchyard
 
-Switchyard is a C# local inference engine in development for running mixture-of-experts (MoE) models across a Ryzen CPU and an RTX 3080. The first milestone is a small, deterministic CPU runner that makes it easy to validate GGUF loading and inference on Apple Silicon.
+Switchyard is a C# local inference engine in development for running models across CPUs and GPUs on consumer hardware. The current CPU runner validates GGUF loading and inference on Apple Silicon. See the [design document](docs/design.md) for the headless service and hybrid MoE milestones.
 
 ## Apple Silicon smoke run
 
