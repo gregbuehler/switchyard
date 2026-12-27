@@ -1,5 +1,7 @@
 # Qwen3-0.6B CPU comparison
 
+This report covers the first packed kernels. The [follow-up comparison](decode-comparison.md) retimes these kernels alongside the build with reusable workers and grouped projections.
+
 On the Ryzen 7 5800X3D with eight threads, Switchyard decoded **39.78 tokens/s** with packed Q8_0 weights and FP32 activations. Optional Q8 activations reached **45.20 tokens/s**. llama.cpp reported **53.35 tokens/s**. On the M1 Pro with six threads the corresponding rates were **36.07**, **49.86** and **113.21** tokens/s. llama.cpp was faster on both hosts at every tested thread count.
 
 Keep packed weights and FP32 activations as the default. The weight arrays occupy **604.15 MiB** packed and **2,273.75 MiB** expanded, a 73.4% reduction. This counts the tied embedding and output matrix once and includes normalization vectors. Process memory also includes the tokenizer, KV cache, workspace and runtime. Q8 activations change scores and require explicit opt-in.
