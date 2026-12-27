@@ -2,6 +2,8 @@
 
 **December 27, 2026.** Which model gets to a correct answer soonest? On a small set of short-answer tasks, a larger model solved more of the set and often needed fewer output tokens. Each token also cost more. A short thinking allowance helped the smallest model on one additional task. No single setting won on accuracy, time and token cost together.
 
+The [head-to-head llama.cpp comparison](qwen-peer.md) repeats these tasks on the same 0.6B weights, separates format misses from wrong answers and tests output limits up to 2,048 tokens.
+
 ## How to read the results
 
 - The [12 cases](../tests/qwen-tasks.json) include ten exact answers and two regex-writing tasks with positive and negative tests. Only the prompt reaches the model. Scoring uses the visible answer. Exact scoring rejects extra explanation even if the right number appears in it. Only finished answers can pass. Neither regex task passed in the four-model baseline.
