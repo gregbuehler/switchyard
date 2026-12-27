@@ -2,14 +2,14 @@
 
 Switchyard is a C# inference engine for laptops, desktops, and servers. An application should be able to discover a model, send chat history, stream an answer, and use functions when the model supports them. The same client contract applies whether inference runs on a CPU, on a GPU, or across both. Running a mixture-of-experts (MoE) model larger than device memory is the first hybrid performance goal.
 
-**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. Qwen chat templates, tool calling, and CPU/GPU execution remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
+**Current state.** The [CLI and HTTP host](../README.md#serve-and-observe) stream single-prompt completions from dense Llama and Qwen3 models on CPU. The host accepts one active generation. The [experimental Metal benchmark](../README.md#experimental-metal-projection) offloads the vocabulary projection. Qwen chat templates, tool calling and hybrid serving remain proposed. The [implementation plan](plan.md) gives the evidence required at each step.
 
 ## Scope and constraints
 
 - **Runtime ownership.** Implement GGUF loading, tokenization, model execution, CPU kernels, sampling, and placement in C#. Use vendor libraries and device kernels for GPU work. Use llama.cpp as an external reference for correctness and timing only.
 - **Execution modes.** The [CLI](cli.md) runs models in process by default. With `--remote` it acts as an HTTP client of an existing service. Either host can use any supported CPU or GPU placement.
 - **Initial workload.** Optimize for one interactive user, one loaded model, and one active generation per process. The first HTTP release can run entirely on CPU. Verify CUDA on Windows and Linux from the first GPU milestone.
-- **Portability.** Choose placement from the model, available memory, and supported operations. Keep CUDA types behind the execution boundary. ROCm, Metal, multiple GPUs, and concurrent batching are later options.
+- **Portability.** Choose placement from the model, available memory, and supported operations. Keep CUDA types behind the execution boundary. ROCm, broader Metal support, multiple GPUs, and concurrent batching are later options.
 - **Compatibility.** Target a documented subset of OpenAI Chat Completions. Exercise the contract with raw HTTP requests, an OpenAI SDK, and an independent application. An Anthropic Messages adapter can reuse the same runtime later.
 
 ## From a request to a token
@@ -23,7 +23,11 @@ The standalone CLI and HTTP host share the [generation session](../src/Switchyar
 | Request | Generation session | Own token position, target and optional draft key/value (KV) caches, scratch space, sampling state, incremental text decoder, and cancellation. |
 | Invocation | CLI or HTTP adapter | Translate input, consume incremental output, and format the final stop reason and usage. |
 
-**CPU buffer ownership.** A [matrix](../src/Switchyard/WeightMatrix.cs) owns either FP32 values or packed Q8_0 bytes. The [loader](../src/Switchyard/Gguf.cs) reads packed matrices directly and expands only the selected token row for embedding lookup. The vocabulary projection can reuse the same matrix. Normalization vectors and KV remain FP32. The optional expanded loader converts blocks in batches. A repeated block uses scratch spans for the current token's temporary keys and values and reads prior positions from the committed cache.
+**CPU buffer ownership.** A [matrix](../src/Switchyard/WeightMatrix.cs) owns either FP32 values or packed Q8_0 bytes. The [loader](../src/Switchyard/Gguf.cs) reads packed matrices directly and expands only the selected token row for embedding lookup. The vocabulary projection can reuse the same matrix. Normalization vectors stay in FP32. The optional expanded loader converts blocks in batches.
+
+**Attention and history.** Each active layer has its own [KV cache](../src/Switchyard/KvCache.cs). FP32 projections write directly into it. With `--kv-cache f16`, the current key and value remain FP32 through attention. The first pass commits a rounded copy after key normalization and rotation. A replay uses scratch space and leaves that copy intact. Non-finite half entries fail the request. Past heads expand into per-worker scratch as needed. The matrix workers also split independent query heads for longer histories, preserving the time order of each head's reduction.
+
+**Experimental Metal output.** On Apple silicon, `bench --metal-output` creates a [model-owned Metal projection](../src/Switchyard/Metal/MetalOutput.cs) with its own packed weight copy. The CPU still handles the decoder layers, KV cache, optional activation quantization and greedy selection. Each sample submits one [compute kernel](../src/Switchyard/Metal/Output.metal) through a [native bridge](../src/Switchyard/Metal/Bridge.m) and waits for the full logits. [Sustained decode measurements](sustained-decode.md) include this wait.
 
 **Matrix products.** The [session workspace](../src/Switchyard/CpuMatVec.cs) groups projections that consume the same input. Each worker writes a disjoint range of whole rows for each matrix. The model starts its [workers](../src/Switchyard/CpuWorkers.cs) on the first parallel product. The calling thread handles the first range and waits for all workers before reusing an input. Workers park when idle. Disposing the model stops and joins them. The [kernels](../src/Switchyard/CpuKernels.cs) use AVX2, ARM64 NEON or scalar code. Vector loads require a validated shape and a complete block. Float products can differ by roundoff across kernels. Changing the thread limit preserves the reduction order within each row.
 

@@ -1,6 +1,6 @@
 # Switchyard CLI design
 
-**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, and CPU `plan` and `bench`. See the [runnable examples](../README.md#run-locally). The initial model completes each prompt independently. Chat history, downloads, tuning, and GPU features below are planned.
+**Implemented** — Standalone execution by default, explicit service connections, `list`, `inspect`, `run`, `serve`, `remote add/list/remove`, `status`, `top`, `plan` and `bench`. See the [runnable examples](../README.md#run-locally). The initial model completes each prompt independently. Chat history, downloads, tuning, and GPU serving are planned.
 
 ## Choose where inference runs
 
@@ -30,12 +30,19 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 
 | Option | Default | Behavior |
 | --- | --- | --- |
-| `--threads N` | Up to 4 | Limit the workers for each matrix product to 1 through the logical processor count visible to .NET. Small matrices use fewer workers. |
+| `--threads N` | Up to 4 | Limit the workers for matrix products and attention to 1 through the logical processor count visible to .NET. Small workloads use fewer workers. |
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
 | `--weights packed` | Packed | Keep Q8_0 matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
+| `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
+
+## Benchmark diagnostics
+
+`--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps.
+
+`--metal-output` requires an [optional Apple silicon build](../README.md#experimental-metal-projection) and packed Q8_0 vocabulary weights. It runs that projection on Metal for each sample, with the rest of the model on CPU. Unsupported configurations fail explicitly. Both flags are limited to `bench`.
 
 ## Inference controls
 

@@ -118,7 +118,7 @@ Compare implementations at identical token prefixes. Feed the same next token in
 
 ## Benchmark protocol
 
-For the [dense CPU comparison](decode-comparison.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs. The [original layer experiments](qwen3-cpu.md) used the older expanded FP32 runner. The longer workloads below target the later MoE implementation.
+For the [dense CPU comparison](decode-comparison.md), use the pinned Qwen3-0.6B Q8_0 file. Keep TinyStories for fast CLI and service regressions. [`bench`](../README.md#benchmark-qwen3-06b) times a single prompt with one warm-up and five measured runs. The [sustained decode comparison](sustained-decode.md) tracks attention cost over 512 steps with both KV precisions and the optional Metal output projection. The [original layer experiments](qwen3-cpu.md) used the older expanded FP32 runner. The longer workloads below target the later MoE implementation.
 
 Use one active sequence, the same GGUF, matching prompt token IDs, and the same context and VRAM budget. Compare CPU-only, both static splits, and a tuned [llama.cpp hybrid run](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md). Add adaptive placement only after measuring reuse on a separate calibration workload.
 

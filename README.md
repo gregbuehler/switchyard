@@ -89,6 +89,8 @@ switchyard plan Qwen3-0.6B-Q8_0
 switchyard bench --threads 1
 switchyard bench --threads 4 --weights f32
 switchyard bench --threads 4 --activations q8
+switchyard plan Qwen3-0.6B-Q8_0 --kv-cache f16
+switchyard bench --activations q8 --kv-cache f16 --max-tokens 513 --profile
 switchyard bench --skip-layers 2
 switchyard bench --loop-layers 2-3 --iterations 2
 switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
@@ -97,6 +99,19 @@ switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 `plan` reads metadata and estimates weight storage and KV bytes per position. `bench` uses the raw prompt `Once upon a time` by default, with no chat template. It runs one warm-up and five timed greedy completions. It reports median first-token latency, decode tokens/s, total time and the p95 inter-token gap. Layer IDs are zero-based, ranges are inclusive, and iterations count total damped passes. Skipping and looping can change the text. They are available only in `plan` and `bench`.
 
 Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](docs/cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads, and keeps Q8_0 matrices packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
+
+KV history defaults to FP32. `--kv-cache f16` halves history storage and can change the output. The [sustained decode measurements](docs/sustained-decode.md) compare both modes. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit.
+
+### Experimental Metal projection
+
+On Apple silicon with the macOS SDK and Clang, build the optional bridge and run a benchmark from the repo root.
+
+```sh
+dotnet build -c Release -p:EnableMetal=true
+dotnet src/Switchyard/bin/Release/net10.0/Switchyard.dll bench --metal-output --activations q8 --max-tokens 513 --profile
+```
+
+Only the final packed Q8_0 vocabulary projection runs on the GPU. The benchmark prints the device and extra weight storage. Omit `--metal-output` for the CPU comparison. The regular build, `run` and `serve` need no Metal toolchain or native bridge.
 
 ## Test
 
