@@ -18,6 +18,9 @@ internal sealed class Options
         Use a GGUF path or a name from ./models. Run without a prompt to type
         independent prompts or read stdin. Greedy decoding defaults to 24 tokens.
         Bench defaults to Qwen3-0.6B-Q8_0 in ./models. See README for the download.
+        For local Qwen3 single-turn chat use run --thinking on|off.
+        Compare both modes with bench --tasks cases.json. Both options default
+        to a shared limit of 256 tokens for thinking and the final answer.
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
         CPU options for local run, serve, plan and bench
           --threads N                      maximum workers (default up to 4)
@@ -38,6 +41,8 @@ internal sealed class Options
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
+    public bool? Thinking { get; private set; }
+    public string? Tasks { get; private set; }
     public bool MetalOutput { get; private set; }
     public bool Monitor { get; private set; }
     public bool Json { get; private set; }
@@ -132,6 +137,15 @@ internal sealed class Options
                     };
                     break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
+                case "--thinking" when options.Command == "run":
+                    options.Thinking = Value() switch
+                    {
+                        "on" => true,
+                        "off" => false,
+                        _ => throw new ArgumentException("Use --thinking on or off.")
+                    };
+                    break;
+                case "--tasks" when options.Command == "bench": options.Tasks = Value(); break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
                 case "--metal-output" when options.Command == "bench": options.MetalOutput = true; break;
                 case "--max-tokens" when options.Command is "run" or "bench": options.Limit = LimitOf(Value()); break;
@@ -157,6 +171,12 @@ internal sealed class Options
 
         if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache"]))
             throw new ArgumentException("Configure CPU options on the server when using --remote.");
+        if (options.Thinking != null && options.Remote != null)
+            throw new ArgumentException("--thinking is only supported for local Qwen3 runs.");
+        if (options.Tasks != null && (positional.Count > 1 || options.Profile))
+            throw new ArgumentException("Use --tasks without a positional prompt or --profile.");
+        if (options.Thinking != null || options.Tasks != null)
+            options.Limit ??= 256;
         options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache);
         if (options.MetalOutput && !packed)
             throw new ArgumentException("--metal-output requires packed Q8_0 vocabulary weights.");

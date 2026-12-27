@@ -20,6 +20,7 @@ public class QwenTests
     public void ByteLevelBpeMatchesPublishedTokenizer()
     {
         using var file = new Gguf(ModelPath);
+        QwenTurn.RequireTemplate(file);
         var tokenizer = new QwenTokenizer(file);
         // IDs from the official tokenizer.json with Hugging Face tokenizers.
         Check("Once upon a time", [12522, 5193, 264, 882]);
@@ -31,6 +32,11 @@ public class QwenTests
         Check("A𐐀b 𝟜𝟝!", [32, 123934, 238, 222, 65, 220, 56252, 253, 250, 56252, 253, 251, 0]);
         Check("e\u0301", [963]);
         Check("<think>\n</think>", [151667, 198, 151668]);
+        // Input contains the user turn terminator. Output decoding suppresses it.
+        int[] prefix = [151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198];
+        Assert.Equal(prefix, tokenizer.Encode(QwenTurn.Render("Hello", true)));
+        Assert.Equal([.. prefix, 151667, 271, 151668, 271], tokenizer.Encode(QwenTurn.Render("Hello", false)));
+        Assert.Empty(tokenizer.CreateDecoder().Append(151645, true));
         Assert.True(tokenizer.IsEnd(151645));
         Assert.True(tokenizer.IsEnd(151643));
 

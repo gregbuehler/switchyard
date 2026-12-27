@@ -1,0 +1,42 @@
+[
+  {
+    "prompt": "Extract the ticket ID from 'Build 42 failed for ticket SY-817 at 09:40'. Reply with the ticket ID only.",
+    "expected": "SY-817"
+  },
+  {
+    "prompt": "What is 17 times 23? Reply with only the integer.",
+    "expected": "391"
+  },
+  {
+    "prompt": "Classify this request as bug, feature, or question. 'The app crashes every time I open Settings.' Reply with only the lowercase label.",
+    "expected": "bug"
+  },
+  {
+    "prompt": "In Python, what does print(sum(range(1, 10, 3))) output? Reply with the number only.",
+    "expected": "12"
+  },
+  {
+    "prompt": "A queue starts empty. Enqueue red, enqueue blue, dequeue once, enqueue green. What is at the front? Reply with just the lowercase color.",
+    "expected": "blue"
+  },
+  {
+    "prompt": "Given the JSON {\"items\":[{\"id\":12,\"price\":9},{\"id\":21,\"price\":5}]}, return only the id of the cheaper item.",
+    "expected": "21"
+  },
+  {
+    "prompt": "How many minutes elapse between 09:45 and 11:10 on the same day? Answer with just the number.",
+    "expected": "85"
+  },
+  {
+    "prompt": "Which semantic version is newest among 2.9.9, 2.10.0 and 2.2.10? Reply with only the version.",
+    "expected": "2.10.0"
+  },
+  {
+    "prompt": "A server takes 125 milliseconds per request and serves one request at a time. How many requests can it finish in 3 seconds with no overhead? Reply with just the number.",
+    "expected": "24"
+  },
+  {
+    "prompt": "What does this C# statement print? Console.WriteLine(7 / 2); Respond with the output only.",
+    "expected": "3"
+  }
+]

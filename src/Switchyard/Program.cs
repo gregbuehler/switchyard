@@ -80,6 +80,8 @@ static async Task<int> MainAsync(string[] args)
             Console.Error.WriteLine($"Loading {name} on CPU · {options.Cpu}");
         var timer = Stopwatch.StartNew();
         using var file = new Gguf(path);
+        if (options.Thinking != null)
+            QwenTurn.RequireTemplate(file);
         model = new DenseModel(file, cpu: options.Cpu);
         if (showLoad)
             Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
@@ -137,20 +139,41 @@ static async Task<int> MainAsync(string[] args)
         {
             var timer = Stopwatch.StartNew();
             int count;
+            QwenTurn? turn = null;
+            double? firstAnswerMs = null;
             if (remote != null)
                 count = await remote.Complete(name, prompt, options.Limit, Console.Out, cancel.Token);
             else
             {
+                if (options.Thinking is { } thinking)
+                {
+                    turn = new QwenTurn();
+                    prompt = QwenTurn.Render(prompt, thinking);
+                }
                 var session = model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
                     legacy: options.Command == "legacy");
                 session.Prefill(cancel.Token);
                 while (session.FinishReason == null)
-                    Console.Write(session.Decode(cancel.Token).Text);
+                {
+                    var token = session.Decode(cancel.Token);
+                    var text = turn?.Accept(token.Text, model.Tokenizer.IsEnd(token.Id)) ?? token.Text;
+                    if (text.Length > 0)
+                    {
+                        firstAnswerMs ??= timer.Elapsed.TotalMilliseconds;
+                        Console.Write(text);
+                    }
+                }
+                if (turn != null && (session.FinishReason == "length" || turn.Unfinished))
+                    Console.Error.WriteLine(turn.Unfinished ? "Stopped inside the thinking block." : "Reached the generation limit.");
                 count = session.CompletionTokens;
             }
             Console.WriteLine();
             if (stats)
-                Console.Error.WriteLine($"{count} tokens · {timer.Elapsed.TotalMilliseconds:F0} ms including prompt");
+            {
+                var first = firstAnswerMs is double ms ? $"{ms:F0} ms to first answer text" : "no answer text";
+                var usage = turn == null ? "" : $" · {turn.ThinkingTokens} in thinking block · {first}";
+                Console.Error.WriteLine($"{count} tokens{usage} · {timer.Elapsed.TotalMilliseconds:F0} ms including prompt");
+            }
         }
         catch (OperationCanceledException) when (interactive && cancel.IsCancellationRequested)
         {

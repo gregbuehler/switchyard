@@ -24,12 +24,19 @@ internal static class Benchmark
         if (options.Command == "plan")
             return;
 
+        if (options.Tasks != null)
+            QwenTurn.RequireTemplate(file);
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
         using var model = new DenseModel(file, plan, options.Cpu, options.MetalOutput);
         Console.WriteLine($"Load          {clock.Elapsed.TotalMilliseconds:F1} ms after reading metadata");
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
+        if (options.Tasks != null)
+        {
+            AnswerBenchmark.Run(model, options.Tasks, options.Limit!.Value);
+            return;
+        }
 
         const int runs = 5;
         var times = new double[runs];
