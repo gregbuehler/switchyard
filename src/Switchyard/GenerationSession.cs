@@ -72,7 +72,7 @@ internal sealed partial class DenseModel
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }
-            Multiply(state.X, model.output, state.Logits);
+            state.MatVec.Multiply(state.X, model.output, state.Logits);
             var token = 0;
             for (var i = 1; i < state.Logits.Length; i++)
                 if (state.Logits[i] > state.Logits[token])

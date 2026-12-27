@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -45,18 +44,50 @@ internal sealed class Gguf : IDisposable
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
     public int TensorCount => tensors.Count;
 
+    public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed)
+    {
+        var tensor = Validate(name, [columns, rows]);
+        if (!packed || tensor.Type == 0)
+            return new WeightMatrix(columns, rows, ReadFloats(tensor, checked(columns * rows)));
+        var data = GC.AllocateUninitializedArray<byte>(checked(columns / WeightMatrix.Block * WeightMatrix.BlockBytes * rows));
+        reader.BaseStream.Position = tensorData + tensor.Offset;
+        reader.BaseStream.ReadExactly(data);
+        return new WeightMatrix(columns, rows, data);
+    }
+
     public float[] ReadTensor(string name, params ReadOnlySpan<int> shape)
+    {
+        var tensor = Validate(name, shape);
+        return ReadFloats(tensor, checked((int)Elements(shape)));
+    }
+
+    public long StorageBytes(string name, bool packed, params ReadOnlySpan<int> shape)
+    {
+        var tensor = Validate(name, shape);
+        var count = Elements(shape);
+        return checked(packed && tensor.Type == 8
+            ? count / WeightMatrix.Block * WeightMatrix.BlockBytes : count * sizeof(float));
+    }
+
+    private static long Elements(ReadOnlySpan<int> shape)
+    {
+        long count = 1;
+        foreach (var size in shape)
+            count = checked(count * size);
+        return count;
+    }
+
+    private Tensor Validate(string name, ReadOnlySpan<int> shape)
     {
         if (!tensors.TryGetValue(name, out var tensor) || !tensor.Shape.AsSpan().SequenceEqual(shape))
             throw new InvalidDataException($"Missing or incorrectly shaped tensor: {name}.");
 
-        var count = 1;
-        foreach (var size in shape)
-            count = checked(count * size);
+        var count = Elements(shape);
         var bytes = tensor.Type switch
         {
-            0 => count * 4L, // F32
-            8 when shape[0] % 32 == 0 => count / 32 * 34L, // Q8_0
+            0 => checked(count * sizeof(float)),
+            8 when shape[0] % WeightMatrix.Block == 0 =>
+                checked(count / WeightMatrix.Block * WeightMatrix.BlockBytes),
             _ => throw new NotSupportedException($"Unsupported GGUF tensor encoding {tensor.Type} for {name}.")
         };
 
@@ -64,11 +95,16 @@ internal sealed class Gguf : IDisposable
         if (position > reader.BaseStream.Length || bytes > reader.BaseStream.Length - position)
             throw new InvalidDataException($"Truncated tensor: {name}.");
 
-        reader.BaseStream.Position = position;
+        return tensor;
+    }
+
+    private float[] ReadFloats(Tensor tensor, int count)
+    {
+        reader.BaseStream.Position = tensorData + tensor.Offset;
         var result = new float[count];
         if (tensor.Type == 0)
         {
-            if (BitConverter.IsLittleEndian && bytes <= int.MaxValue)
+            if (BitConverter.IsLittleEndian && count <= int.MaxValue / sizeof(float))
                 reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(result.AsSpan()));
             else
                 for (var i = 0; i < count; i++)
@@ -83,20 +119,14 @@ internal sealed class Gguf : IDisposable
     private static void ReadQ8(Stream source, Span<float> destination)
     {
         // Read whole blocks together. Each holds one FP16 scale and 32 signed bytes.
-        const int blockBytes = 34;
-        Span<byte> buffer = stackalloc byte[64 * blockBytes];
+        Span<byte> buffer = stackalloc byte[64 * WeightMatrix.BlockBytes];
         while (!destination.IsEmpty)
         {
-            var blocks = Math.Min(64, destination.Length / 32);
-            source.ReadExactly(buffer[..(blocks * blockBytes)]);
-            for (var b = 0; b < blocks; b++)
-            {
-                var block = buffer.Slice(b * blockBytes, blockBytes);
-                var scale = (float)BinaryPrimitives.ReadHalfLittleEndian(block);
-                for (var j = 0; j < 32; j++)
-                    destination[j] = scale * unchecked((sbyte)block[j + 2]);
-                destination = destination[32..];
-            }
+            var blocks = Math.Min(64, destination.Length / WeightMatrix.Block);
+            var data = buffer[..(blocks * WeightMatrix.BlockBytes)];
+            source.ReadExactly(data);
+            WeightMatrix.Expand(data, destination[..(blocks * WeightMatrix.Block)]);
+            destination = destination[(blocks * WeightMatrix.Block)..];
         }
     }
 

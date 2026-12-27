@@ -58,4 +58,53 @@ internal sealed class DenseConfig
         QueryWidth = checked(Heads * HeadWidth);
         KvWidth = checked(KvHeads * HeadWidth);
     }
+
+    // Validate the entire selected layout before allocating any weight buffers.
+    // Norms are always expanded. A tied vocabulary matrix is counted only once.
+    public long WeightBytes(Gguf file, LayerPlan plan, CpuOptions cpu)
+    {
+        var hasPackedProduct = false;
+        long Matrix(string name, int columns, int rows)
+        {
+            var bytes = file.StorageBytes(name, cpu.Packed, columns, rows);
+            if (bytes < (long)columns * rows * sizeof(float))
+                hasPackedProduct = true;
+            return bytes;
+        }
+
+        checked
+        {
+            var vocab = file.Get<string[]>("tokenizer.ggml.tokens").Length;
+            var separateHead = file.HasTensor("output.weight");
+            var total = file.StorageBytes("output_norm.weight", false, Width);
+            if (separateHead)
+            {
+                total += file.StorageBytes("token_embd.weight", cpu.Packed, Width, vocab);
+                total += Matrix("output.weight", Width, vocab);
+            }
+            else
+                total += Matrix("token_embd.weight", Width, vocab);
+            foreach (var id in plan.Layers)
+            {
+                var prefix = $"blk.{id}.";
+                total += file.StorageBytes(prefix + "attn_norm.weight", false, Width);
+                total += file.StorageBytes(prefix + "ffn_norm.weight", false, Width);
+                total += Matrix(prefix + "attn_q.weight", Width, QueryWidth);
+                total += Matrix(prefix + "attn_k.weight", Width, KvWidth);
+                total += Matrix(prefix + "attn_v.weight", Width, KvWidth);
+                total += Matrix(prefix + "attn_output.weight", QueryWidth, Width);
+                total += Matrix(prefix + "ffn_gate.weight", Width, Hidden);
+                total += Matrix(prefix + "ffn_up.weight", Width, Hidden);
+                total += Matrix(prefix + "ffn_down.weight", Hidden, Width);
+                if (IsQwen3)
+                {
+                    total += file.StorageBytes(prefix + "attn_q_norm.weight", false, HeadWidth);
+                    total += file.StorageBytes(prefix + "attn_k_norm.weight", false, HeadWidth);
+                }
+            }
+            if (cpu.Quantize && !hasPackedProduct)
+                throw new ArgumentException("Q8 activations require at least one packed Q8_0 projection.");
+            return total;
+        }
+    }
 }

@@ -5,8 +5,8 @@ namespace Switchyard;
 internal sealed partial class DenseModel
 {
     private sealed record Layer(
-        float[] AttentionNorm, float[] Query, float[] Key, float[] Value, float[] AttentionOutput,
-        float[] FeedForwardNorm, float[] Gate, float[] Up, float[] Down,
+        float[] AttentionNorm, WeightMatrix Query, WeightMatrix Key, WeightMatrix Value, WeightMatrix AttentionOutput,
+        float[] FeedForwardNorm, WeightMatrix Gate, WeightMatrix Up, WeightMatrix Down,
         float[]? QueryNorm, float[]? KeyNorm);
 
     private readonly int width;
@@ -19,16 +19,18 @@ internal sealed partial class DenseModel
     private readonly bool splitHalf;
     private readonly float epsilon;
     private readonly float[] ropeFrequencies;
-    private readonly float[] embeddings;
+    private readonly WeightMatrix embeddings;
     private readonly float[] outputNorm;
-    private readonly float[] output;
+    private readonly WeightMatrix output;
     private readonly Layer[] layers;
     private readonly LayerPlan.Loop? loop;
 
-    public DenseModel(Gguf file, LayerPlan? plan = null)
+    public DenseModel(Gguf file, LayerPlan? plan = null, CpuOptions? cpu = null)
     {
+        Cpu = cpu ?? new CpuOptions();
         var config = new DenseConfig(file);
         plan ??= LayerPlan.Create(config.Depth);
+        config.WeightBytes(file, plan, Cpu);
         loop = plan.Repeat;
         Tokenizer = config.IsQwen3 ? new QwenTokenizer(file) : new LlamaTokenizer(file);
         ContextLength = config.Context;
@@ -46,10 +48,13 @@ internal sealed partial class DenseModel
         for (var pair = 0; pair < ropeFrequencies.Length; pair++)
             ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / headWidth);
 
-        embeddings = file.ReadTensor("token_embd.weight", width, Tokenizer.Count);
+        WeightMatrix Matrix(string name, int columns, int rows) =>
+            file.ReadMatrix(name, columns, rows, Cpu.Packed);
+
+        embeddings = Matrix("token_embd.weight", width, Tokenizer.Count);
         outputNorm = file.ReadTensor("output_norm.weight", width);
         output = file.HasTensor("output.weight")
-            ? file.ReadTensor("output.weight", width, Tokenizer.Count)
+            ? Matrix("output.weight", width, Tokenizer.Count)
             : embeddings;
 
         layers = new Layer[plan.Layers.Length];
@@ -58,25 +63,26 @@ internal sealed partial class DenseModel
             var prefix = $"blk.{plan.Layers[i]}.";
             layers[i] = new Layer(
                 file.ReadTensor(prefix + "attn_norm.weight", width),
-                file.ReadTensor(prefix + "attn_q.weight", width, queryWidth),
-                file.ReadTensor(prefix + "attn_k.weight", width, kvWidth),
-                file.ReadTensor(prefix + "attn_v.weight", width, kvWidth),
-                file.ReadTensor(prefix + "attn_output.weight", queryWidth, width),
+                Matrix(prefix + "attn_q.weight", width, queryWidth),
+                Matrix(prefix + "attn_k.weight", width, kvWidth),
+                Matrix(prefix + "attn_v.weight", width, kvWidth),
+                Matrix(prefix + "attn_output.weight", queryWidth, width),
                 file.ReadTensor(prefix + "ffn_norm.weight", width),
-                file.ReadTensor(prefix + "ffn_gate.weight", width, hiddenWidth),
-                file.ReadTensor(prefix + "ffn_up.weight", width, hiddenWidth),
-                file.ReadTensor(prefix + "ffn_down.weight", hiddenWidth, width),
+                Matrix(prefix + "ffn_gate.weight", width, hiddenWidth),
+                Matrix(prefix + "ffn_up.weight", width, hiddenWidth),
+                Matrix(prefix + "ffn_down.weight", hiddenWidth, width),
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_q_norm.weight", headWidth) : null,
                 config.IsQwen3 ? file.ReadTensor(prefix + "attn_k_norm.weight", headWidth) : null);
         }
     }
 
+    public CpuOptions Cpu { get; }
     public ITokenizer Tokenizer { get; }
     public int ContextLength { get; }
 
     private void Forward(State state, int token, int position, CancellationToken cancellation)
     {
-        embeddings.AsSpan(token * width, width).CopyTo(state.X);
+        embeddings.ReadRow(token, state.X);
         if (loop == null)
             RunLayers(state, position, 0, layers.Length, cancellation);
         else
@@ -102,31 +108,31 @@ internal sealed partial class DenseModel
             var layer = layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
             // Only the first pass writes history. Replays use a single scratch pair.
-            var key = replay ? state.ReplayKV.AsSpan(0, kvWidth) : state.Keys[i].AsSpan(position * kvWidth, kvWidth);
-            var value = replay ? state.ReplayKV.AsSpan(kvWidth) : state.Values[i].AsSpan(position * kvWidth, kvWidth);
-            Multiply(state.Normalized, layer.Query, state.Query);
-            Multiply(state.Normalized, layer.Key, key);
-            Multiply(state.Normalized, layer.Value, value);
+            var key = replay ? state.ReplayKV.AsMemory(0, kvWidth) : state.Keys[i].AsMemory(position * kvWidth, kvWidth);
+            var value = replay ? state.ReplayKV.AsMemory(kvWidth) : state.Values[i].AsMemory(position * kvWidth, kvWidth);
+            state.MatVec.Multiply(state.Normalized, layer.Query, state.Query);
+            state.MatVec.Multiply(state.Normalized, layer.Key, key);
+            state.MatVec.Multiply(state.Normalized, layer.Value, value);
             if (layer.QueryNorm != null && layer.KeyNorm != null)
             {
                 NormalizeHeads(state.Query, layer.QueryNorm);
-                NormalizeHeads(key, layer.KeyNorm);
+                NormalizeHeads(key.Span, layer.KeyNorm);
             }
             Rotate(state.Query, position);
-            Rotate(key, position);
-            Attend(state, i, position, key, value);
-            Multiply(state.Attention, layer.AttentionOutput, state.Projected);
+            Rotate(key.Span, position);
+            Attend(state, i, position, key.Span, value.Span);
+            state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             AddResidual(state.X, state.Projected);
 
             Normalize(state.X, layer.FeedForwardNorm, state.Normalized);
-            Multiply(state.Normalized, layer.Gate, state.Gate);
-            Multiply(state.Normalized, layer.Up, state.Up);
+            state.MatVec.Multiply(state.Normalized, layer.Gate, state.Gate);
+            state.MatVec.Multiply(state.Normalized, layer.Up, state.Up);
             for (var j = 0; j < hiddenWidth; j++)
             {
                 var gate = state.Gate[j];
                 state.Gate[j] = gate / (1 + MathF.Exp(-gate)) * state.Up[j];
             }
-            Multiply(state.Gate, layer.Down, state.Projected);
+            state.MatVec.Multiply(state.Gate, layer.Down, state.Projected);
             AddResidual(state.X, state.Projected);
         }
     }
@@ -206,12 +212,6 @@ internal sealed partial class DenseModel
             result[i] = input[i] * scale * weights[i];
     }
 
-    private static void Multiply(ReadOnlySpan<float> input, ReadOnlySpan<float> weights, Span<float> result)
-    {
-        for (var row = 0; row < result.Length; row++)
-            result[row] = Dot(input, weights.Slice(row * input.Length, input.Length));
-    }
-
     private static float Dot(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
     {
         var product = Vector<float>.Zero;
@@ -233,6 +233,7 @@ internal sealed partial class DenseModel
 
     private sealed class State(DenseModel model, int positions)
     {
+        public CpuMatVec MatVec { get; } = new(model.Cpu, Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)));
         public float[] X { get; } = new float[model.width];
         public float[] Normalized { get; } = new float[model.width];
         public float[] Query { get; } = new float[model.queryWidth];

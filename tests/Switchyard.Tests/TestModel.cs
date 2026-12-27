@@ -6,7 +6,7 @@ namespace Switchyard.Tests;
 // Write GGUF so the tests cover loading, tokenization and the real CPU path offline.
 internal static class TestModel
 {
-    public static DenseModel Load(bool truncate = false)
+    public static DenseModel Load(bool truncate = false, CpuOptions? cpu = null)
     {
         var path = Path.GetTempFileName();
         try
@@ -18,7 +18,7 @@ internal static class TestModel
                     output.SetLength(output.Length - 1);
             }
             using var file = new Gguf(path);
-            return new DenseModel(file);
+            return new DenseModel(file, cpu: cpu);
         }
         finally
         {

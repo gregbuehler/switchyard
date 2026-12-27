@@ -19,6 +19,11 @@ internal sealed class Options
         independent prompts or read stdin. Greedy decoding defaults to 24 tokens.
         Bench defaults to Qwen3-0.6B-Q8_0 in ./models. See README for the download.
         The service listens on 127.0.0.1:8080 by default. Use a service root URL.
+        CPU options for local run, serve, plan and bench
+          --threads N                      maximum workers (default up to 4)
+          --kernel auto|scalar|neon|avx2    default auto
+          --weights packed|f32              keep Q8_0 packed by default
+          --activations f32|q8              Q8 is approximate and requires packed weights
         Experimental layer options for plan and bench only, numbered from zero
           --skip-layers 1,3    or    --loop-layers 1-3 [--iterations 2]
         """;
@@ -36,6 +41,8 @@ internal sealed class Options
     public string? Skip { get; private set; }
     public string? Loop { get; private set; }
     public int? Iterations { get; private set; }
+    public CpuOptions Cpu { get; private set; } = Defaults;
+    private static readonly CpuOptions Defaults = new();
 
     public static Options Parse(string[] args)
     {
@@ -57,6 +64,11 @@ internal sealed class Options
 
         var options = new Options { Command = args[0] };
         var positional = new List<string>();
+        int? threads = null;
+        var kernel = CpuKernel.Auto;
+        var packed = true;
+        var quantize = false;
+        var cpuCommand = options.Command is "run" or "serve" or "plan" or "bench";
         var seen = new HashSet<string>();
         for (var i = 1; i < args.Length; i++)
         {
@@ -78,6 +90,35 @@ internal sealed class Options
 
             switch (flag)
             {
+                case "--threads" when cpuCommand:
+                    threads = int.TryParse(Value(), out var n) ? n : throw new ArgumentException("Expected a CPU thread count.");
+                    break;
+                case "--kernel" when cpuCommand:
+                    kernel = Value() switch
+                    {
+                        "auto" => CpuKernel.Auto,
+                        "scalar" => CpuKernel.Scalar,
+                        "neon" => CpuKernel.Neon,
+                        "avx2" => CpuKernel.Avx2,
+                        _ => throw new ArgumentException("Use --kernel auto, scalar, neon or avx2.")
+                    };
+                    break;
+                case "--weights" when cpuCommand:
+                    packed = Value() switch
+                    {
+                        "packed" => true,
+                        "f32" => false,
+                        _ => throw new ArgumentException("Use --weights packed or f32.")
+                    };
+                    break;
+                case "--activations" when cpuCommand:
+                    quantize = Value() switch
+                    {
+                        "f32" => false,
+                        "q8" => true,
+                        _ => throw new ArgumentException("Use --activations f32 or q8.")
+                    };
+                    break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
                 case "--max-tokens" when options.Command is "run" or "bench": options.Limit = LimitOf(Value()); break;
                 case "--skip-layers" when options.Command is "plan" or "bench": options.Skip = Value(); break;
@@ -100,6 +141,9 @@ internal sealed class Options
             }
         }
 
+        if (options.Remote != null && seen.Overlaps(["--threads", "--kernel", "--weights", "--activations"]))
+            throw new ArgumentException("Configure CPU options on the server when using --remote.");
+        options.Cpu = new CpuOptions(kernel, threads, packed, quantize);
         if (options.Command is "status" or "top")
             options.Remote ??= "http://127.0.0.1:8080/";
         var valid = options.Command switch

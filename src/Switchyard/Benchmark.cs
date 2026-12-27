@@ -16,13 +16,16 @@ internal static class Benchmark
         if (plan.Repeat is { } loop)
             Console.WriteLine($"Loop          {loop.First}-{loop.Last} · {loop.Passes} damped passes · first-pass KV");
         Console.WriteLine($"Block steps   {plan.Steps} per token");
-        DescribeMemory(file, config, plan);
+        Console.WriteLine($"CPU           {options.Cpu}");
+        var bytes = config.WeightBytes(file, plan, options.Cpu);
+        var cache = checked(2L * config.KvWidth * plan.Layers.Length * sizeof(float));
+        Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
         if (options.Command == "plan")
             return;
 
         var prompt = options.Prompt ?? "Once upon a time";
         var clock = Stopwatch.StartNew();
-        var model = new DenseModel(file, plan);
+        var model = new DenseModel(file, plan, options.Cpu);
         Console.WriteLine($"Load          {clock.Elapsed.TotalMilliseconds:F1} ms after reading metadata");
 
         const int runs = 5;
@@ -80,23 +83,5 @@ internal static class Benchmark
     {
         var rate = double.IsNaN(speed) ? "—" : $"{speed:F2} tok/s";
         return $"{first:F1} ms first · {rate} decode · {total:F1} ms total";
-    }
-
-    // Estimates for this runner's dense FP32 arrays, excluding overhead and scratch.
-    private static void DescribeMemory(Gguf file, DenseConfig config, LayerPlan plan)
-    {
-        checked
-        {
-            long width = config.Width;
-            long kv = config.KvWidth;
-            long query = config.QueryWidth;
-            var vocab = file.Get<string[]>("tokenizer.ggml.tokens").Length;
-            var fixedWeights = width + width * vocab * (file.HasTensor("output.weight") ? 2 : 1);
-            var perLayer = width * (2 + 2 * query + 2 * kv + 3L * config.Hidden)
-                + (config.IsQwen3 ? 2L * config.HeadWidth : 0);
-            var bytes = (fixedWeights + perLayer * plan.Layers.Length) * sizeof(float);
-            var cache = 2 * kv * plan.Layers.Length * sizeof(float);
-            Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB FP32 weights · {cache} KV bytes per position");
-        }
     }
 }

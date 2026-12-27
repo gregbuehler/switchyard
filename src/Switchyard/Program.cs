@@ -77,10 +77,10 @@ static async Task<int> MainAsync(string[] args)
         var showLoad = options.Command == "serve" || options.Stats ||
             (options.Prompt == null && !Console.IsInputRedirected);
         if (showLoad)
-            Console.Error.WriteLine($"Loading {name} on CPU...");
+            Console.Error.WriteLine($"Loading {name} on CPU · {options.Cpu}");
         var timer = Stopwatch.StartNew();
         using var file = new Gguf(path);
-        model = new DenseModel(file);
+        model = new DenseModel(file, cpu: options.Cpu);
         if (showLoad)
             Console.Error.WriteLine($"Loaded in {timer.Elapsed.TotalMilliseconds:F0} ms · {model.ContextLength} token context");
     }
@@ -114,7 +114,7 @@ static async Task<int> MainAsync(string[] args)
                     Console.Error.WriteLine(stats ? "Stats on" : "Stats off");
                     continue;
                 case "/info":
-                    Console.Error.WriteLine(remote == null ? $"{name} · CPU · {model!.ContextLength} tokens" : $"{name} · {options.Remote}");
+                    Console.Error.WriteLine(remote == null ? $"{name} · {model!.Cpu} · {model.ContextLength} tokens" : $"{name} · {options.Remote}");
                     continue;
             }
         }

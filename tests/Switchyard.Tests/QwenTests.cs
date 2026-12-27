@@ -53,6 +53,11 @@ public class QwenTests
         Assert.Equal((28, 1024, 2048, 1024, 128),
             (config.Depth, config.Width, config.QueryWidth, config.KvWidth, config.HeadWidth));
         Assert.False(file.HasTensor("output.weight"));
+        var plan = LayerPlan.Create(config.Depth);
+        Assert.Equal(633495552L, config.WeightBytes(file, plan, new CpuOptions()));
+        Assert.Equal(2384199680L, config.WeightBytes(file, plan, new CpuOptions(packed: false)));
+        Assert.Equal(633495552L, config.WeightBytes(file, LayerPlan.Create(config.Depth, loop: "1-2"), new CpuOptions()));
+        Assert.True(config.WeightBytes(file, LayerPlan.Create(config.Depth, skip: "1"), new CpuOptions()) < 633495552L);
         var model = new DenseModel(file);
 
         // Greedy continuation cross-checked with llama.cpp a730967. The selected logits
@@ -79,6 +84,43 @@ public class QwenTests
         Assert.Equal(6313, session.Decode(default).Id);
         AssertClose(16.24158f, session.LastLogits[6313]);
         AssertClose(16.14677f, session.LastLogits[3837]);
+    }
+
+    [QwenFact]
+    public void QuantizedActivationAccuracyOnFixedPrefixes()
+    {
+        using var file = new Gguf(ModelPath);
+        var reference = new DenseModel(file);
+        var quantized = new DenseModel(file, cpu: new CpuOptions(quantize: true));
+        string[] prompts = ["Once upon a time", "Hello 🌍\n你好", "The capital of France is",
+            "def fib(n):\n    return", "What is 2 + 2?", "Once upon a time, there were"];
+        foreach (var text in prompts)
+        {
+            var original = Probabilities(reference, text, out var expected);
+            var approximate = Probabilities(quantized, text, out var actual);
+            Assert.Equal(expected, actual);
+            // Total variation at temperature 1 measures probability mass moved
+            // across the whole vocabulary. A common shift of all logits cancels.
+            double distance = 0;
+            for (var i = 0; i < original.Length; i++)
+                distance += Math.Abs(original[i] - approximate[i]);
+            Assert.InRange(distance / 2, 0, 0.10);
+        }
+
+        static double[] Probabilities(DenseModel model, string prompt, out int winner)
+        {
+            var session = model.CreateSession(prompt, 1);
+            session.Prefill(default);
+            winner = session.Decode(default).Id;
+            var logits = session.LastLogits;
+            var probabilities = new double[logits.Length];
+            double total = 0;
+            for (var i = 0; i < logits.Length; i++)
+                total += probabilities[i] = Math.Exp((double)logits[i] - logits[winner]);
+            for (var i = 0; i < probabilities.Length; i++)
+                probabilities[i] /= total;
+            return probabilities;
+        }
     }
 
     private static void AssertClose(float expected, float actual) =>
