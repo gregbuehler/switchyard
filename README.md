@@ -82,7 +82,7 @@ curl -fL https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2
 dotnet run --project src/Switchyard -c Release -- bench
 ```
 
-See the [CPU decode comparison with llama.cpp](docs/decode-comparison.md), the [initial packed kernel measurements](docs/cpu-comparison.md) and the [earlier layer experiments](docs/qwen3-cpu.md). Use the [CLI shortcut](#run-locally) for subsequent runs.
+See the [Apple silicon comparison with llama.cpp CPU and Metal](docs/apple-silicon.md), the [Ryzen and M1 Pro CPU comparison](docs/decode-comparison.md), the [initial packed kernel measurements](docs/cpu-comparison.md) and the [earlier layer experiments](docs/qwen3-cpu.md). Use the [CLI shortcut](#run-locally) for subsequent runs.
 
 ```sh
 switchyard plan Qwen3-0.6B-Q8_0

@@ -1,5 +1,7 @@
 # CPU decode after worker reuse
 
+The [follow-up on Apple silicon](apple-silicon.md) measures the eight-row NEON kernels and compares llama.cpp on CPU and Metal. This earlier comparison used a CPU-only build of llama.cpp.
+
 With eight Ryzen threads and 24 output tokens, Switchyard improved from **45.28 to 59.06 tokens/s** with Q8 activations. llama.cpp reached **52.65 tokens/s** in the same comparison. With default FP32 activations, Switchyard reached **55.14 tokens/s**. The FP32 completion still took about 7 ms longer than llama.cpp including prompt evaluation.
 
 The Q8 lead narrowed at 64 tokens. Four threads also beat eight for the short Ryzen Q8 run. The M1 Pro improved substantially but the reference retained the higher pooled median at each thread count. These are measurements of one prompt on two CPUs.
