@@ -16,6 +16,8 @@ The current transformer uses pre-normalization, full-width unscaled rotary embed
 
 For a candidate such as a DeepSeek export, check for latent attention, shared experts, per-layer changes in routing and alternative scoring or scaling. An export with any unsupported operation needs corresponding math, memory accounting and validation. Registering an alias for a familiar family could yield plausible but incorrect output. The [support table](../../README.md#compatibility) lists only implemented families.
 
+[Granite](granite.md) illustrates how to reuse the expert scheduler with a different pre-tokenizer, rotary layout and per-expert width convention. Use `ModelArchitecture.ReadScales` for architecture-specific embedding, attention, residual and logit factors. Check the same math in serial execution, batched prefill and draft verification.
+
 ## Register a compatible decoder
 
 The [offline example](../../tests/Switchyard.Tests/ArchitectureTests.cs) registers a synthetic family in one loader. It combines split-half rotation, no head normalization, a renamed query projection and a SentencePiece chat adapter. It also checks the rejection paths. Run it with `dotnet test -c Release --filter FullyQualifiedName~ArchitectureTests`.

@@ -49,6 +49,8 @@ internal sealed partial class TransformerModel
                 products[t].Prepare(lanes[t].X, new CpuMatVec.Projection(owner.output, scores));
             }
             CpuMatVec.ProjectBatch(products, inputs.Length);
+            for (var t = 0; t < inputs.Length; t++)
+                Scale(verificationLogits[t], owner.scales.Logits);
             return verificationLogits;
         }
 
@@ -107,7 +109,7 @@ internal sealed partial class TransformerModel
             }
             for (var t = 0; t < batchLength; t++)
             {
-                AddResidual(lanes[t].X, lanes[t].Projected);
+                owner.AddResidual(lanes[t].X, lanes[t].Projected);
                 owner.Normalize(lanes[t].X, owner.outputNorm, lanes[t].X);
             }
         }
@@ -139,7 +141,7 @@ internal sealed partial class TransformerModel
                     case Stage.DeviceInput:
                     case Stage.QueryKeyValue:
                         if (layerIndex > 0)
-                            AddResidual(x.X, x.Projected);
+                            owner.AddResidual(x.X, x.Projected);
                         owner.Normalize(x.X, layer.AttentionNorm, x.Normalized);
                         if (stage == Stage.DeviceInput)
                             break;
@@ -156,7 +158,7 @@ internal sealed partial class TransformerModel
                         break;
                     case Stage.DeviceFeedForward:
                     case Stage.GateUp:
-                        AddResidual(x.X, x.Projected);
+                        owner.AddResidual(x.X, x.Projected);
                         owner.Normalize(x.X, layer.FeedForwardNorm, x.Normalized);
                         if (stage == Stage.DeviceFeedForward)
                             break;

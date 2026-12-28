@@ -26,6 +26,9 @@ public class CudaTests
             Assert.Throws<ArgumentException>(() => Reserve(257, long.MaxValue));
             Assert.Throws<ArgumentException>(() => Reserve(16, 4096));
             Assert.Equal(4096, Reserve(16, 4097));
+            var q8 = new CpuOptions(kvPrecision: KvPrecision.Q8);
+            Assert.Equal(0, CudaBackend.KvReservation(new(), config, plan, q8));
+            Assert.Throws<ArgumentException>(() => CudaBackend.KvReservation(new(KvTokens: 16), config, plan, q8));
             CudaPlacementPreview Plan(long cap, int tokens) =>
                 CudaPlacementPreview.Create(file, config, plan, cpu, new(WeightLimit: cap, KvTokens: tokens));
             Assert.Throws<ArgumentException>(() => Plan(4097, 16));
@@ -54,8 +57,10 @@ public class CudaTests
                 Assert.Equal(135 * gpu.KvBytesPerToken, gpu.Cuda!.Stats.KvBytes);
                 var prefix = string.Concat(Enumerable.Repeat("ABC", 44));
                 var a = Start(prefix);
+                var before = gpu.Cuda.Stats.UploadedBytes;
                 var b = Start(prefix + "B");
                 Assert.Equal(132, b.Device.CachedTokens);
+                Assert.InRange(gpu.Cuda.Stats.UploadedBytes - before, 1, 132 * gpu.KvBytesPerToken - 1);
                 for (var i = 0; i < 7; i++)
                 {
                     Step(a.Host, a.Device);

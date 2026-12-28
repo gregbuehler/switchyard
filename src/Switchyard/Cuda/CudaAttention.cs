@@ -61,7 +61,7 @@ internal sealed unsafe partial class CudaBackend
     private ulong kvArena;
     private nint prepareHeads, attendHeads;
     private long attentionTokens;
-    private (object? Owner, int End)[] mirrors = [];
+    private (KvCache.Origin? Owner, int End)[] mirrors = [];
     public int KvTokens { get; private set; }
     public long KvBytes { get; private set; }
 
@@ -69,11 +69,13 @@ internal sealed unsafe partial class CudaBackend
     {
         if (options.KvTokens == 0)
             return 0;
+        if (cpu.TiledAttention)
+            throw new ArgumentException("--tiled-attention requires host attention. Remove --cuda-kv.");
         if (options.KvTokens < 0 || options.KvTokens > config.Context || config.Architecture.Attention is not
             { Rotary: RotaryLayout.SplitHalf, NormalizeHeads: true } ||
-            config.HeadWidth > 256 || cpu.HalfCache || plan.Repeat != null)
+            config.HeadWidth > 256 || cpu.KvPrecision != KvPrecision.Float32 || plan.Repeat != null)
             throw new ArgumentException("CUDA KV needs split-half RoPE, normalized query/key heads, FP32 KV, head width up to 256, no loops and a window within context.");
-        var bytes = checked(KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, false) * options.KvTokens);
+        var bytes = checked(KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, KvPrecision.Float32, config.KvHeads) * options.KvTokens);
         if (options.WeightLimit is long cap && bytes >= cap)
             throw new ArgumentException("CUDA KV leaves no budget for weights.");
         return bytes;
@@ -90,21 +92,22 @@ internal sealed unsafe partial class CudaBackend
         KvTokens = tokens;
         KvBytes = bytes;
         Budget -= bytes;
-        mirrors = new (object?, int)[layers];
+        mirrors = new (KvCache.Origin?, int)[layers];
     }
 
     private ulong History(int index) => kvArena + (ulong)(index * (KvBytes / mirrors.Length));
 
     internal void RestoreKv(int index, KvCache cache, int position, int width)
     {
-        var valid = mirrors[index] == (cache.Identity, position);
+        var (owner, end) = mirrors[index];
+        var resident = cache.Identity.Reusable(owner, end, position);
         mirrors[index] = default;
-        if (position == 0 || valid)
+        if (resident == position)
             return;
         // Upload the prefix in bounded pieces through the same pinned
         // buffer. The wait protects it from reuse until each DMA completes.
         var stride = 2 * width;
-        for (var t = 0; t < position;)
+        for (var t = resident; t < position;)
         {
             var count = Math.Min(capacity / stride, position - t);
             cache.CopyInterleaved(t, Host(0, count * stride));

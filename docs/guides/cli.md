@@ -26,6 +26,8 @@ The URL port is the Switchyard port on the remote loopback interface. The client
 
 ## Find and run a model
 
+- `tune MODEL [PROMPT]` measures greedy inference and [saves a local profile](tuning.md). Add `--tuned` to local `plan`, `run`, `serve` or `bench` to apply it. Approximate activations require a separate `--activations q8`.
+- `serve MODEL --queue-size N` allows [up to N requests to wait](http-api.md#request-queue) behind one active generation. The default is zero.
 - `bench` without a model prefers the Qwen3-0.6B Q8_0 reference fixture if installed. Otherwise it uses the same model selection as `run`. Specify a path to make scripts reproducible.
 - `list` scans `./models` for GGUF files. Pass an exact path to use a file elsewhere. `inspect MODEL` shows the architecture ID, tokenizer and detected chat capabilities. `plan MODEL` checks tensor shapes and estimates storage.
 - `run MODEL PROMPT` generates a single completion. Omit the prompt for a terminal session or pipe text on stdin. Omit the model to use the only available file or choose from a terminal picker.
@@ -36,6 +38,8 @@ The URL port is the Switchyard port on the remote loopback interface. The client
 `run --chat` uses the loaded model’s [chat template](../../src/Switchyard/Chat/ChatTemplate.cs) or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Each turn supplies the complete history. The engine can reuse an identical token prefix. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
 
 ## Answer formats and comparisons
+
+Use `run MODEL PROMPT --json-schema FILE` to [generate structured JSON](structured-output.md) locally with direct chat. This option also works with a local interactive session.
 
 Use `run --format integer` or `run --format time` for local direct Qwen chat. With task files, `bench --tasks tests/qwen-formats.json --effort none --constrain` enables the format declared on each turn. See [strict scoring and comparisons](../benchmarks/correctness.md) for examples and exit codes.
 
@@ -68,13 +72,13 @@ In the final command the warm-up populates the cache. The prefill timer includes
 
 Chat and task runs default to 256 generated tokens. Round shares down with a minimum of two tokens for the opening and closing markers when thinking is enabled. Nonzero effort needs at least three output tokens. The ceiling controls the block length. The model can still give a long answer or run out of space.
 
-`none` is the chat default. Hybrid Qwen3 templates supply an empty thinking block. The direct Coder template starts at the assistant marker and rejects positive effort. With positive effort the engine counts generated markers and any forced transition inside the allowance. Near the limit it commits a short final-answer instruction and the closing marker through the normal token and KV path. Small allowances that cannot spare half their space for the transition use only the closing marker. This follows the budget-control approach in the [Qwen3 technical report](https://arxiv.org/html/2505.09388v1). The instruction is in English. `--stats` reports the block size and time to first visible text.
+`none` is the chat default. Hybrid Qwen3 templates supply an empty thinking block. The direct Coder and Granite templates start at the assistant marker and reject positive effort. With positive effort the engine counts generated markers and any forced transition inside the allowance. Near the limit it commits a short final-answer instruction and the closing marker through the normal token and KV path. Small allowances that cannot spare half their space for the transition use only the closing marker. This follows the budget-control approach in the [Qwen3 technical report](https://arxiv.org/html/2505.09388v1). The instruction is in English. `--stats` reports the block size and time to first visible text.
 
 For compatibility `--thinking off` is direct and `--thinking on` allows thinking up to the full generation limit. Choose one control per request. The percentages are Switchyard policy. They make no assumption about other providers' internal token allocations.
 
 ## Sampling
 
-The [sampler](../../src/Switchyard/Runtime/Sampler.cs) belongs to a single session. Local and remote `run` and `bench` accept these options. Direct and thinking columns follow the [Qwen3 recommendations](https://huggingface.co/Qwen/Qwen3-0.6B). An explicit value overrides just that column entry.
+The [sampler](../../src/Switchyard/Runtime/Sampler.cs) belongs to a single session. Local and remote `run` and `bench` accept these options. Direct and thinking columns follow the [Qwen3 recommendations](https://huggingface.co/Qwen/Qwen3-0.6B). An explicit value overrides just that column entry. Granite direct chat defaults to greedy selection.
 
 | Option | Raw | Direct chat | Thinking chat | Meaning |
 | --- | ---: | ---: | ---: | --- |
@@ -121,7 +125,8 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--cache-continuations` | Off | Reuse [completed direct answers](prompt-cache.md#completed-answers) within the explicit prompt cache budget. |
 | `--cuda-kv N` | Off | Reserve the first N positions of [compatible FP32 attention](cuda.md#device-attention) on the GPU, within the combined device weight and KV budget. |
 | `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
-| `--kv-cache f32` | FP32 | `f16` stores past keys and values in half the space. Attention still accumulates in FP32. Rounding can change logits. |
+| `--kv-cache f32` | FP32 | `f16` halves history storage. [`q8`](long-context.md) stores signed bytes and one FP32 scale per group of up to 32 channels. Attention still accumulates in FP32. Either mode can change logits. |
+| `--tiled-attention` | Off | [Online softmax](long-context.md#bound-attention-scratch) limits CPU score buffers to 128 positions per query. This can change rounding. Incompatible with `--cuda-kv` and `--tuned`. |
 
 [CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. With `--cuda-kv`, the cap includes device KV. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
 

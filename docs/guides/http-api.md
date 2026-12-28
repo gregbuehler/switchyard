@@ -1,6 +1,6 @@
 # HTTP API
 
-The [inference service](examples.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. The [Qwen3-Coder adapter](../architecture/moe.md) handles direct text chat. Models without a supported chat adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. The switchable Qwen3 template supports [function calls](#function-calling) in JSON and SSE. Other adapters return `400 unsupported_tools` for active tools or tool history.
+The [inference service](examples.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. The [Qwen3-Coder](coder-tools.md) and [Granite](../architecture/granite.md) adapters support direct text chat. Models without a supported chat adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. The switchable Qwen3 and supported Qwen3-Coder templates support [function calls](#function-calling) in JSON and SSE. Other adapters return `400 unsupported_tools` for active tools or tool history.
 
 **Effort.** For Qwen3, `reasoning_effort` accepts `none` (default), `minimal`, `low`, `medium`, `high` or `xhigh`. Switchyard maps these to [fractions of the output limit](cli.md#effort). With `"max_completion_tokens": 128` and `"reasoning_effort": "medium"`, the thinking block can use at most 64 tokens. The legacy `enable_thinking` boolean works alone. True permits the model to spend the entire output allowance on thinking. False requests direct answers.
 
@@ -22,6 +22,10 @@ The model ID names a configured model. The host owns paths, device selection, me
 The [service monitor](cli.md#watch-a-service) uses a separate, optional `GET /switchyard/v1/status` endpoint enabled by `--monitor`. Inference works with monitoring disabled. A monitored benchmark exposes only this status route on its own port. The optional `benchmark` field describes its current step. `cpuSettings`, `cuda.placement` and `cuda.budget` describe the loaded model. `cuda.budget` reports the remaining weight budget in bytes after reserving device KV.
 
 The host owns [inference controls](../research/inference-options.md). Give an altered target its own model ID and verify each advertised capability again. Draft verification is currently limited to local benchmarks. Reject engine-specific controls in chat requests. Only committed tokens count toward generated usage or enter text decoding, stop matching, and tool-call parsing. A rejected proposal can never trigger a client tool.
+
+## Request queue
+
+`serve --queue-size 2 --monitor` allows two requests to wait behind a single active generation. The range is 0 to 128. Zero is the default and returns `429 server_busy` immediately when busy. The host reads the request JSON, admits waiting requests in arrival order and creates a session only after acquiring the slot. A full queue returns the same 429. Disconnecting cancels a wait. Status reports `queued` and `queueCapacity`, and `top` shows the counts when queueing is enabled.
 
 ## Prompt caching
 
@@ -52,15 +56,19 @@ Enable this feature only for trusted callers. Keys are client-supplied and provi
 
 - Require `model` and a nonempty `messages` array. Qwen3 accepts one optional leading `system` or `developer` instruction, followed by alternating `user` and `assistant` messages ending with a user. Developer maps to system. Accept strings and ordered arrays of text parts. Preserve whitespace and render the model's template once. Prior assistant messages contribute only the answer after any closing `</think>`. Reject embedded Qwen role and end markers. The caller supplies prior turns on each request.
 - Accept a positive integer `max_completion_tokens` or the legacy `max_tokens`. Reject requests supplying both. Count the rendered prompt, including tool schemas, against the effective context. Reject explicit limits that cannot fit. If omitted, use the smaller of the configured output default and remaining context. Reject a prompt that leaves no output space.
-- For greedy tests use `temperature: 0`. Accept `temperature` from 0 to 2, `top_p` in (0, 1], and a signed 32-bit `seed`. Switchyard extensions `top_k`, `min_p`, `rng` and `repetition_penalty` use the [CLI ranges and profiles](cli.md#sampling). Direct chat defaults to temperature 0.7, top-p 0.8 and top-k 20. Thinking uses 0.6, 0.95 and 20. Raw completion defaults to greedy.
+- For greedy tests use `temperature: 0`. Accept `temperature` from 0 to 2, `top_p` in (0, 1], and a signed 32-bit `seed`. Switchyard extensions `top_k`, `min_p`, `rng` and `repetition_penalty` use the [CLI ranges and profiles](cli.md#sampling). Direct Qwen chat defaults to temperature 0.7, top-p 0.8 and top-k 20. Thinking uses 0.6, 0.95 and 20. Granite and raw completion default to greedy.
 - Accept `stop` as one nonempty string or a list of up to four. Withhold possible stop prefixes across token boundaries so the matched sequence never appears in the output.
 - Accept `n: 1` and `store: false`. Treat null optional settings as omitted. Reject unsupported generation controls explicitly. Responses API, Anthropic Messages, multimodal input, and persistent conversation storage are separate extensions.
 
+## Structured output
+
+Set `response_format.type` to `json_schema` with a named schema for constrained direct chat in JSON or SSE. The [structured output guide](structured-output.md) lists supported types, token budget rules and examples. Use `text` or omit `response_format` for ordinary chat.
+
 ## Function calling
 
-The [Qwen3 adapter](../../src/Switchyard/Models/Qwen/QwenTools.cs) reads the fixed instructions around function definitions from the GGUF's switchable hybrid template. It recognizes Qwen3's JSON calls inside `<tool_call>` markers. The Coder XML format and models without a matching template remain unsupported. Check the served model's capability before relying on a function exchange. Model discovery lists IDs.
+The [Qwen3 adapter](../../src/Switchyard/Models/Qwen/QwenTools.cs) reads the fixed instructions around function definitions from the GGUF's switchable hybrid template. It recognizes Qwen3's JSON calls inside `<tool_call>` markers. The [Coder adapter](coder-tools.md) handles the native XML format in matching Qwen3-Coder templates. Check the served model's capability before relying on a function exchange. Model discovery lists IDs.
 
-Switchyard never executes functions. The caller validates the returned arguments against its schema, authorizes the operation and supplies each result by ID. The service checks the name and object syntax only.
+Switchyard never executes functions. The caller validates the returned arguments against its schema, authorizes the operation and supplies each result by ID. Both adapters check names, argument syntax and supported parameter constraints. For `function.strict: true`, use a closed object from the [supported schema subset](structured-output.md#supported-schema). Unsupported strict definitions fail with `400 unsupported_option` before decoding. The model generates native calls freely. The server validates the complete set before exposing any call.
 
 1. **Offer.** Accept `tools` entries of type `function` with a unique name, optional description, and JSON Schema parameters. `tool_choice` defaults to `auto` with tools and `none` otherwise. In `auto` the model may answer normally. In `none` withhold function definitions and emit no calls for that turn. A text-only model rejects requests for active tools or tool history with `400 unsupported_tools`.
 2. **Call.** Parse the model's native output in its adapter, including delimiters split across tokens. Validate the name against the offered functions and parse the arguments as a JSON object before exposing a call. Give each call a unique ID. In JSON return `message.tool_calls` and `finish_reason: "tool_calls"`. Arguments on the wire are a JSON **string**.
@@ -106,7 +114,7 @@ If the model requests `lookup`, the client runs it and appends the assistant cal
 ]
 ```
 
-Function names must contain 1–64 ASCII letters, digits, underscores or hyphens. Multiple calls receive separate IDs. The adapter pairs out-of-order results with the original calls by ID and renders them in call order. With `parallel_tool_calls: false` a second generated call fails the entire set. The server rejects `tool_choice: "required"`, named choices and strict schemas before generation. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
+Function names must contain 1–64 ASCII letters, digits, underscores or hyphens. Multiple calls receive separate IDs. The adapter pairs out-of-order results with the original calls by ID and renders them in call order. With `parallel_tool_calls: false` a second generated call fails the entire set. The server rejects `tool_choice: "required"` and named choices before generation. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
 
 ## Response and failure semantics
 
@@ -116,7 +124,7 @@ Use a stable `id`, `created`, `model` and choice index `0` throughout the respon
 - **Streaming** — Send `text/event-stream` events as `data: <JSON>` followed by a blank line. Use `object: "chat.completion.chunk"`, start with the assistant role, and emit `delta.content` as complete UTF-8 text becomes available. Emit validated calls in `delta.tool_calls` with a zero-based call index, ID, type, name, and arguments.
 - **Call validation** — Buffer all calls for the turn until the full set passes validation. Keep native call delimiters and arguments out of `content`. If the output limit interrupts a call, discard the entire set and finish with `length`. Malformed generated arguments, an unoffered name, or too many calls fail the turn with `invalid_tool_call`. Neither case exposes executable calls.
 - **Completion** — Finish with `stop` for EOS or a stop sequence, `length` for the output limit, or `tool_calls` for complete calls. With `stream_options.include_usage: true`, send a final usage chunk with `choices: []`. End successful streams with `data: [DONE]` and a blank line.
-- **Errors before streaming** — Return an `error` object containing `message`, `type`, `param` and `code`. Use `400` for malformed input, context overflow, invalid history, or unsupported options, `404 model_not_found` for an unknown model, `429` for a busy generation slot, and `500` for invalid model output or internal failures.
+- **Errors before streaming** — Return an `error` object containing `message`, `type`, `param` and `code`. Use `400` for malformed input, context overflow, invalid history, or unsupported options, `404 model_not_found` for an unknown model, `429` when no slot or queue space remains, and `500` for invalid model output or internal failures.
 - **Errors after headers** — When possible, send one `data:` event with the same JSON error envelope and close the stream without a successful finish or `[DONE]`. Cancel generation on disconnect and release request state. Discard incomplete calls.
 
 ## Acceptance tests
@@ -134,6 +142,6 @@ The OpenAI JavaScript SDK 7.82.1 and Pi 1.12.0 were checked against a temporary 
 
 The same SDK passed discovery, one-message JSON and streaming completions, matching usage, and the unsupported-tools error against the actual TinyStories service. Against Qwen3-0.6B Q8_0 it also passed a two-turn history with developer instructions and text parts, seeded JSON and SSE equivalence, visible stops, hidden reasoning and invalid options. These are protocol checks. Model answer quality is measured [separately](../benchmarks/archive/qwen-quality.md).
 
-Pi 1.12.0 streamed a text reply against the same Qwen3 host using `openai-completions`, the `/v1` base URL, the served model ID, a 40,960-token context and a 64-token output cap. This check used `--no-tools --no-session`. The full Pi CLI read-tool check remains pending.
+Pi 1.12.0 streamed a text reply against the same Qwen3 host using `openai-completions`, the `/v1` base URL, the served model ID, a 40,960-token context and a 64-token output cap. This check used `--no-tools --no-session`. The [Pi CLI read/edit check](coder-tools.md#pi-cli-check) uses Qwen3-Coder.
 
 Using the Qwen3-0.6B Q8_0 service with the example request, OpenAI JavaScript SDK 7.82.1 received the lookup in JSON and SSE, then supplied fresh results (`mauve` and `lavender`) by ID. Both final answers contained the supplied values. Pi’s `@earendil-works/pi-ai` 1.12.0 `openai-completions` provider completed a streamed exchange with the client-provided value `indigo`. The [function tests](../../tests/Switchyard.Tests/FunctionTests.cs) cover a real Qwen3 exchange, a scripted GGUF, malformed or truncated output, parallel calls, ordinary answers and split delimiters.

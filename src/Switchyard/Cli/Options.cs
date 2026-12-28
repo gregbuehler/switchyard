@@ -8,8 +8,9 @@ internal sealed class Options
         Switchyard · local GGUF inference
           switchyard list
           switchyard inspect <model>
-          switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--format integer|time] [--max-tokens N] [--stats] [--remote name-or-URL]
+          switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--format integer|time | --json-schema FILE] [--max-tokens N] [--stats] [--remote name-or-URL]
           switchyard plan <model> [layer options]
+          switchyard tune <model> [prompt] [--max-tokens N] [--runs N] [--cuda-mib N]
           switchyard pack <model> --expert-map map.json --output mixed.gguf
           switchyard bench <model> --expert-map candidates.json --expert-sweep texts.json --select-layers N --output map.json
           switchyard bench [model] [prompt] [--max-tokens N] [--profile] [--monitor] [layer options]
@@ -19,7 +20,7 @@ internal sealed class Options
           switchyard bench [model] --tasks cases.json [--effort LEVEL] [--constrain] [--report results.json]
           switchyard compare <baseline.json> <candidate.json>
           switchyard bench <target> [prompt] --draft-model <draft> [--draft-tokens N]
-          switchyard serve <model> [--model-id ID] [--port PORT] [--monitor]
+          switchyard serve <model> [--model-id ID] [--port PORT] [--monitor] [--queue-size N]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
           switchyard top [--remote name-or-URL]
@@ -37,8 +38,10 @@ internal sealed class Options
         Run and bench sampling options (chat uses sampling presets, 0 temperature is greedy)
           --temperature 0..2   --top-k N   --top-p P   --min-p P   --repeat-penalty R   --seed N
           --rng dotnet|mt19937              sampling random stream (default dotnet)
-        The service listens on 127.0.0.1:8080 by default. Use a service root URL.
+        The service listens on 127.0.0.1:8080 by default. --queue-size accepts 0 (default) to 128 waiting requests.
         Local execution options for run, serve, plan and bench
+          --tuned                          reuse measured settings for this model and hardware
+                                           add --activations q8 to opt into matching approximate trials
           --threads N                      maximum workers (default up to 4)
           --batch-size N                   prompt tokens per batch (1 to 128, default 32)
           --prompt-cache N|auto            total retained prefix tokens (0 disables)
@@ -65,7 +68,8 @@ internal sealed class Options
           --kernel auto|scalar|neon|avx2    default auto
           --weights packed|f32              keep quantized weights packed by default
           --activations f32|q8              Q8 is approximate and requires packed weights
-          --kv-cache f32|f16                store prior keys and values in FP32 (default) or FP16
+          --kv-cache f32|f16|q8             store prior keys and values in FP32 (default), FP16 or Q8
+          --tiled-attention                 bound CPU score scratch using online softmax (experimental)
         Experimental layer options for plan and bench only, numbered from zero
           --skip-layers 1,3    or    --loop-layers 1-3 [--iterations 2]
         """;
@@ -76,6 +80,9 @@ internal sealed class Options
     public string? ModelId { get; private set; }
     public int? Limit { get; private set; }
     public int Port { get; private set; } = 8080;
+    public int QueueSize { get; private set; }
+    public bool Tuned { get; private set; }
+    public string? JsonSchema { get; private set; }
     public string? Remote { get; private set; }
     public bool Stats { get; private set; }
     public bool Profile { get; private set; }
@@ -135,12 +142,19 @@ internal sealed class Options
     public CpuOptions Cpu { get; private set; } = Defaults;
     private static readonly CpuOptions Defaults = new();
 
+    public void ApplyTuning(TuningProfile profile)
+    {
+        Cpu = profile.Select(Cpu.Quantize);
+        if (Cuda != null)
+            Cuda = Cuda with { ExpectedResidency = profile.Residency };
+    }
+
     public static Options Parse(string[] args)
     {
         static int LimitOf(string value) => int.TryParse(value, out var n) && n > 0
             ? n : throw new ArgumentException("The token limit must be a positive integer.");
 
-        if (args[0] is not ("run" or "list" or "inspect" or "serve" or "status" or "top" or "bench" or "plan" or "pack"))
+        if (args[0] is not ("run" or "list" or "inspect" or "serve" or "status" or "top" or "bench" or "plan" or "pack" or "tune"))
         {
             if (args.Length is < 2 or > 3 || args[0].StartsWith('-'))
                 throw new ArgumentException("Unknown command or missing prompt.");
@@ -154,12 +168,19 @@ internal sealed class Options
         }
 
         var options = new Options { Command = args[0] };
+        var tuning = options.Command == "tune";
+        if (tuning)
+        {
+            options.Limit = 16;
+            options.Runs = 3;
+        }
         var positional = new List<string>();
         int? threads = null;
         var kernel = CpuKernel.Auto;
         var packed = true;
         var quantize = false;
-        var halfCache = false;
+        var kvPrecision = KvPrecision.Float32;
+        var tiledAttention = false;
         var batchSize = CpuOptions.DefaultBatchSize;
         var cpuCommand = options.Command is "run" or "serve" or "plan" or "bench";
         var seen = new HashSet<string>();
@@ -189,17 +210,19 @@ internal sealed class Options
             var sampling = options.Sampling;
             switch (flag)
             {
+                case "--tuned" when cpuCommand: options.Tuned = true; break;
+                case "--tiled-attention" when cpuCommand: tiledAttention = true; break;
                 case "--batch-size" when cpuCommand: batchSize = Integer(); break;
-                case "--cuda" when cpuCommand: options.Cuda ??= new(); break;
+                case "--cuda" when cpuCommand || tuning: options.Cuda ??= new(); break;
                 case "--cuda-kv" when cpuCommand:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { KvTokens = Integer() };
                     if (options.Cuda.KvTokens <= 0)
                         throw new ArgumentException("Use a positive CUDA KV position count.");
                     break;
-                case "--cuda-graphs" when cpuCommand:
+                case "--cuda-graphs" when cpuCommand || tuning:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Graphs = true };
                     break;
-                case "--cuda-placement" when cpuCommand:
+                case "--cuda-placement" when cpuCommand || tuning:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Placement = CudaPlacementPlanner.Parse(Value()) };
                     break;
                 case "--measure-costs" when options.Command == "bench": options.MeasureCosts = Value(); break;
@@ -215,12 +238,12 @@ internal sealed class Options
                 case "--expert-sweep" when options.Command == "bench": options.ExpertSweep = Value(); break;
                 case "--save-routes" when options.Command == "bench": options.SaveRoutes = Value(); break;
                 case "--eval-routes" when options.Command == "plan": options.EvalRoutes = Value(); break;
-                case "--cuda-device" when cpuCommand:
+                case "--cuda-device" when cpuCommand || tuning:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Device = Integer() };
                     if (options.Cuda.Device < 0)
                         throw new ArgumentException("Expected a nonnegative CUDA device ordinal.");
                     break;
-                case "--cuda-mib" when cpuCommand:
+                case "--cuda-mib" when cpuCommand || tuning:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { WeightLimit = (long)Integer() << 20 };
                     if (options.Cuda.WeightLimit <= 0)
                         throw new ArgumentException("Expected a positive CUDA weight budget in MiB.");
@@ -259,7 +282,7 @@ internal sealed class Options
                 case "--report" when options.Command == "bench": options.Report = Value(); break;
                 case "--draft-model" when options.Command == "bench": options.DraftModel = Value(); break;
                 case "--draft-tokens" when options.Command == "bench": options.DraftTokens = LimitOf(Value()); break;
-                case "--runs" when options.Command == "bench":
+                case "--runs" when options.Command is "bench" or "tune":
                     options.Runs = Integer();
                     if (options.Runs is < 1 or > 1000)
                         throw new ArgumentException("Use 1 to 1000 timed runs.");
@@ -294,11 +317,12 @@ internal sealed class Options
                     };
                     break;
                 case "--kv-cache" when cpuCommand:
-                    halfCache = Value() switch
+                    kvPrecision = Value() switch
                     {
-                        "f32" => false,
-                        "f16" => true,
-                        _ => throw new ArgumentException("Use --kv-cache f32 or f16.")
+                        "f32" => KvPrecision.Float32,
+                        "f16" => KvPrecision.Float16,
+                        "q8" => KvPrecision.Q8,
+                        _ => throw new ArgumentException("Use --kv-cache f32, f16 or q8.")
                     };
                     break;
                 case "--stats" when options.Command == "run": options.Stats = true; break;
@@ -315,11 +339,15 @@ internal sealed class Options
                     options.AnswerFormat = Value();
                     options.Chat = true;
                     break;
+                case "--json-schema" when options.Command == "run":
+                    options.JsonSchema = Value();
+                    options.Chat = true;
+                    break;
                 case "--constrain" when options.Command == "bench": options.Constrain = true; break;
                 case "--tasks" when options.Command == "bench": options.Tasks = Value(); break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
                 case "--metal-output" when options.Command == "bench": options.MetalOutput = true; break;
-                case "--max-tokens" when options.Command is "run" or "bench": options.Limit = LimitOf(Value()); break;
+                case "--max-tokens" when options.Command is "run" or "bench" or "tune": options.Limit = LimitOf(Value()); break;
                 case "--skip-layers" when options.Command is "plan" or "bench": options.Skip = Value(); break;
                 case "--loop-layers" when options.Command is "plan" or "bench": options.Loop = Value(); break;
                 case "--iterations" when options.Command is "plan" or "bench":
@@ -327,6 +355,11 @@ internal sealed class Options
                         ? passes : throw new ArgumentException("Use at least two iterations.");
                     break;
                 case "--model-id" when options.Command == "serve": options.ModelId = Value(); break;
+                case "--queue-size" when options.Command == "serve":
+                    options.QueueSize = Integer();
+                    if (options.QueueSize is < 0 or > 128)
+                        throw new ArgumentException("Use --queue-size 0 to 128.");
+                    break;
                 case "--monitor" when options.Command is "serve" or "bench": options.Monitor = true; break;
                 case "--json" when options.Command == "status": options.Json = true; break;
                 case "--port" when options.Command is "serve" or "bench":
@@ -340,6 +373,17 @@ internal sealed class Options
             }
         }
 
+        if (options.JsonSchema != null && (options.Remote != null || options.Thinking == true || options.AnswerFormat != null))
+            throw new ArgumentException("Use --json-schema for direct local chat without --format.");
+        if (tiledAttention && options.Cuda?.KvTokens > 0)
+            throw new ArgumentException("--tiled-attention requires host attention. Remove --cuda-kv.");
+        if (options.Tuned && (options.Remote != null || options.ExpertMap != null || options.MetalOutput ||
+            options.DraftModel != null || options.Skip != null || options.Loop != null || options.Cuda?.KvTokens > 0 ||
+            seen.Overlaps(["--threads", "--batch-size", "--kernel", "--weights", "--kv-cache", "--tiled-attention"])))
+            throw new ArgumentException("Use --tuned with the original local model and no manual CPU or KV settings except --activations.");
+        if ((tuning || options.Tuned) && options.Cuda is { } gpu &&
+            (gpu.WeightLimit == null || gpu.Placement is not (CudaPlacement.RoundRobin or CudaPlacement.Contiguous)))
+            throw new ArgumentException("GPU tuning requires --cuda-mib and round-robin or contiguous placement.");
         if (options.Command == "pack" && (options.ExpertMap == null || options.Output == null ||
             !options.Output.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Use pack MODEL --expert-map MAP --output NEW.gguf.");
@@ -389,10 +433,10 @@ internal sealed class Options
             throw new ArgumentException("Use --compare-maps MAP1,MAP2 with --expert-sweep and a held-out corpus.");
         if (options.ExpertSweep != null && (options.ExpertMap == null || positional.Count != 1 ||
             seen.Except(["--expert-sweep", "--select-layers", "--output", "--compare-maps", "--expert-map", "--report", "--threads", "--kernel",
-                "--activations", "--kv-cache", "--batch-size", "--monitor", "--port"]).Any()))
+                "--activations", "--kv-cache", "--tiled-attention", "--batch-size", "--monitor", "--port"]).Any()))
             throw new ArgumentException("Use bench MODEL --expert-map MAP --expert-sweep CORPUS with CPU options and optional --report.");
         if (options.Remote != null && (options.Cuda != null || options.ExpertMap != null || cacheOption ||
-            seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--batch-size"])))
+            seen.Overlaps(["--threads", "--kernel", "--weights", "--activations", "--kv-cache", "--tiled-attention", "--batch-size"])))
             throw new ArgumentException("Configure execution options on the server when using --remote.");
         if (options.AnswerFormat is { } format && (!NumericVocabulary.SupportsFormat(format) || options.Thinking == true || options.Remote != null))
             throw new ArgumentException("Use --format integer or time for direct local chat.");
@@ -416,7 +460,7 @@ internal sealed class Options
         if (options.Tasks != null)
             options.Limit ??= TransformerModel.ChatLimit;
         options.Reasoning.Limit(options.Limit ?? TransformerModel.ChatLimit);
-        options.Cpu = new CpuOptions(kernel, threads, packed, quantize, halfCache, batchSize);
+        options.Cpu = new CpuOptions(kernel, threads, packed, quantize, kvPrecision, batchSize, tiledAttention);
         if (options.MetalOutput && !packed)
             throw new ArgumentException("--metal-output requires packed Q8_0 vocabulary weights.");
         if (options.Command is "status" or "top")
@@ -424,6 +468,7 @@ internal sealed class Options
         var valid = options.Command switch
         {
             "run" or "bench" => positional.Count <= 2,
+            "tune" => positional.Count is 1 or 2,
             "inspect" or "serve" or "plan" or "pack" => positional.Count == 1,
             _ => positional.Count == 0
         };

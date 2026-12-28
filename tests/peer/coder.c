@@ -1,4 +1,4 @@
-// Offline reference generator for Qwen3-Coder Q4_K_M, linked only by hand
+// Offline reference generator for Qwen3-Coder and Granite MoE, linked only by hand
 // against llama.cpp b13729 (CPU). See docs/benchmarks/correctness.md for reproduction.
 #include "llama.h"
 #include <stdio.h>
@@ -6,7 +6,16 @@
 #include <string.h>
 #include <math.h>
 
+#ifdef GRANITE
+enum { layers = 24, ranks = 8, steps = 16, top = 8 };
+static const char * prompt =
+    "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.<|end_of_text|> "
+    "<|start_of_role|>user<|end_of_role|>Write a function in C# to add 2 numbers.<|end_of_text|> "
+    "<|start_of_role|>assistant<|end_of_role|>";
+#else
 enum { layers = 48, ranks = 8, steps = 8, top = 8 };
+static const char * prompt = "<|im_start|>user\nWhat is 47 times 13 minus 18? Reply with one integer.<|im_end|>\n<|im_start|>assistant\n";
+#endif
 static int routes[layers][ranks];
 static bool observed[layers];
 
@@ -41,7 +50,6 @@ int main(int argc, char ** argv) {
     cp.cb_eval = capture;
     struct llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) return 3;
-    const char * prompt = "<|im_start|>user\nWhat is 47 times 13 minus 18? Reply with one integer.<|im_end|>\n<|im_start|>assistant\n";
     llama_token tokens[512];
     int n = llama_tokenize(vocab, prompt, (int)strlen(prompt), tokens, 512, true, true);
     if (n <= 0) return 4;

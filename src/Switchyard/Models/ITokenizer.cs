@@ -3,6 +3,7 @@ namespace Switchyard;
 internal interface ITokenizer
 {
     int Count { get; }
+    JsonVocabulary? Json => null;
     NumericVocabulary? Numbers => null;
     bool CanFit(string text, int context);
     List<int> Encode(string text, CancellationToken cancellation = default);

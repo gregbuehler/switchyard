@@ -16,7 +16,7 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
         if (tokenizer.HasChatMarkers && Switchable(file))
             return new QwenChat(tokenizer, true, QwenTools.From(file));
         return allowDirect && tokenizer.HasRoleMarkers && DirectOnly(file)
-            ? new QwenChat(tokenizer, false, null) : null;
+            ? new QwenChat(tokenizer, false, CoderTools.From(file)) : null;
     }
 
     string IChatTemplate.Render(IReadOnlyList<ChatMessage> messages, bool thinking, ToolDefinition[]? tools) =>
@@ -24,7 +24,7 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
 
     public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls) =>
         new QwenTurn(tokenizer, thinkingLimit, SupportsThinking,
-            tools is { Length: > 0 } ? new ToolCallParser(tools, parallelToolCalls) : null);
+            tools is { Length: > 0 } ? new ToolCallParser(tools, parallelToolCalls, toolTemplate?.Coder == true) : null);
 
     private static bool Switchable(Gguf file)
     {
@@ -57,6 +57,7 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
         QwenTools? template = null, ToolDefinition[]? tools = null)
     {
         var prompt = new StringBuilder();
+        var coder = template?.Coder == true;
         var index = 0;
         var hasSystem = messages.Count > 0 && messages[0].Role is "system" or "developer";
         if (hasSystem || tools is { Length: > 0 })
@@ -74,7 +75,9 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
             {
                 if (template == null)
                     throw new ArgumentException("No function template.", "tools");
-                if (hasSystem)
+                if (!hasSystem && coder)
+                    prompt.Append(template.DefaultSystem);
+                if (hasSystem && !coder)
                     prompt.Append("\n\n");
                 template.Render(prompt, tools);
             }
@@ -98,10 +101,12 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
                 if (end >= 0)
                     content = content[(end + "</think>".Length)..].TrimStart('\n');
             }
+            if (coder && message.ToolCalls != null)
+                content = content.Trim();
             prompt.Append("<|im_start|>").Append(role).Append('\n').Append(content);
             if (message.ToolCalls is { } calls)
             {
-                QwenTools.History(prompt, calls, messages, ref index, callIds ??= new(StringComparer.Ordinal), content.Length > 0);
+                QwenTools.History(prompt, calls, messages, ref index, callIds ??= new(StringComparer.Ordinal), content.Length > 0, coder);
                 expected = "assistant";
             }
             else

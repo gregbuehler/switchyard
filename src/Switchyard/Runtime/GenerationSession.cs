@@ -12,6 +12,7 @@ internal sealed partial class TransformerModel
             state.MatVec.Multiply(state.X, gpu, state.Logits);
         else
             state.MatVec.Multiply(state.X, output, state.Logits);
+        Scale(state.Logits, scales.Logits);
         state.Profile?.Output();
     }
 
@@ -20,7 +21,7 @@ internal sealed partial class TransformerModel
 
     public Session CreateChat(IReadOnlyList<ChatMessage> messages, Reasoning reasoning, SamplingOptions sampling,
         int? limit = null, string[]? stops = null, CancellationToken cancellation = default,
-        ToolDefinition[]? tools = null, bool parallelToolCalls = true, string? format = null)
+        ToolDefinition[]? tools = null, bool parallelToolCalls = true, string? format = null, OutputSchema? schema = null)
     {
         var template = chatTemplate ?? throw new NotSupportedException("This model has no supported chat template.");
         var thinking = reasoning.Mode ?? false;
@@ -31,9 +32,11 @@ internal sealed partial class TransformerModel
             throw new NotSupportedException("This model does not support tool calls.");
         if (format != null && (thinking || tools is { Length: > 0 } || Tokenizer.Numbers == null || !NumericVocabulary.SupportsFormat(format)))
             throw new ArgumentException("Use integer or time for direct answers without tools.");
+        if (schema != null && (format != null || thinking || tools is { Length: > 0 } || stops is { Length: > 0 }))
+            throw OutputSchema.Invalid("Use JSON Schema for direct answers without tools, custom stops or numeric formats.");
         var prompt = template.Render(messages, thinking, tools);
         return StartSession(prompt, limit, stops, cancellation, false, ChatSampling(sampling, thinking),
-            count => template.Start(reasoning.Limit(count), tools, parallelToolCalls), format);
+            count => template.Start(reasoning.Limit(count), tools, parallelToolCalls), format, schema);
     }
 
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
@@ -41,7 +44,7 @@ internal sealed partial class TransformerModel
         StartSession(prompt, limit, stops, cancellation, legacy, sampling ?? Sampling.Greedy, null, null);
 
     private Session StartSession(string prompt, int? limit, string[]? stops, CancellationToken cancellation,
-        bool legacy, Sampling sampling, Func<int, IChatTurn>? startTurn, string? format)
+        bool legacy, Sampling sampling, Func<int, IChatTurn>? startTurn, string? format, OutputSchema? schema = null)
     {
         workers.ThrowIfDisposed();
         cancellation.ThrowIfCancellationRequested();
@@ -56,7 +59,7 @@ internal sealed partial class TransformerModel
         var count = limit ?? Math.Min(startTurn != null ? ChatLimit : DefaultLimit, remaining);
         if (ids.Count == 0 || count <= 0 || count > remaining)
             throw new ContextLengthException(ContextLength);
-        return new Session(this, ids, count, stops ?? [], sampling, startTurn?.Invoke(count), format);
+        return new Session(this, ids, count, stops ?? [], sampling, startTurn?.Invoke(count), format, schema?.Bind(Tokenizer, count));
     }
 
     public sealed class Session
@@ -79,7 +82,7 @@ internal sealed partial class TransformerModel
         private List<int>? continuation;
 
         internal Session(TransformerModel model, IReadOnlyList<int> prompt, int limit, string[] stops, Sampling sampling,
-            IChatTurn? turn, string? format)
+            IChatTurn? turn, string? format, OutputGrammar? grammar = null)
         {
             this.model = model;
             this.prompt = prompt;
@@ -87,6 +90,7 @@ internal sealed partial class TransformerModel
             this.stops = stops;
             Turn = turn;
             answerFormat = format;
+            this.grammar = grammar;
             greedy = sampling.Temperature == 0 && sampling.RepetitionPenalty == 1;
             sampler = new Sampler(sampling, model.Tokenizer.Count, prompt);
             state = new State(model, prompt.Count + limit - 1);
@@ -102,6 +106,7 @@ internal sealed partial class TransformerModel
         internal ReadOnlySpan<float> LastLogits => state.Logits;
         internal DecodeProfile? Profile { set => state.Profile = value; }
         private readonly string? answerFormat;
+        private readonly OutputGrammar? grammar;
         internal bool LearnDuringDecode { get; set; } = true;
 
         public void Prefill(CancellationToken cancellation, PromptCache? cache = null, string? cacheKey = null)
@@ -141,7 +146,8 @@ internal sealed partial class TransformerModel
                 position++;
             }
             int token;
-            if (Turn != null && Turn.TryClose(Remaining, out token))
+            if (grammar != null && grammar.TryForce(Remaining, out token) ||
+                Turn != null && Turn.TryClose(Remaining, out token))
             {
                 // Forced tokens must update KV, repetition state and usage.
                 sampler.Observe(token);
@@ -151,9 +157,11 @@ internal sealed partial class TransformerModel
                 model.ProjectLogits(state);
                 if (answerFormat != null)
                     model.Tokenizer.Numbers!.MaskFormat(state.Logits, answerFormat, CompletionTokens, nextInput);
+                grammar?.Mask(state.Logits, Remaining);
                 token = sampler.Next(state.Logits);
             }
 
+            grammar?.Advance(token);
             var result = Commit(token);
             if (continuationCache is { } cache && continuation is { } ids)
             {

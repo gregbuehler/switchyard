@@ -36,7 +36,7 @@ internal static class Benchmark
         Console.WriteLine($"Block steps   {plan.Steps} per token");
         Console.WriteLine($"CPU           {options.Cpu}");
         var bytes = config.WeightBytes(file, plan, options.Cpu);
-        var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.HalfCache);
+        var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.KvPrecision, config.KvHeads);
         Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
         if (config.ExpertCount > 0)
         {

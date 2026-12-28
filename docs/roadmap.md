@@ -11,12 +11,14 @@ The [runtime](architecture/runtime.md), [CLI](guides/cli.md) and [HTTP reference
 
 ## Model coverage
 
-- Exercise the [architecture catalog](architecture/adding-models.md) against a second routed family. Trace its tokenizer, attention, router, experts and template independently. Add CPU reference checks before accelerated paths.
-- Extend chat coverage with a separately tested Coder tool format. Include invalid arguments, multiple calls, cancellation and follow-up history in JSON and streaming tests.
+- Extend the [Granite reference](architecture/granite.md) to longer prompts, multiple templates and accelerated paths.
+- Compare constrained tool argument generation with [strict validation](guides/coder-tools.md). Measure correct actions and recovery across multi-file Pi tasks.
 - Add a reasoning-capable MoE comparison. Test multiple output budgets and seeds on held-out workflows.
 
 ## Execution and deployment
 
+- Evaluate batched GPU prefill and tiled device attention with the [long-context checks](guides/long-context.md). Compare end-to-end time and peak memory at 2K to 32K positions.
+- Extend [local tuning](guides/tuning.md) to search CUDA allocation and placement within a user-specified budget.
 - Repeat the Windows CUDA checks with a Linux NVIDIA device. Compare long prefixes, session switches and partial residency against CPU reference runs.
 - Measure both latency and peak memory before choosing defaults for KV placement, cache size and expert residency. Compare calibration traces on disjoint prompts.
 - Evaluate other compute backends against the [same execution checks](benchmarks/methodology.md#execution-checks). Decide on network deployment separately from the loopback API.

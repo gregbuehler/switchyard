@@ -15,8 +15,10 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
     int? MaxCompletionTokens, int? MaxTokens, double? Temperature, double? TopP, int? N,
     int? TopK, double? MinP, double? RepetitionPenalty, int? Seed, string? Rng, bool? EnableThinking, string? ReasoningEffort,
     bool? Stream, ChatRequest.StreamSettings? StreamOptions, bool? Store, bool? CachePrompt, string? PromptCacheKey,
-    JsonElement Stop, JsonElement Tools, JsonElement ToolChoice, bool? ParallelToolCalls)
+    JsonElement Stop, JsonElement Tools, JsonElement ToolChoice, bool? ParallelToolCalls, ChatRequest.ResponseSettings? ResponseFormat)
 {
+    public sealed record ResponseSettings(string? Type, SchemaSettings? JsonSchema);
+    public sealed record SchemaSettings(string? Name, string? Description, bool? Strict, JsonElement Schema);
     public sealed record Message(string? Role, JsonElement Content, JsonElement ToolCalls, string? ToolCallId);
     public sealed record StreamSettings(bool? IncludeUsage);
     public sealed record Part(string? Type, string? Text);
@@ -76,8 +78,16 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
         var limit = MaxCompletionTokens ?? MaxTokens;
         try
         {
+            OutputSchema? schema = null;
+            if (ResponseFormat is not (null or { Type: "text", JsonSchema: null }))
+            {
+                if (!model.SupportsChat || ResponseFormat is not { Type: "json_schema", JsonSchema: { } settings } ||
+                    !ToolDefinition.ValidName(settings.Name) || settings.Schema.ValueKind != JsonValueKind.Object)
+                    throw OutputSchema.Invalid("Use text or a named json_schema on a supported chat model.");
+                schema = OutputSchema.Compile(settings.Schema);
+            }
             return model.SupportsChat
-                ? model.CreateChat(messages, reasoning, sampling, limit, stops, cancellation, definitions, ParallelToolCalls ?? true)
+                ? model.CreateChat(messages, reasoning, sampling, limit, stops, cancellation, definitions, ParallelToolCalls ?? true, schema: schema)
                 : model.CreateSession(messages[0].Content, limit, stops, cancellation, sampling: sampling.Resolve());
         }
         catch (ContextLengthException ex)
@@ -101,7 +111,23 @@ internal sealed record ChatRequest(string? Model, ChatRequest.Message?[]? Messag
             if (tool is not { Type: "function", Function: { Name: { } name } signature })
                 throw new RequestError("Expected a named function definition.", param: "tools");
             if (signature.Strict == true)
-                throw new RequestError("Strict schema enforcement is unavailable.", "unsupported_option", "tools");
+            {
+                var schema = signature.Parameters;
+                if (schema.ValueKind != JsonValueKind.Object || !schema.TryGetProperty("type", out var root) ||
+                    root.ValueKind != JsonValueKind.String || !root.ValueEquals("object"))
+                    throw new RequestError("Strict function parameters need an object schema.", "unsupported_option", "tools");
+                try
+                {
+                    // Use the same closed subset as structured answers. Native
+                    // calls validate after parsing, before any calls are sent.
+                    _ = OutputSchema.Compile(schema);
+                }
+                catch (ArgumentException)
+                {
+                    throw new RequestError("Unsupported strict function schema. Use closed objects with all fields required, bounded arrays and supported scalar types.",
+                        "unsupported_option", "tools");
+                }
+            }
             return new ToolDefinition(name, signature.Description, signature.Parameters);
         }).ToArray();
     }

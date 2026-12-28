@@ -51,6 +51,7 @@ internal sealed partial class TransformerModel
                     rollingBenefit = options.SavingsUs?.Select((us, i) => us / costs[i]).ToArray();
                 }
             }
+            options.ExpectedResidency?.RequireMatch(device.Residency);
             device.Upload();
             if (kvBytes != 0 && !layers.Any(CanOffload))
                 throw new ArgumentException("CUDA KV needs a complete resident attention layer. Increase the GPU budget.");

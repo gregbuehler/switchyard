@@ -57,6 +57,7 @@ internal sealed partial class Gguf : IDisposable
     public T Get<T>(string key, T fallback) => metadata.ContainsKey(key) ? Get<T>(key) : fallback;
 
     public uint TensorType(string name) => tensors[name].Type;
+    internal IEnumerable<string> TensorNames => tensors.Keys;
     public bool HasTensor(string name) => tensors.ContainsKey(name);
 
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();

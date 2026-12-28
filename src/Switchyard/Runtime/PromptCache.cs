@@ -5,7 +5,7 @@ internal sealed record PromptCacheStats(int Capacity, int MaxEntries, int Entrie
 
 internal sealed partial class TransformerModel
 {
-    public long KvBytesPerToken => KvCache.BytesPerPosition(kvWidth, layers.Length, Cpu.HalfCache);
+    public long KvBytesPerToken => KvCache.BytesPerPosition(kvWidth, layers.Length, Cpu.KvPrecision, kvHeads);
 
     public static int PromptCacheCapacity(int tokens, int context, int maxEntries = 16)
     {
@@ -26,7 +26,10 @@ internal sealed partial class TransformerModel
         private const int PageSize = 32;
         private sealed record Page(int[] Ids, KvCache[] History);
         private readonly record struct Slice(Page Page, int Length);
-        private sealed record Entry(string? Key, Slice[] Slices, int Length, float[]? Final);
+        private sealed record Entry(string? Key, Slice[] Slices, int Length, float[]? Final)
+        {
+            public object Tag { get; } = new();
+        }
         private readonly TransformerModel owner;
         private readonly Lock gate = new();
         private List<Entry> entries = []; // Most recently used first.
@@ -114,6 +117,8 @@ internal sealed partial class TransformerModel
                         shared--; // Replay the final token to recover its activation.
                 }
 
+                foreach (var layer in target)
+                    layer.BeginRestore();
                 var offset = 0;
                 foreach (var slice in entry.Slices)
                 {
@@ -125,6 +130,8 @@ internal sealed partial class TransformerModel
                         slice.Page.History[layer].CopyRangeTo(target[layer], 0, offset, count);
                     offset += count;
                 }
+                foreach (var layer in target)
+                    layer.Identity.Mark(entry.Tag, shared);
                 return shared;
             }
         }
@@ -170,6 +177,11 @@ internal sealed partial class TransformerModel
                     var entry = new Entry(key, slices.ToArray(), length,
                         length == ids.Count ? (float[])activation.Clone() : null);
                     Publish(entry, match, shared, cancellation);
+                    // A different session may have published a longer token
+                    // match since restore. Only tag bytes we know are identical.
+                    foreach (var layer in source)
+                        if (shared == 0 || layer.Identity.Covers(match!.Tag, shared))
+                            layer.Identity.Mark(entry.Tag, length);
                     storedTokens += length - shared;
                     if (continuation)
                         continuationTokens += length - Math.Max(shared, restored);
@@ -190,7 +202,7 @@ internal sealed partial class TransformerModel
             for (var i = 0; i < history.Length; i++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                history[i] = new KvCache(count, owner.kvWidth, owner.Cpu.HalfCache, owner.kvHeads);
+                history[i] = new KvCache(count, owner.kvWidth, owner.Cpu.KvPrecision, owner.kvHeads);
                 source[i].CopyRangeTo(history[i], offset, 0, count);
             }
             var tokens = new int[count];

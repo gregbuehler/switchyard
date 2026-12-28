@@ -38,10 +38,10 @@ public class QwenTests
     public void BatchedAndCachedSuffixesPreserveFullVocabularyAndSampling()
     {
         using var file = new Gguf(ModelPath);
-        foreach (var half in new[] { false, true })
+        foreach (var precision in Enum.GetValues<KvPrecision>())
         {
-            using var serial = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 1));
-            using var batched = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: half, batchSize: 5));
+            using var serial = new TransformerModel(file, cpu: new CpuOptions(quantize: true, kvPrecision: precision, batchSize: 1));
+            using var batched = new TransformerModel(file, cpu: new CpuOptions(quantize: true, kvPrecision: precision, batchSize: 5));
             var cache = batched.CreatePromptCache(32);
             const string initial = "Once upon a time in a quiet village";
             Compare(initial, 0);
@@ -72,7 +72,7 @@ public class QwenTests
     public void RejectedSpeculationCannotLeakTentativeKvIntoLaterTokens()
     {
         using var file = new Gguf(ModelPath);
-        using var model = new TransformerModel(file, cpu: new CpuOptions(quantize: true, halfCache: true));
+        using var model = new TransformerModel(file, cpu: new CpuOptions(quantize: true, kvPrecision: KvPrecision.Float16));
         var baseline = model.CreateSession("Once upon a time", 16);
         var target = model.CreateSession("Once upon a time", 16);
         baseline.Prefill(default);
@@ -305,8 +305,8 @@ public class QwenTests
     {
         using var file = new Gguf(ModelPath);
         using var reference = new TransformerModel(file);
-        using var half = new TransformerModel(file, cpu: new CpuOptions(halfCache: true));
-        using var serial = new TransformerModel(file, cpu: new CpuOptions(threads: 1, halfCache: true));
+        using var half = new TransformerModel(file, cpu: new CpuOptions(kvPrecision: KvPrecision.Float16));
+        using var serial = new TransformerModel(file, cpu: new CpuOptions(threads: 1, kvPrecision: KvPrecision.Float16));
         foreach (var text in new[] { "Once upon a time", "Hello 🌍\n你好",
             "The capital of France is", "def fib(n):\n    return", "What is 2 + 2?" })
         {
@@ -338,7 +338,7 @@ public class QwenTests
         foreach (var quantized in new[] { false, true })
         {
             using var file = new Gguf(ModelPath);
-            var options = new CpuOptions(quantize: quantized, halfCache: true);
+            var options = new CpuOptions(quantize: quantized, kvPrecision: KvPrecision.Float16);
             using var cpu = new TransformerModel(file, cpu: options);
             using var gpu = new TransformerModel(file, cpu: options, metalOutput: true);
             var a = cpu.CreateSession("Once upon a time", 8);

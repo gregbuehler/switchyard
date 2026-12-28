@@ -7,11 +7,12 @@ public class KvCacheTests
     {
         foreach (var command in new[] { "bench", "plan", "run", "serve" })
         {
-            Assert.False(Options.Parse([command, "model"]).Cpu.HalfCache);
-            Assert.True(Options.Parse([command, "model", "--kv-cache", "f16", "--weights", "f32"]).Cpu.HalfCache);
-            Assert.True(Options.Parse([command, "model", "--kv-cache", "f16", "--activations", "q8"]).Cpu.HalfCache);
+            Assert.Equal(KvPrecision.Float32, Options.Parse([command, "model"]).Cpu.KvPrecision);
+            Assert.Equal(KvPrecision.Float16, Options.Parse([command, "model", "--kv-cache", "f16", "--weights", "f32"]).Cpu.KvPrecision);
+            Assert.Equal(KvPrecision.Float16, Options.Parse([command, "model", "--kv-cache", "f16", "--activations", "q8"]).Cpu.KvPrecision);
+            Assert.Equal(KvPrecision.Q8, Options.Parse([command, "model", "--kv-cache", "q8"]).Cpu.KvPrecision);
         }
-        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--kv-cache", "q8"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "--kv-cache", "q4"]));
         Assert.Throws<ArgumentException>(() =>
             Options.Parse(["run", "model", "--kv-cache", "f16", "--remote", "host"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "model", "--profile"]));
@@ -24,8 +25,9 @@ public class KvCacheTests
     public void HistoryKeepsEachHeadContiguousAfterScratchReuse(bool half)
     {
         const int width = 18, positions = 7;
-        var cache = new KvCache(positions, width, half, heads: 2);
-        Assert.Equal(positions * KvCache.BytesPerPosition(width, 1, half), cache.StorageBytes);
+        var precision = half ? KvPrecision.Float16 : KvPrecision.Float32;
+        var cache = new KvCache(positions, width, precision, heads: 2);
+        Assert.Equal(positions * KvCache.BytesPerPosition(width, 1, precision, heads: 2), cache.StorageBytes);
         var scratch = new float[2 * width];
         var expected = new float[positions * width];
         for (var t = 0; t < positions; t++)
@@ -51,22 +53,24 @@ public class KvCacheTests
             Assert.Equal(key, cache.ReadKey(location, head).ToArray());
             Assert.Equal(key.Select(x => -x), cache.ReadValue(location, head).ToArray());
         }
-        Assert.Throws<OverflowException>(() => new KvCache(int.MaxValue, 2, half));
-        Assert.Throws<ArgumentException>(() => new KvCache(1, 3, half, heads: 2));
+        Assert.Throws<OverflowException>(() => new KvCache(int.MaxValue, 2, precision));
+        Assert.Throws<ArgumentException>(() => new KvCache(1, 3, precision, heads: 2));
         Assert.Throws<ArgumentException>(() => cache.Commit(positions, new float[width], new float[width]));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PairedAttentionMatchesIndependentQueriesAtTileBoundaries(bool half)
+    [InlineData("f32")]
+    [InlineData("f16")]
+    [InlineData("q8")]
+    public void PairedAttentionMatchesIndependentQueriesAtTileBoundaries(string mode)
     {
+        var precision = Options.Parse(["bench", "model", "--kv-cache", mode]).Cpu.KvPrecision;
         const int heads = 3, capacity = 18;
         var rng = new Random(307);
         float[] Input(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
         foreach (var width in new[] { System.Numerics.Vector<float>.Count, 64, 128 })
         {
-            var cache = new KvCache(capacity, heads * width, half, heads);
+            var cache = new KvCache(capacity, heads * width, precision, heads);
             for (var pos = 0; pos < capacity; pos++)
             {
                 cache.Commit(pos, Input(heads * width), Input(heads * width));
@@ -94,7 +98,7 @@ public class KvCacheTests
     {
         var values = Enumerable.Range(0, 65536).Select(i => BitConverter.UInt16BitsToHalf((ushort)i))
             .Where(Half.IsFinite).Select(x => (float)x).ToArray();
-        var cache = new KvCache(1, values.Length, true);
+        var cache = new KvCache(1, values.Length, KvPrecision.Float16);
         cache.Commit(0, values, values);
         var output = cache.ReadKey(0, new float[values.Length]);
         for (var i = 0; i < values.Length; i++)
@@ -104,15 +108,95 @@ public class KvCacheTests
     [Fact]
     public void RejectHalfOverflowAndNonFiniteEntries()
     {
-        var cache = new KvCache(1, 1, true);
+        var cache = new KvCache(1, 1, KvPrecision.Float16);
         Assert.Throws<InvalidDataException>(() => cache.Commit(0, [float.MaxValue], [1]));
         Assert.Throws<InvalidDataException>(() => cache.Commit(0, [1], [float.NaN]));
     }
 
     [Fact]
+    public void Q8AttentionUsesRoundedHistoryAndUnroundedCurrentProjection()
+    {
+        var cache = new KvCache(2, 2, KvPrecision.Q8);
+        cache.Commit(0, [127, 1.75f], [127, 3.25f]);
+        cache.Commit(1, [127, 0.25f], [127, -1.25f]);
+        var output = new float[2];
+        TransformerModel.AttendGroup(cache, 0, 1, [0, 1], [127, 0.25f], [127, -1.25f],
+            output, new float[2], new float[8], attentionScale: 0.5f);
+
+        // The first position's scale is one, so its second key and value
+        // round to 2 and 3. The current position keeps both fractions.
+        var ratio = MathF.Exp((0.25f - 2) * 0.5f);
+        Assert.Equal((3 - 1.25f * ratio) / (1 + ratio), output[1], 5);
+    }
+
+    [Fact]
+    public void Q8RejectsNonFiniteDataAndHandlesZeroAndExtremeGroups()
+    {
+        var cache = new KvCache(1, 2, KvPrecision.Q8);
+        Assert.Throws<InvalidDataException>(() => cache.Commit(0, [float.NaN, 0], [0, 1]));
+        Assert.Throws<InvalidDataException>(() => cache.Commit(0, [0, 1], [1, float.NegativeInfinity]));
+        cache.Commit(0, [float.MaxValue, -float.MaxValue], [-float.Epsilon, float.Epsilon]);
+        var restored = cache.ReadKey(0, new float[2]);
+        Assert.InRange(restored[0], float.MaxValue * 0.99f, float.MaxValue);
+        Assert.Equal(-restored[0], restored[1]);
+        Assert.Equal(new[] { -float.Epsilon, float.Epsilon }, cache.ReadValue(0, new float[2]).ToArray());
+        cache.Commit(0, [0, 0], [0, 0]);
+        Assert.Equal(new float[2], cache.ReadKey(0, new float[2]).ToArray());
+        Assert.Equal(new float[2], cache.ReadValue(0, new float[2]).ToArray());
+        Assert.Throws<ArgumentException>(() => cache.CopyInterleaved(0, new float[4]));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(68)]
+    [InlineData(128)]
+    public void Q8ScalesBelongToIndividualHeadsTokensAndPlanes(int width)
+    {
+        const int heads = 3, positions = 8;
+        var cache = new KvCache(positions, heads * width, KvPrecision.Q8, heads);
+        var page = new KvCache(4, heads * width, KvPrecision.Q8, heads);
+        var bytes = 2L * heads * (width + 4 * ((width + 31) / 32));
+        Assert.Equal(positions * bytes, cache.StorageBytes);
+        Assert.Equal(28 * bytes, KvCache.BytesPerPosition(heads * width, 28, KvPrecision.Q8, heads));
+
+        var input = new float[width * heads];
+        var expected = new float[input.Length * positions];
+        for (var t = 0; t < positions; t++)
+        {
+            for (var h = 0; h < heads; h++)
+            {
+                for (var i = 0; i < width; i++)
+                {
+                    var scale = (1 << (i / 32 + h)) * (t + 1);
+                    var x = i % 32 == 0 ? 127f : i % 2 == 0 ? 3.5f : -2.5f;
+                    input[h * width + i] = x * scale;
+                    expected[cache.HeadOffset(h) + t * width + i] = MathF.Round(x) * scale;
+                }
+            }
+            cache.Commit(t, input, input.Select(x => -x / 4).ToArray());
+        }
+        cache.CopyRangeTo(page, 2, 1, 3);
+        for (var h = 0; h < heads; h++)
+        {
+            var start = cache.HeadOffset(h) + 2 * width;
+            var key = expected[start..(start + 3 * width)];
+            var offset = page.HeadOffset(h) + width;
+            Assert.Equal(key, page.ReadKey(offset, new float[key.Length]).ToArray());
+            Assert.Equal(key.Select(x => -x / 4), page.ReadValue(offset, new float[key.Length]).ToArray());
+            Assert.Equal(key[1..^1], page.ReadKey(offset + 1, new float[key.Length - 2]).ToArray());
+        }
+        var half = new KvCache(positions, heads * width, KvPrecision.Float16, heads);
+        Assert.Throws<ArgumentException>(() => cache.CopyRangeTo(half, 0, 0, 1));
+        Assert.Throws<ArgumentException>(() => half.CopyRangeTo(cache, 0, 0, 1));
+    }
+
+    [Fact]
     public void ProfileClosesPartialWindowsAndExcludesFirstSample()
     {
-        using var model = TestModel.Load(cpu: new CpuOptions(halfCache: true));
+        using var model = TestModel.Load(cpu: new CpuOptions(kvPrecision: KvPrecision.Float16));
         var session = model.CreateSession("C", 68);
         session.Prefill(default);
         session.Decode(default);

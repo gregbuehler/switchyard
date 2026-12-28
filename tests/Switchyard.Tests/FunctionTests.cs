@@ -48,6 +48,8 @@ public class FunctionTests
     [InlineData("""{"name":"lookup","arguments":"bad"}""")]
     [InlineData("""{"name":"unknown","arguments":{}}""")]
     [InlineData("""{"name":"lookup","arguments":{"x":1,"x":2}}""")]
+    [InlineData("""{"name":"lookup","arguments":{}}""")]
+    [InlineData("""{"name":"lookup","arguments":{"key":true}}""")]
     public void InvalidSecondCallCannotExposeTheFirst(string invalid)
     {
         var parser = new ToolCallParser(Definitions, true);
@@ -91,7 +93,7 @@ public class FunctionTests
     [Fact]
     public async Task FixtureChecksStreamingErrorsRecoveryAndLimits()
     {
-        using var model = Fixture("Intro <tool_", "call>", """{"name":"lookup","arguments":{}}</tool_call>""",
+        using var model = Fixture("Intro <tool_", "call>", """{"name":"lookup","arguments":{"key":"color"}}</tool_call>""",
             """<tool_call>{"name":"other","arguments":{}}""", "</tool_call>");
         await using var app = Service.Create(model, "q", 0, monitor: false);
         await app.StartAsync();

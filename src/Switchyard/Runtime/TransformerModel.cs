@@ -25,6 +25,7 @@ internal sealed partial class TransformerModel : IDisposable
     private readonly int headsPerJob;
     private readonly int queryWidth;
     private readonly bool splitHalf;
+    private readonly TransformerScales scales;
     private readonly float epsilon;
     private readonly float[] ropeFrequencies;
     private readonly WeightMatrix embeddings;
@@ -63,6 +64,7 @@ internal sealed partial class TransformerModel : IDisposable
         headsPerJob = Vector.IsHardwareAccelerated && (heads / kvHeads) % 2 == 0 &&
             headWidth % Vector<float>.Count == 0 ? 2 : 1;
         splitHalf = config.Architecture.Attention.Rotary == RotaryLayout.SplitHalf;
+        scales = config.Scales;
         epsilon = config.Epsilon;
 
         ropeFrequencies = new float[headWidth / 2];
@@ -103,7 +105,7 @@ internal sealed partial class TransformerModel : IDisposable
         return result;
     }
 
-    private readonly CpuWorkers workers;
+    private CpuWorkers workers;
     public MetalOutput? Metal { get; }
 
     public void Dispose()
@@ -113,7 +115,7 @@ internal sealed partial class TransformerModel : IDisposable
         workers.Dispose();
     }
 
-    public CpuOptions Cpu { get; }
+    public CpuOptions Cpu { get; private set; }
     public ITokenizer Tokenizer { get; }
     private readonly IChatTemplate? chatTemplate;
     public bool SupportsChat => chatTemplate != null;
@@ -125,6 +127,7 @@ internal sealed partial class TransformerModel : IDisposable
     private void Embed(Lane state, int token, int position)
     {
         embeddings.ReadRow(token, state.X);
+        Scale(state.X, scales.Embedding);
         // All query and key heads, including replay passes, use the same angles.
         for (var i = 0; i < ropeFrequencies.Length; i++)
             (state.Rotation[i], state.Rotation[i + ropeFrequencies.Length]) = MathF.SinCos(position * ropeFrequencies[i]);
@@ -293,8 +296,24 @@ internal sealed partial class TransformerModel : IDisposable
         return sum;
     }
 
-    private static void AddResidual(Span<float> target, ReadOnlySpan<float> residual)
+    private static void Scale(Span<float> values, float factor)
     {
+        if (factor == 1)
+            return;
+        var vectors = MemoryMarshal.Cast<float, Vector<float>>(values);
+        for (var i = 0; i < vectors.Length; i++)
+            vectors[i] *= factor;
+        for (var i = vectors.Length * Vector<float>.Count; i < values.Length; i++)
+            values[i] *= factor;
+    }
+
+    private void AddResidual(Span<float> target, ReadOnlySpan<float> residual)
+    {
+        if (scales.Residual != 1)
+        {
+            Accumulate(target, residual, scales.Residual);
+            return;
+        }
         var x = MemoryMarshal.Cast<float, Vector<float>>(target);
         var r = MemoryMarshal.Cast<float, Vector<float>>(residual);
         for (var i = 0; i < x.Length; i++)
@@ -329,11 +348,12 @@ internal sealed partial class TransformerModel : IDisposable
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
         public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
         public KvCache[] Cache { get; } = model.layers
-            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.HalfCache, model.kvHeads)).ToArray();
+            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.KvPrecision, model.kvHeads)).ToArray();
 
         // Assign complete query pairs to a worker. Each job reads one KV head.
         private readonly int jobs = model.heads / model.headsPerJob;
-        private readonly float[] scores = new float[checked(positions * Math.Min(model.heads, model.workers.Count * model.headsPerJob))];
+        private readonly float[] scores = new float[checked(ScoreCapacity(positions, model.Cpu.TiledAttention)
+            * Math.Min(model.heads, model.workers.Count * model.headsPerJob))];
         private readonly float[] history = new float[checked(model.headWidth * HistoryTile * Math.Min(model.heads / model.headsPerJob, model.workers.Count))];
         private Action<int>? processHeads;
         private KvCache currentCache = null!;
@@ -365,14 +385,16 @@ internal sealed partial class TransformerModel : IDisposable
         {
             var width = owner.headWidth;
             var queries = width * owner.headsPerJob;
-            var scoreSpace = scores.AsSpan(index * positions * owner.headsPerJob, (tokenPosition + 1) * owner.headsPerJob);
+            var tiled = owner.Cpu.TiledAttention;
+            var stride = ScoreCapacity(positions, tiled) * owner.headsPerJob;
+            var scoreSpace = scores.AsSpan(index * stride, stride);
             var tile = history.AsSpan(index * width * HistoryTile, width * HistoryTile);
             for (var job = first; job < end; job++)
             {
                 var head = job / (jobs / owner.kvHeads);
                 AttendGroup(cache, head, tokenPosition, lane.Query.AsSpan(job * queries, queries),
                     lane.Key.AsSpan(head * width, width), lane.Value.AsSpan(head * width, width),
-                    lane.Attention.AsSpan(job * queries, queries), scoreSpace, tile);
+                    lane.Attention.AsSpan(job * queries, queries), scoreSpace, tile, owner.scales.Attention, tiled);
             }
         }
     }

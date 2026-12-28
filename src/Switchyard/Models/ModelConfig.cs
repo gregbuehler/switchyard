@@ -21,6 +21,7 @@ internal sealed record ModelConfig
     public int HeadWidth { get; }
     public int QueryWidth { get; }
     public int KvWidth { get; }
+    public TransformerScales Scales { get; }
     public float Epsilon { get; }
     public float RopeBase { get; }
 
@@ -34,6 +35,7 @@ internal sealed record ModelConfig
             throw new NotSupportedException("This runner supports F32, Q8_0, Q3_K, Q4_K, Q5_K and Q6_K tensors.");
 
         Architecture.Text.Validate(file);
+        Scales = Architecture.ReadScales(file);
 
         int Dimension(string field, int? fallback = null)
         {
@@ -58,7 +60,8 @@ internal sealed record ModelConfig
                 throw new NotSupportedException("Expected normalized top-k routing without shared experts.");
             // Older exports specify only the active width across all selected experts.
             var hidden = Dimension("feed_forward_length");
-            Hidden = Dimension("expert_feed_forward_length", hidden % ExpertsUsed == 0 ? hidden / ExpertsUsed : null);
+            Hidden = Dimension("expert_feed_forward_length", Architecture.PerExpertWidth ? hidden :
+                hidden % ExpertsUsed == 0 ? hidden / ExpertsUsed : null);
         }
         else
             Hidden = Dimension("feed_forward_length");

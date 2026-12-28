@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using Switchyard;
 
 try
@@ -26,7 +27,8 @@ static async Task<int> MainAsync(string[] args)
         return 0;
     }
 
-    var remotes = new Remotes(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".switchyard"));
+    var settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".switchyard");
+    var remotes = new Remotes(settings);
     if (args[0] == "compare")
     {
         if (args.Length != 3)
@@ -72,9 +74,28 @@ static async Task<int> MainAsync(string[] args)
         ? ModelLibrary.ChooseBenchmark(ModelLibrary.Names())
         : ModelLibrary.Choose(remote == null ? ModelLibrary.Names() : await remote.Models()));
     TransformerModel? model = null;
+    OutputSchema? schema = null;
     if (remote == null)
     {
         var path = ModelLibrary.Resolve(name);
+        if (options.Command == "tune")
+        {
+            TransformerModel.Tune(path, options, Path.Combine(settings, "tuning"));
+            return 0;
+        }
+        if (options.JsonSchema != null)
+        {
+            using var input = File.OpenRead(options.JsonSchema);
+            if (input.Length > 32768)
+                throw OutputSchema.Invalid("Schema file exceeds 32 KiB.");
+            using var document = JsonDocument.Parse(input);
+            schema = OutputSchema.Compile(document.RootElement);
+        }
+        if (options.Tuned)
+        {
+            options.ApplyTuning(TuningProfile.Load(Path.Combine(settings, "tuning"), TuningKey.Create(path, options.Cuda)));
+            Console.Error.WriteLine($"Tuned         {options.Cpu}");
+        }
         if (options.Command == "pack")
         {
             using var sources = new Gguf(path, options.ExpertMap);
@@ -121,7 +142,8 @@ static async Task<int> MainAsync(string[] args)
     if (options.Command == "serve")
     {
         await Service.Run(model!, name, options.Port, options.Monitor,
-            options.CacheTokens(model!.KvBytesPerToken, model.ContextLength), options.PromptCacheEntries, options.CacheContinuations);
+            options.CacheTokens(model!.KvBytesPerToken, model.ContextLength), options.PromptCacheEntries,
+            options.CacheContinuations, queueSize: options.QueueSize);
         return 0;
     }
 
@@ -208,7 +230,8 @@ static async Task<int> MainAsync(string[] args)
             else
             {
                 var session = options.Chat
-                    ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit, cancellation: cancel.Token, format: options.AnswerFormat)
+                    ? model!.CreateChat(messages, options.Reasoning, options.Sampling, options.Limit,
+                        cancellation: cancel.Token, format: options.AnswerFormat, schema: schema)
                     : model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
                         legacy: options.Command == "legacy", sampling: options.Sampling.Resolve());
                 session.Prefill(cancel.Token, cache);

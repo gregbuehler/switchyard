@@ -6,6 +6,8 @@ internal enum RotaryLayout { Adjacent, SplitHalf }
 internal enum FeedForwardKind { Dense, Routed }
 internal enum HeadDimensions { InferFromWidth, Explicit }
 
+internal sealed record TransformerScales(float Embedding = 1, float Residual = 1, float Logits = 1, float? Attention = null);
+
 internal sealed record AttentionLayout(RotaryLayout Rotary, bool NormalizeHeads, HeadDimensions Dimensions);
 
 // Tokenization and conversation protocols are independent of tensor geometry.
@@ -23,6 +25,9 @@ internal sealed record TextProfile(string Tokenizer, string? PreTokenizer, Func<
 
 internal sealed record ModelArchitecture(string Id, AttentionLayout Attention, FeedForwardKind FeedForward, TextProfile Text)
 {
+    public bool PerExpertWidth { get; init; }
+    public Func<Gguf, TransformerScales> ReadScales { get; init; } = _ => new();
+
     // A family using different GGUF names can supply its own binding. The
     // resulting projections are shared by the planner, loader and CUDA.
     public Func<ModelConfig, int, LayerTensors> BindLayer { get; init; } = LayerTensors.Standard;
@@ -36,7 +41,7 @@ internal sealed class ModelCatalog(params ModelArchitecture[] entries)
         entries.ToFrozenDictionary(a => a.Id, StringComparer.Ordinal);
 
     public static ModelCatalog BuiltIn { get; } = new(
-        LlamaArchitecture.Dense, QwenArchitecture.Dense, QwenArchitecture.Mixture);
+        LlamaArchitecture.Dense, QwenArchitecture.Dense, QwenArchitecture.Mixture, GraniteArchitecture.Mixture);
 
     public ModelArchitecture Resolve(string id) => architectures.TryGetValue(id, out var architecture)
         ? architecture

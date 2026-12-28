@@ -66,7 +66,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"stories15m","messages":[{"role":"user","content":"Once upon a time"}],"temperature":0,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-Set `stream` to false and omit `stream_options` for a single JSON response. The [Chat Completions endpoint](http-api.md) accepts one raw user message for TinyStories or full text history for a supported Qwen3 chat model. The client supplies history on each request. Concurrent generation requests return `429`. [Function calls](http-api.md#function-calling) are available on supported Qwen3 hybrid chat templates. The Qwen3-Coder adapter currently handles direct text chat.
+Set `stream` to false and omit `stream_options` for a single JSON response. The [Chat Completions endpoint](http-api.md) accepts one raw user message for TinyStories or full text history for a supported chat model. The client supplies history on each request. Concurrent requests return `429` unless the [waiting queue](http-api.md#request-queue) has room. Supported Qwen3 hybrid and [Qwen3-Coder](coder-tools.md) templates can request functions.
 
 The CLI accepts service root URLs or names saved in `~/.switchyard/remotes.json`. A remote client needs no weights. The monitor reports CPU, resident RAM, phase, token counts, first-token latency, and decode rate. Press Ctrl+C to leave it.
 
@@ -96,6 +96,7 @@ switchyard bench --threads 1
 switchyard bench --threads 4 --weights f32
 switchyard bench --threads 4 --activations q8
 switchyard plan Qwen3-0.6B-Q8_0 --kv-cache f16
+switchyard plan Qwen3-0.6B-Q8_0 --kv-cache q8 --prompt-cache-mib 128
 switchyard bench --activations q8 --kv-cache f16 --max-tokens 513 --profile
 switchyard bench --skip-layers 2
 switchyard bench --loop-layers 2-3 --iterations 2
@@ -106,7 +107,7 @@ switchyard bench Qwen3-0.6B-Q8_0 "The capital of France is" --max-tokens 24
 
 Local `run`, `serve`, `plan` and `bench` accept the same [CPU options](cli.md#cpu-options). Switchyard selects AVX2, ARM64 NEON or scalar matrix kernels automatically, uses up to four threads by default, and keeps Q8_0 and [K-quant matrices](../architecture/k-quants.md) packed. Activations default to FP32. **`--activations q8` is approximate** and can change the next token. Set CPU options on the host for remote runs.
 
-KV history defaults to FP32. `--kv-cache f16` halves history storage and can change the output. The [sustained decode measurements](../benchmarks/archive/sustained-decode.md) compare both modes. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit.
+KV history defaults to FP32. `--kv-cache f16` halves history storage. [`--kv-cache q8`](long-context.md) saves about 72% on this model. Both can change the output. `bench --profile` reports timing by stage for each group of 64 decode steps. Generating 513 tokens gives eight full windows if the model reaches the limit. See the [sustained decode measurements](../benchmarks/archive/sustained-decode.md) for FP32 and FP16 results.
 
 ### Qwen3 thinking and answer quality
 

@@ -2,14 +2,15 @@ using System.Text;
 
 namespace Switchyard.Tests;
 
-// One Qwen3MoE block, a byte-level tokenizer and three independent experts.
+// One routed block, a byte-level tokenizer and three independent experts.
 // Attention contributes zero. A, B and C select experts 0, 1 and 2 respectively.
 internal static class MoeFixture
 {
     internal sealed record KLayers(uint[] Types, float Router = 0.25f, int Eos = 258, float Head = 1, int Padding = 256);
 
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
-        string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null, bool attention = false, bool direct = false)
+        string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null, bool attention = false, bool direct = false,
+        string? chatTemplate = null, TransformerScales? granite = null)
     {
         const int experts = 3;
         if (layers != null)
@@ -48,7 +49,8 @@ internal static class MoeFixture
         Add("token_embd", [width, vocab], embeddings);
         Add("output", [width, vocab], output);
         foreach (var name in new[] { "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm" })
-            Add(name, [width], Enumerable.Repeat(1f, width).ToArray());
+            if (granite == null || name is not ("blk.0.attn_q_norm" or "blk.0.attn_k_norm"))
+                Add(name, [width], Enumerable.Repeat(1f, width).ToArray());
         foreach (var name in new[] { "attn_q", "attn_k", "attn_v", "attn_output" })
         {
             var matrix = new float[width * width];
@@ -115,22 +117,31 @@ internal static class MoeFixture
         writer.Write("GGUF"u8);
         writer.Write(3);
         writer.Write((long)tensors.Count);
-        writer.Write(layers == null ? 22L : 24L);
+        var arch = granite == null ? "qwen3moe" : "granitemoe";
+        writer.Write((layers == null ? 22L : 24L) + (granite == null ? 0 : 3));
         if (layers != null) UInt("general.file_type", 15);
-        Field("general.architecture", 8); Text("qwen3moe");
-        UInt("qwen3moe.context_length", generated == null ? 256 : 4096);
-        UInt("qwen3moe.block_count", layers?.Types.Length ?? 1);
-        UInt("qwen3moe.embedding_length", width);
-        UInt("qwen3moe.feed_forward_length", width * 2);
-        UInt("qwen3moe.expert_feed_forward_length", expertWidth);
-        UInt("qwen3moe.expert_count", experts);
-        UInt("qwen3moe.expert_used_count", active);
-        UInt("qwen3moe.attention.head_count", 1);
-        UInt("qwen3moe.attention.key_length", width);
-        UInt("qwen3moe.attention.value_length", width);
-        Field("qwen3moe.attention.layer_norm_rms_epsilon", 6); writer.Write(1f / width);
+        Field("general.architecture", 8); Text(arch);
+        UInt($"{arch}.context_length", generated == null ? 256 : 4096);
+        UInt($"{arch}.block_count", layers?.Types.Length ?? 1);
+        UInt($"{arch}.embedding_length", width);
+        UInt($"{arch}.feed_forward_length", granite != null ? expertWidth : width * 2);
+        if (granite == null)
+            UInt($"{arch}.expert_feed_forward_length", expertWidth);
+        else
+        {
+            Field("granitemoe.embedding_scale", 6); writer.Write(granite.Embedding);
+            Field("granitemoe.residual_scale", 6); writer.Write(granite.Residual);
+            Field("granitemoe.logit_scale", 6); writer.Write(1f / granite.Logits);
+            Field("granitemoe.attention.scale", 6); writer.Write(granite.Attention!.Value);
+        }
+        UInt($"{arch}.expert_count", experts);
+        UInt($"{arch}.expert_used_count", active);
+        UInt($"{arch}.attention.head_count", 1);
+        UInt($"{arch}.attention.key_length", width);
+        UInt($"{arch}.attention.value_length", width);
+        Field($"{arch}.attention.layer_norm_rms_epsilon", 6); writer.Write(1f / width);
         Field("tokenizer.ggml.model", 8); Text("gpt2");
-        Field("tokenizer.ggml.pre", 8); Text("qwen2");
+        Field("tokenizer.ggml.pre", 8); Text(granite == null ? "qwen2" : "refact");
         UInt("tokenizer.ggml.bos_token_id", 256);
         UInt("tokenizer.ggml.eos_token_id", layers?.Eos ?? 258);
         if (layers != null) UInt("tokenizer.ggml.padding_token_id", layers.Padding);
@@ -139,7 +150,14 @@ internal static class MoeFixture
         var extra = 256;
         for (var b = 0; b < 256; b++)
             Text(((char)(b is >= 33 and <= 126 or >= 161 and <= 172 or >= 174 ? b : extra++)).ToString());
-        Text("<|endoftext|>"); Text("<|im_start|>"); Text("<|im_end|>");
+        if (granite == null)
+        {
+            Text("<|endoftext|>"); Text("<|im_start|>"); Text("<|im_end|>");
+        }
+        else
+        {
+            Text("<|start_of_role|>"); Text("<|end_of_role|>"); Text("<|end_of_text|>");
+        }
         if (generated != null)
         {
             Text("<think>"); Text("</think>");
@@ -151,13 +169,13 @@ internal static class MoeFixture
             writer.Write(i < 256 ? 1 : 3);
         Field("tokenizer.ggml.merges", 9); writer.Write(8); writer.Write(0L);
         Field("tokenizer.chat_template", 8);
-        Text(generated == null || direct ? "<|im_start|>user\n{{ content }}<|im_end|>\n<|im_start|>assistant\n" :
+        Text(chatTemplate ?? (generated == null || direct ? "<|im_start|>user\n{{ content }}<|im_end|>\n<|im_start|>assistant\n" :
             """
             {{- "# Tools\n<tools>" }}
             {{- tool | tojson }}
             {{- "\n</tools>\n<tool_call></tool_call><|im_end|>\n" }}
             <tool_response><|im_start|>assistant enable_thinking <think></think>
-            """);
+            """));
         UInt("general.alignment", 32);
 
         long offset = 0;

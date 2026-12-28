@@ -1,5 +1,7 @@
 # Qwen3MoE execution
 
+For a smaller routed model with different attention and scaling, see [Granite 3.1](granite.md).
+
 The CPU path accepts `qwen3moe` GGUFs with a single uniform expert width, separate gate/up/down expert tensors, normalized top-k routing and no shared experts. The [pinned Coder model](../benchmarks/methodology.md#reference-artifacts) uses 48 layers and selects 8 of 128 experts per token per layer. Each expert projects the 2,048-channel residual stream into 768 hidden channels. [Model configuration](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json) · [GGUF tensor layout](https://github.com/ggml-org/llama.cpp/blob/master/src/models/qwen3moe.cpp)
 
 ## Model and placement
@@ -10,7 +12,7 @@ switchyard plan "$model"
 switchyard run "$model" "Write a C# iterator for even numbers." --chat --stats
 ```
 
-Planning validates the selected tensor shapes and storage sizes before allocating weight buffers. The pinned file contains 17,982,447,616 bytes of packed weights, including 16,307,453,952 bytes in routed experts. The loader keeps one matrix per expert and projection, backed by the original GGUF encoding in packed mode. All selected layers' weights must fit in host memory, plus runtime workspace and KV. The native Coder [direct-answer template](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/tokenizer_config.json) ends in the assistant role marker. It rejects requests to enable thinking. The Coder XML function format requires its own adapter.
+Planning validates the selected tensor shapes and storage sizes before allocating weight buffers. The pinned file contains 17,982,447,616 bytes of packed weights, including 16,307,453,952 bytes in routed experts. The loader keeps one matrix per expert and projection, backed by the original GGUF encoding in packed mode. All selected layers' weights must fit in host memory, plus runtime workspace and KV. The native Coder [direct-answer template](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/tokenizer_config.json) ends in the assistant role marker. It rejects requests to enable thinking. The [Coder adapter](../guides/coder-tools.md) translates native XML function calls and results for Chat Completions.
 
 [Expert routing](../../src/Switchyard/Runtime/ExpertRouting.cs) computes router scores in FP32, preferring lower expert IDs for exact ties. A stable softmax over the selected scores gives their renormalized weights. The session groups positions by expert, performs paired gate and up projections, applies SiLU to the gate and multiplies by up, then projects back to the residual width. The weighted reduction uses the original rank order for each position regardless of batch size or placement. The optional internal `OnRoute` observer sees each evaluated layer ID, position and ranked set of IDs and weights. A cached prefix skips those positions. Speculative evaluation may visit a position more than once.
 

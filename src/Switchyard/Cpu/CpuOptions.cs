@@ -4,6 +4,7 @@ using System.Runtime.Intrinsics.X86;
 namespace Switchyard;
 
 internal enum CpuKernel { Auto, Scalar, Neon, Avx2 }
+internal enum KvPrecision { Float32, Float16, Q8 }
 
 internal sealed record CpuOptions
 {
@@ -12,13 +13,15 @@ internal sealed record CpuOptions
     public int Threads { get; }
     public bool Packed { get; }
     public bool Quantize { get; }
-    public bool HalfCache { get; }
+    public KvPrecision KvPrecision { get; }
+    public bool TiledAttention { get; }
     public int BatchSize { get; }
     public bool InterleaveRows => Packed && BitConverter.IsLittleEndian && Kernel == CpuKernel.Neon &&
         (!Quantize || Dp.IsSupported);
 
     public CpuOptions(CpuKernel kernel = CpuKernel.Auto, int? threads = null, bool packed = true,
-        bool quantize = false, bool halfCache = false, int batchSize = DefaultBatchSize)
+        bool quantize = false, KvPrecision kvPrecision = KvPrecision.Float32, int batchSize = DefaultBatchSize,
+        bool tiledAttention = false)
     {
         Kernel = kernel == CpuKernel.Auto ? Native : kernel;
         if (Kernel != CpuKernel.Scalar && Kernel != Native)
@@ -32,7 +35,10 @@ internal sealed record CpuOptions
         Threads = threads ?? Math.Min(Environment.ProcessorCount, 4);
         Packed = packed;
         Quantize = quantize;
-        HalfCache = halfCache;
+        if (!Enum.IsDefined(kvPrecision))
+            throw new ArgumentException("Invalid KV cache precision.");
+        KvPrecision = kvPrecision;
+        TiledAttention = tiledAttention;
         BatchSize = batchSize;
     }
 
@@ -43,8 +49,9 @@ internal sealed record CpuOptions
     {
         var activations = !Quantize ? "FP32" :
             Kernel == CpuKernel.Neon && !Dp.IsSupported ? "Q8 (scalar dot)" : "Q8";
+        var cache = KvPrecision switch { KvPrecision.Float16 => "FP16", KvPrecision.Q8 => "Q8", _ => "FP32" };
         return $"{Kernel} · {Threads} {(Threads == 1 ? "thread" : "threads")} · " +
             $"{(Packed ? "packed" : "FP32")} weights · {activations} activations · " +
-            $"{(HalfCache ? "FP16" : "FP32")} KV · batch {BatchSize}";
+            $"{cache} KV · batch {BatchSize}" + (TiledAttention ? " · tiled attention" : "");
     }
 }

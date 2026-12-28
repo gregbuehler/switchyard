@@ -7,6 +7,8 @@ internal sealed record CudaOptions(int Device = 0, long? WeightLimit = null,
     CudaPlacement Placement = CudaPlacement.RoundRobin, RoutingTrace? Calibration = null, bool Graphs = false,
     double[]? SavingsUs = null, string? MeasuredDevice = null, int KvTokens = 0)
 {
+    public TuningResidency? ExpectedResidency { get; init; }
+
     public void CheckPlatform()
     {
         if (Device < 0 || WeightLimit is <= 0)
@@ -44,6 +46,7 @@ internal sealed unsafe partial class CudaBackend : IDisposable
     public long Budget { get; private set; }
     public long WorkspaceBytes { get; }
     public string Name { get; private set; } = "";
+    public TuningResidency Residency => new(Name, WeightBytes, WorkspaceBytes, matrices.Count, experts);
     private readonly string placement;
     public CudaStats Stats => new(Name, WeightBytes, WorkspaceBytes, projections, experts,
         Interlocked.Read(ref launches), Interlocked.Read(ref uploads), Interlocked.Read(ref downloads),

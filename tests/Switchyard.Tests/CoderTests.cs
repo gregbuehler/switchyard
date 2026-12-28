@@ -16,8 +16,37 @@ public class CoderTests
         }
     }
 
-    private sealed record Reference(int[] Prompt, Step[] Steps);
-    private sealed record Step(int[][] Experts, int[] Ids, float[] Logits);
+    [CoderFact]
+    public void CoderToolsMatchReferenceTemplateIncludingHistory()
+    {
+        using var file = new Gguf(ModelPath);
+        IChatTemplate chat = QwenChat.From(file, new QwenTokenizer(file), allowDirect: true)!;
+        Assert.True(chat.SupportsTools);
+        var parameters = System.Text.Json.JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                key = new { type = "string", description = " key ", @enum = new[] { "red", "blue" } },
+                count = new { type = "integer" },
+                options = new { type = "object", properties = new { value = new { type = "boolean" } } }
+            },
+            required = new[] { "key" },
+            additionalProperties = false
+        });
+        var prompt = chat.Render([
+            new("user", "hello"),
+            new("assistant", " Intro  ", [
+                new("1", "lookup", """{"key":"red","count":2,"options":{"value":false}}"""),
+                new("2", "ping", "{}")]),
+            new("tool", "one", ToolCallId: "1"),
+            new("tool", "two", ToolCallId: "2")
+        ], false, [new("lookup", " Look up ", parameters)]);
+        // UTF-8 output from the pinned GGUF's tokenizer.chat_template, Jinja
+        // trim_blocks + lstrip_blocks and Transformers' json.dumps filter.
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(prompt));
+        Assert.Equal("afe471d403d4601bf125a082e35ef9bf438840b2aa514cf3cd51bdef7e598744", Convert.ToHexStringLower(hash));
+    }
 
     [CoderFact]
     public void FullModelTracksIndependentGreedyDecode() => ComparePeer(null);
@@ -28,54 +57,12 @@ public class CoderTests
 
     private static void ComparePeer(CudaOptions? cuda)
     {
-        using var source = typeof(CoderTests).Assembly.GetManifestResourceStream("coder.json")!;
-        var reference = System.Text.Json.JsonSerializer.Deserialize<Reference>(source,
-            System.Text.Json.JsonSerializerOptions.Web)!;
         using var file = new Gguf(ModelPath);
         using var model = new TransformerModel(file, cpu: new CpuOptions(threads: Math.Min(8, Environment.ProcessorCount), quantize: true), cuda: cuda);
-        var session = model.CreateChat([new("user", "What is 47 times 13 minus 18? Reply with one integer.")],
-            new Reasoning(false), new SamplingOptions(Temperature: 0), reference.Steps.Length);
-        Assert.Equal(reference.Prompt, session.PromptIds);
-        var prefix = reference.Prompt.ToList();
-        var routes = new int[48][];
-        int matched = 0, overlap = 0, rankOne = 0;
-        double squaredError = 0;
-        float maxError = 0;
-        model.OnRoute = (layer, position, choices) =>
-        {
-            if (position == prefix.Count - 1)
-                routes[layer] = choices.ToArray().Select(x => x.Id).ToArray();
-        };
-        for (var i = 0; i < reference.Steps.Length; i++)
-        {
-            var step = reference.Steps[i];
-            // After any disagreement evaluate the peer prefix. Never compare
-            // distributions or expert IDs conditioned on different text.
-            if (matched < i)
-                session = new TransformerModel.Session(model, prefix.ToArray(), 1, [], Sampling.Greedy, null, null);
-            if (session.CompletionTokens == 0)
-                session.Prefill(default);
-            if (session.Decode(default).Id == step.Ids[0])
-                matched++;
-            for (var layer = 0; layer < routes.Length; layer++)
-            {
-                Assert.NotNull(routes[layer]);
-                overlap += routes[layer].Intersect(step.Experts[layer]).Count();
-                rankOne += routes[layer][0] == step.Experts[layer][0] ? 1 : 0;
-            }
-            for (var j = 0; j < step.Ids.Length; j++)
-            {
-                var error = Math.Abs(session.LastLogits[step.Ids[j]] - step.Logits[j]);
-                squaredError += error * error;
-                maxError = Math.Max(maxError, error);
-            }
-            prefix.Add(step.Ids[0]);
-            Array.Clear(routes);
-        }
+        var (matched, overlap, rankOne, rms, maxError) = PeerCapture.Compare(model, "coder.json",
+            "What is 47 times 13 minus 18? Reply with one integer.");
         if (cuda != null)
             Assert.True(model.Cuda!.Stats.AttentionTokens > 0);
-        var rms = Math.Sqrt(squaredError / (reference.Steps.Length * 8));
-        Console.WriteLine($"Peer top-1 {matched}/8, expert overlap {overlap}/3072, first expert {rankOne}/384, top-8 logit RMS {rms:F5}, max {maxError:F5}");
         // Q8 activation block layout differs between the engines. Bound
         // drift separately from the greedy sequence and the FP32 unit test.
         Assert.Equal(8, matched);

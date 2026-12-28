@@ -3,6 +3,55 @@ namespace Switchyard.Tests;
 public class PromptCacheTests
 {
     [Fact]
+    public void DevicePrefixRequiresCommonSnapshotAndStopsAtTheCopiedExtent()
+    {
+        var a = new KvCache(8, 1, KvPrecision.Float32);
+        var b = new KvCache(8, 1, KvPrecision.Float32);
+        var stamp = new object();
+        Assert.Equal(0, b.Identity.Reusable(a.Identity, 8, 8));
+        Assert.Equal(8, a.Identity.Reusable(a.Identity, 8, 8));
+        Assert.Equal(0, a.Identity.Reusable(a.Identity, 8, 5));
+        a.Identity.Mark(stamp, 6);
+        b.Identity.Mark(stamp, 4);
+        Assert.Equal(4, b.Identity.Reusable(a.Identity, 8, 7));
+        Assert.Equal(3, b.Identity.Reusable(a.Identity, 3, 7));
+        Assert.Equal(2, b.Identity.Reusable(a.Identity, 8, 2));
+        var mirror = a.Identity;
+        a.BeginRestore();
+        a.Identity.Mark(new object(), 8);
+        Assert.Equal(0, b.Identity.Reusable(a.Identity, 8, 7));
+        Assert.Equal(4, b.Identity.Reusable(mirror, 8, 7));
+    }
+
+    [Fact]
+    public void PrefixTransfersRequireAnExactCopyAcrossStoresAndCacheKeys()
+    {
+        using var model = TestModel.Load();
+        var cache = model.CreatePromptCache(32)!;
+        KvCache New() => new(8, 4, KvPrecision.Float32);
+        var a = New();
+        var b = New();
+        var c = New();
+        var ids = new[] { 1, 2, 3 };
+        float[] final = [0];
+        cache.Store("a", ids, 0, [a], final, default);
+        Assert.Equal(2, cache.Restore(model, "a", [1, 2, 4], [b], final, default));
+        Assert.Equal(2, b.Identity.Reusable(a.Identity, 3, 3));
+        cache.Store("a", [1, 2, 4], 2, [b], final, default);
+        Assert.Equal(3, cache.Restore(model, "a", [1, 2, 4], [c], final, default));
+        Assert.Equal(3, c.Identity.Reusable(b.Identity, 3, 3));
+        Assert.Equal(0, c.Identity.Reusable(a.Identity, 3, 3));
+        cache.Store("other", ids, 0, [c], final, default);
+        Assert.Equal(0, c.Identity.Reusable(a.Identity, 3, 3));
+
+        // A concurrent store can match IDs without sharing restored bytes.
+        var unrelated = New();
+        cache.Store("a", [1, 2, 4, 5], 0, [unrelated], final, default);
+        cache.Restore(model, "a", [1, 2, 4, 5], [c], final, default);
+        Assert.Equal(0, c.Identity.Reusable(unrelated.Identity, 4, 4));
+    }
+
+    [Fact]
     public void OnlyCompletedDirectTurnsPublishCommittedTokensUnderTheSameKey()
     {
         var path = Path.GetTempFileName();
@@ -56,11 +105,12 @@ public class PromptCacheTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void BoundAndClearThePrefixWithoutReusingGeneratedTokens(bool half)
+    [InlineData("f32")]
+    [InlineData("f16")]
+    [InlineData("q8")]
+    public void BoundAndClearThePrefixWithoutReusingGeneratedTokens(string precision)
     {
-        using var model = TestModel.Load(cpu: new CpuOptions(halfCache: half));
+        using var model = TestModel.Load(cpu: Options.Parse(["bench", "model", "--kv-cache", precision]).Cpu);
         var cache = model.CreatePromptCache(4)!;
         Assert.Null(model.CreatePromptCache(0));
         Assert.Equal(model.ContextLength * 16, model.CreatePromptCache(int.MaxValue)!.Capacity);
@@ -102,11 +152,12 @@ public class PromptCacheTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void BranchesSharePartialPagesAndChooseLongestPrefixAcrossEntries(bool half)
+    [InlineData("f32")]
+    [InlineData("f16")]
+    [InlineData("q8")]
+    public void BranchesSharePartialPagesAndChooseLongestPrefixAcrossEntries(string precision)
     {
-        using var model = TestModel.Load(cpu: new CpuOptions(halfCache: half));
+        using var model = TestModel.Load(cpu: Options.Parse(["bench", "model", "--kv-cache", precision]).Cpu);
         var cache = model.CreatePromptCache(74, 4)!;
         var prefix = new string('C', 67); // BOS + prefix = 68. The split falls inside a page.
 
@@ -154,18 +205,19 @@ public class PromptCacheTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EvictingATailReleasesPhysicalStorageAndKeepsSharedKvIntact(bool half)
+    [InlineData("f32")]
+    [InlineData("f16")]
+    [InlineData("q8")]
+    public void EvictingATailReleasesPhysicalStorageAndKeepsSharedKvIntact(string precision)
     {
-        using var model = TestModel.Load(cpu: new CpuOptions(halfCache: half));
+        using var model = TestModel.Load(cpu: Options.Parse(["bench", "model", "--kv-cache", precision]).Cpu);
         var cache = model.CreatePromptCache(43, 4)!;
         var first = Enumerable.Range(1, 43).ToArray();
         int[] branch = [.. first[..36], 101, 102];
 
         void Save(int[] ids, int reused)
         {
-            var kv = new KvCache(ids.Length, 4, half);
+            var kv = new KvCache(ids.Length, 4, model.Cpu.KvPrecision);
             for (var pos = 0; pos < ids.Length; pos++)
             {
                 var x = (float)ids[pos];
@@ -179,7 +231,7 @@ public class PromptCacheTests
         Assert.Equal(new PromptCacheStats(43, 4, 1, 38, 38 * model.KvBytesPerToken, 1, 1, 1, 45),
             cache.Stats);
 
-        var restored = new KvCache(50, 4, half);
+        var restored = new KvCache(50, 4, model.Cpu.KvPrecision);
         float[] final = [0];
         Assert.Equal(38, cache.Restore(model, null, branch, [restored], final, default));
         Assert.Equal(102f, final[0]);
@@ -197,7 +249,7 @@ public class PromptCacheTests
         using var model = TestModel.Load();
         var cache = model.CreatePromptCache(64, 1)!;
         var ids = Enumerable.Range(1, 40).ToArray();
-        var before = new KvCache(40, 4, false);
+        var before = new KvCache(40, 4, KvPrecision.Float32);
         cache.Store("old", ids, 0, [before], [99f], default);
         var stats = cache.Stats;
         using var cancel = new CancellationTokenSource();

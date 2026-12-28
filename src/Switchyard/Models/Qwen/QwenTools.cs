@@ -4,10 +4,11 @@ using System.Text.Json.Serialization;
 
 namespace Switchyard;
 
-// The hybrid Qwen3 template has two fixed strings around its tool definitions.
-// Read those literals from the GGUF. Never execute the template as code.
-internal sealed record QwenTools(string Before, string After)
+// Read the fixed instructions around the tool definitions from the GGUF.
+// Never execute the template as code. Only Coder supplies a fallback system role.
+internal sealed record QwenTools(string Before, string After, string? DefaultSystem = null)
 {
+    public bool Coder => DefaultSystem != null;
     private static readonly JsonSerializerOptions Json = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     public static QwenTools? From(Gguf file)
@@ -45,6 +46,11 @@ internal sealed record QwenTools(string Before, string After)
         {
             if (!ToolDefinition.ValidName(tool.Name) || !names.Add(tool.Name) || tool.Parameters.ValueKind != JsonValueKind.Object)
                 throw new ArgumentException("Expected unique function names and JSON Schema objects.", "tools");
+            if (Coder)
+            {
+                CoderTools.Definition(prompt, tool);
+                continue;
+            }
             var function = new { name = tool.Name, description = tool.Description, parameters = tool.Parameters };
             prompt.Append('\n').Append(JsonSerializer.Serialize(new { type = "function", function }, Json));
         }
@@ -52,10 +58,12 @@ internal sealed record QwenTools(string Before, string After)
     }
 
     public static void History(StringBuilder prompt, ToolCall[] calls, IReadOnlyList<ChatMessage> messages,
-        ref int index, HashSet<string> ids, bool hasText)
+        ref int index, HashSet<string> ids, bool hasText, bool coder)
     {
         if (calls.Length == 0)
             throw new ArgumentException("Expected assistant function calls.", "messages");
+        if (hasText && coder)
+            prompt.Append('\n');
         foreach (var call in calls)
         {
             if (!ToolDefinition.ValidName(call.Name) || string.IsNullOrWhiteSpace(call.Id) || !ids.Add(call.Id))
@@ -67,8 +75,11 @@ internal sealed record QwenTools(string Before, string After)
                     throw new JsonException();
                 if (hasText)
                     prompt.Append('\n');
-                prompt.Append("<tool_call>\n{\"name\": \"").Append(call.Name)
-                    .Append("\", \"arguments\": ").Append(JsonSerializer.Serialize(args.RootElement)).Append("}\n</tool_call>");
+                if (coder)
+                    CoderTools.History(prompt, call.Name, args.RootElement);
+                else
+                    prompt.Append("<tool_call>\n{\"name\": \"").Append(call.Name)
+                        .Append("\", \"arguments\": ").Append(JsonSerializer.Serialize(args.RootElement)).Append("}\n</tool_call>");
                 hasText = true;
             }
             catch (JsonException)
@@ -94,18 +105,25 @@ internal sealed record QwenTools(string Before, string After)
                 throw new ArgumentException("Tool results cannot include response delimiters.", "messages");
             prompt.Append("\n<tool_response>\n").Append(text).Append("\n</tool_response>");
         }
+        if (coder)
+            prompt.Append('\n');
     }
 }
 
 // Allow ordinary content to stream until the first native marker. All calls
 // are validated together, so no partial or later-invalid set can be executed.
-internal sealed class ToolCallParser(IReadOnlyList<ToolDefinition> tools, bool parallel)
+internal sealed class ToolCallParser(IReadOnlyList<ToolDefinition> tools, bool parallel, bool coder = false)
 {
     private const string Start = "<tool_call>";
     private const string End = "</tool_call>";
     private string pending = "";
     private StringBuilder? body;
     public ToolCall[] Calls { get; private set; } = [];
+
+    // A streaming error may follow visible content. Never include a raw
+    // argument, model-generated name or partial call in the error event.
+    internal static RequestError Invalid(string reason) =>
+        new($"Invalid function call from model. {reason}", "invalid_tool_call", status: 500);
 
     public string Accept(string text, string? finish)
     {
@@ -145,7 +163,7 @@ internal sealed class ToolCallParser(IReadOnlyList<ToolDefinition> tools, bool p
         }
         catch (JsonException)
         {
-            throw new RequestError("Invalid function call from model.", "invalid_tool_call", status: 500);
+            throw Invalid("Expected valid JSON argument values.");
         }
         return text;
     }
@@ -158,23 +176,33 @@ internal sealed class ToolCallParser(IReadOnlyList<ToolDefinition> tools, bool p
             if (limited && Start.AsSpan().StartsWith(rest, StringComparison.Ordinal))
                 return [];
             if (!rest.StartsWith(Start, StringComparison.Ordinal))
-                throw new JsonException();
+                throw Invalid("Unexpected text after a function call.");
             rest = rest[Start.Length..];
             var end = rest.IndexOf(End, StringComparison.Ordinal);
             if (limited && end < 0)
                 return [];
-            if (end < 0 || (!parallel && calls.Count > 0))
-                throw new JsonException();
-            using var doc = JsonDocument.Parse(rest[..end].ToString(), new JsonDocumentOptions { AllowDuplicateProperties = false });
-            var value = doc.RootElement;
-            if (value.ValueKind != JsonValueKind.Object ||
-                !value.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String ||
-                !value.TryGetProperty("arguments", out var args) || args.ValueKind != JsonValueKind.Object ||
-                !tools.Any(tool => tool.Name == name.GetString()))
-                throw new JsonException();
-            calls.Add(new ToolCall("call_" + Guid.NewGuid().ToString("N"), name.GetString()!, args.GetRawText()));
+            if (end < 0)
+                throw Invalid("The call ended without a closing tag.");
+            if (!parallel && calls.Count > 0)
+                throw Invalid("Multiple calls are disabled for this request.");
+            var (tool, args) = coder ? CoderTools.Parse(rest[..end], tools) : ParseJson(rest[..end]);
+            if (!ToolArguments.Validate(tool.Parameters, args))
+                throw Invalid("Arguments did not match the function schema.");
+            calls.Add(new ToolCall("call_" + Guid.NewGuid().ToString("N"), tool.Name, args.GetRawText()));
             rest = rest[(end + End.Length)..].TrimStart();
         }
         return calls.ToArray();
+    }
+
+    private (ToolDefinition, JsonElement) ParseJson(ReadOnlySpan<char> text)
+    {
+        using var doc = JsonDocument.Parse(text.ToString(), new JsonDocumentOptions { AllowDuplicateProperties = false });
+        var value = doc.RootElement;
+        if (value.ValueKind != JsonValueKind.Object ||
+            !value.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String ||
+            !value.TryGetProperty("arguments", out var args) || args.ValueKind != JsonValueKind.Object)
+            throw new JsonException();
+        var tool = tools.FirstOrDefault(t => t.Name == name.GetString()) ?? throw Invalid("Unknown function name.");
+        return (tool, args.Clone());
     }
 }

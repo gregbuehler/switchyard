@@ -161,6 +161,8 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                     else
                         Console.WriteLine($"{status.Model}   {(status.Cuda == null ? "CPU" : "CPU + CUDA")} · {status.ContextLength} token context");
                     Console.WriteLine($"CPU  {cpu}%     RAM  {status.ResidentBytes / 1048576.0:F1} MiB");
+                    if (status.QueueCapacity > 0)
+                        Console.WriteLine($"Queue     {status.Queued}/{status.QueueCapacity} waiting");
                     if (status.CpuSettings != null)
                         Console.WriteLine($"Settings  {status.CpuSettings}");
                     if (status.PromptCache is { } cache)

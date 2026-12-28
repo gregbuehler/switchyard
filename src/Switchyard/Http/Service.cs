@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Threading.RateLimiting;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -13,7 +14,7 @@ namespace Switchyard;
 internal static class Service
 {
     public static async Task Run(TransformerModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
-        int promptCacheEntries = 16, bool cacheContinuations = false)
+        int promptCacheEntries = 16, bool cacheContinuations = false, int queueSize = 0)
     {
         if (promptCacheTokens > 0)
         {
@@ -29,7 +30,7 @@ internal static class Service
         warmup.Prefill(default);
         warmup.Decode(default);
 
-        await using var app = Create(model, id, port, monitor, promptCacheTokens, promptCacheEntries, cacheContinuations);
+        await using var app = Create(model, id, port, monitor, promptCacheTokens, promptCacheEntries, cacheContinuations, queueSize);
         await app.StartAsync();
         Console.Error.WriteLine($"Serving {id} at {app.Urls.Single()}");
         await app.WaitForShutdownAsync();
@@ -51,18 +52,28 @@ internal static class Service
     }
 
     public static WebApplication Create(TransformerModel model, string id, int port, bool monitor, int promptCacheTokens = 0,
-        int promptCacheEntries = 16, bool cacheContinuations = false)
+        int promptCacheEntries = 16, bool cacheContinuations = false, int queueSize = 0)
     {
         var builder = Loopback(port);
         var cache = model.CreatePromptCache(promptCacheTokens, promptCacheEntries, cacheContinuations);
         var activity = new ActivitySnapshot(id, model.ContextLength);
         if (monitor)
             builder.Services.AddHostedService(_ => activity);
+        // One mutable execution engine. Queue asynchronously before allocating any request KV.
+        var slots = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
+        {
+            PermitLimit = 1,
+            QueueLimit = queueSize,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst
+        });
         var app = builder.Build();
+        app.Lifetime.ApplicationStopped.Register(slots.Dispose);
         if (monitor)
             app.MapGet("/switchyard/v1/status", () => activity.Read() with
             {
                 CpuSettings = model.Cpu.ToString(),
+                QueueCapacity = queueSize,
+                Queued = (int)(slots.GetStatistics()?.CurrentQueuedCount ?? 0),
                 PromptCache = cache?.Stats,
                 Cuda = model.Cuda?.Stats
             });
@@ -81,7 +92,9 @@ internal static class Service
                 if (!http.Request.HasJsonContentType())
                     throw new RequestError("Use application/json.");
                 var request = await ChatRequest.Read(http.Request.Body, cancellation);
-                if (!activity.TryBegin())
+                using var lease = await slots.AcquireAsync(1, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                if (!lease.IsAcquired || !activity.TryBegin())
                     throw new RequestError("Generation slot is busy.", "server_busy", status: 429);
                 try
                 {

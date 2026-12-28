@@ -21,6 +21,7 @@ Use these published SHA-256 values to identify the exact GGUF files. Keep weight
 | --- | --- |
 | [TinyStories 15M Q8_0](https://huggingface.co/ggml-org/tiny-llamas/blob/main/stories15M-q8_0.gguf) | `2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6` |
 | [Qwen3-0.6B Q8_0](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf) | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` |
+| [Granite 3.1 1B-A400M Instruct Q4_K_M](https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF/blob/940d2e1f9f65330615c7c8e980e6c5ac73d3360c/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf) | `3a2ec1c2a78cb29d901e29bbf5162dcd03381e13803d2cbdcff838d4d08142eb` |
 | [Qwen3-Coder-30B-A3B-Instruct Q3_K_S](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf) | `17d51f5310e9a598e5ac914d30f401fb2d1bc3b6a06a846919099eac09364ae1` |
 | [Qwen3-Coder-30B-A3B-Instruct Q4_K_M](https://huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf) | `f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335` |
 

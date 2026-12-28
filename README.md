@@ -48,7 +48,8 @@ The server listens on loopback without authentication and handles one generation
 | GGUF architecture | What you can run |
 | --- | --- |
 | `qwen3` | Dense models with chat, reasoning effort and tool calls on supported templates |
-| `qwen3moe` | [Mixture-of-experts models](docs/architecture/moe.md) including Qwen3-Coder 30B, which supports direct chat |
+| `qwen3moe` | [Mixture-of-experts models](docs/architecture/moe.md) including Qwen3-Coder 30B, with [direct chat and function calls](docs/guides/coder-tools.md) |
+| `granitemoe` | [Granite 3.1 1B-A400M Instruct](docs/architecture/granite.md) with direct chat and eight active experts per layer |
 | `llama` | Raw text completion with SentencePiece and byte fallback, including the [27 MB TinyStories example](docs/guides/examples.md#cpu-smoke-run) |
 
 **Have your own GGUF?** Substitute its path below to check chat features and estimate memory before loading the weights.
@@ -77,6 +78,8 @@ Results are medians of eight Mac runs or three Windows runs, except round-robin 
 
 - **Run a larger model.** Set a [GPU memory budget](docs/guides/cuda.md) and choose [which experts stay on the GPU](docs/guides/placement.md).
 - **Tune a conversation.** Set a [reasoning budget](docs/guides/cli.md#effort) or [reuse prompt history](docs/guides/prompt-cache.md).
+- **Generate JSON.** [Constrain output to a schema](docs/guides/structured-output.md) in the CLI or over HTTP.
+- **Tune for your machine.** [Benchmark and save settings](docs/guides/tuning.md) or [reduce long-context memory](docs/guides/long-context.md).
 - **Measure performance.** Compare [time per correct answer](docs/benchmarks/README.md) alongside token throughput.
 - **Work on the engine.** Follow [a request from prompt to token](docs/architecture/runtime.md#from-a-request-to-a-token) or [add a model family](docs/architecture/adding-models.md).
 

@@ -7,54 +7,129 @@ internal sealed partial class TransformerModel
 {
     private const int HistoryTile = 4;
 
+    internal const int AttentionBlock = 128;
+
+    internal static int ScoreCapacity(int positions, bool tiled) =>
+        tiled ? Math.Min(positions, AttentionBlock) : positions;
+
     // One or two adjacent queries against the same KV head. The current token
-    // always comes from projection scratch, including on a replay or FP16 cache.
+    // always comes from FP32 projection scratch, including on replay.
     internal static void AttendGroup(KvCache cache, int head, int position, ReadOnlySpan<float> query,
         ReadOnlySpan<float> currentKey, ReadOnlySpan<float> currentValue, Span<float> output,
-        Span<float> scores, Span<float> history)
+        Span<float> scores, Span<float> history, float? attentionScale = null, bool tiled = false)
     {
         var width = currentKey.Length;
         var start = cache.HeadOffset(head);
-        var scale = 1 / MathF.Sqrt(width);
+        var scale = attentionScale ?? 1 / MathF.Sqrt(width);
         var paired = query.Length == 2 * width;
-        var a = scores[..(position + 1)];
-        var b = scores[(position + 1)..];
-        var tiles = paired ? position / HistoryTile * HistoryTile : 0;
-        var single = history[..width];
+        var length = position + 1;
+        var block = ScoreCapacity(length, tiled);
+        var online = block < length;
+        var first = new OnlineSoftmax();
+        var second = new OnlineSoftmax();
+        output.Clear();
 
+        for (var offset = 0; offset < length; offset += block)
+        {
+            var count = Math.Min(block, length - offset);
+            var past = Math.Min(count, position - offset);
+            var a = scores[..count];
+            var b = paired ? scores.Slice(count, count) : default;
+            var location = start + offset * width;
+            ScoreKeys(cache, location, past, query, currentKey, scale, a, b, history);
+
+            if (online)
+            {
+                first.Update(a, output[..width]);
+                if (paired)
+                    second.Update(b, output[width..]);
+            }
+            else
+            {
+                // Keep the original reduction order for the default path
+                // and for short sequences fitting in one block.
+                Softmax(a);
+                if (paired)
+                    Softmax(b);
+            }
+            AddValues(cache, location, past, output, currentValue, a, b, history);
+        }
+        if (online)
+        {
+            Divide(output[..width], first.Mass);
+            if (paired)
+                Divide(output[width..], second.Mass);
+        }
+    }
+
+    private static void ScoreKeys(KvCache cache, int start, int past, ReadOnlySpan<float> query,
+        ReadOnlySpan<float> currentKey, float scale, Span<float> a, Span<float> b, Span<float> history)
+    {
+        var width = currentKey.Length;
+        var tiles = !b.IsEmpty && width % Vector<float>.Count == 0 ? past / HistoryTile * HistoryTile : 0;
         for (var t = 0; t < tiles; t += HistoryTile)
         {
             var keys = cache.ReadKey(start + t * width, history);
             ScoreTile(query, keys, scale, a[t..], b[t..]);
         }
-        for (var t = tiles; t <= position; t++)
+        for (var t = tiles; t < a.Length; t++)
         {
-            var key = t == position ? currentKey : cache.ReadKey(start + t * width, single);
+            var key = t == past ? currentKey : cache.ReadKey(start + t * width, history[..width]);
             a[t] = Dot(query[..width], key) * scale;
-            if (paired)
+            if (!b.IsEmpty)
                 b[t] = Dot(query[width..], key) * scale;
         }
+    }
 
-        Softmax(a);
-        if (paired)
-            Softmax(b);
-
-        output.Clear();
+    private static void AddValues(KvCache cache, int start, int past, Span<float> output,
+        ReadOnlySpan<float> currentValue, ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> history)
+    {
+        var width = currentValue.Length;
+        var tiles = !b.IsEmpty && width % Vector<float>.Count == 0 ? past / HistoryTile * HistoryTile : 0;
         for (var t = 0; t < tiles; t += HistoryTile)
         {
             var values = cache.ReadValue(start + t * width, history);
             AccumulateTile(output, values, a[t..], b[t..]);
         }
-        for (var t = tiles; t <= position; t++)
+        for (var t = tiles; t < a.Length; t++)
         {
-            var value = t == position ? currentValue : cache.ReadValue(start + t * width, single);
+            var value = t == past ? currentValue : cache.ReadValue(start + t * width, history[..width]);
             Accumulate(output[..width], value, a[t]);
-            if (paired)
+            if (!b.IsEmpty)
                 Accumulate(output[width..], value, b[t]);
         }
     }
 
+    private struct OnlineSoftmax
+    {
+        private float peak;
+        public float Mass { get; private set; }
+
+        // The accumulator holds the unnormalized weighted sum relative to
+        // peak. A larger peak changes units for both numerator and denominator.
+        public void Update(Span<float> scores, Span<float> output)
+        {
+            var maximum = ScoreMaximum(scores);
+            if (Mass == 0)
+                peak = maximum;
+            else if (maximum > peak)
+            {
+                var factor = MathF.Exp(peak - maximum);
+                Scale(output, factor);
+                Mass *= factor;
+                peak = maximum;
+            }
+            Mass += Exponentiate(scores, peak);
+        }
+    }
+
     private static void Softmax(Span<float> scores)
+    {
+        var total = Exponentiate(scores, ScoreMaximum(scores));
+        Divide(scores, total);
+    }
+
+    private static float ScoreMaximum(ReadOnlySpan<float> scores)
     {
         var blocks = MemoryMarshal.Cast<float, Vector<float>>(scores);
         var end = blocks.Length * Vector<float>.Count;
@@ -69,12 +144,24 @@ internal sealed partial class TransformerModel
         }
         for (var i = end; i < scores.Length - 1; i++)
             max = MathF.Max(max, scores[i]);
+        return max;
+    }
+
+    private static float Exponentiate(Span<float> scores, float max)
+    {
         var total = 0f;
         for (var i = 0; i < scores.Length; i++)
         {
             scores[i] = MathF.Exp(scores[i] - max);
             total += scores[i];
         }
+        return total;
+    }
+
+    private static void Divide(Span<float> scores, float total)
+    {
+        var blocks = MemoryMarshal.Cast<float, Vector<float>>(scores);
+        var end = blocks.Length * Vector<float>.Count;
         // Keep the exponential sum in its original order and divide by
         // the total directly, preserving FP32 rounding for every score.
         for (var i = 0; i < blocks.Length; i++)
