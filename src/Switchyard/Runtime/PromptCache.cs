@@ -23,7 +23,9 @@ internal sealed partial class TransformerModel
     // immutable pages. A branch can end anywhere inside the last shared page.
     internal sealed class PromptCache
     {
-        private const int PageSize = 32;
+        // Larger contiguous runs help CPU attention. Bound the payload of
+        // each page so trimming a partially shared page stays affordable.
+        private readonly int pageSize;
         private sealed record Page(int[] Ids, KvCache[] History);
         private readonly record struct Slice(Page Page, int Length);
         private sealed record Entry(string? Key, Slice[] Slices, int Length, float[]? Final)
@@ -43,6 +45,7 @@ internal sealed partial class TransformerModel
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
             this.owner = owner;
+            pageSize = (int)Math.Clamp((128L << 20) / Math.Max(1, owner.KvBytesPerToken), 1, 512);
             Capacity = PromptCacheCapacity(capacity, owner.ContextLength, maxEntries);
             MaxEntries = maxEntries;
             Continuations = continuations;
@@ -99,8 +102,8 @@ internal sealed partial class TransformerModel
             return (best, longest);
         }
 
-        internal int Restore(TransformerModel model, string? key, IReadOnlyList<int> ids,
-            KvCache[] target, Span<float> activation, CancellationToken cancellation)
+        internal KvPrefix? Restore(TransformerModel model, string? key, IReadOnlyList<int> ids,
+            CancellationToken cancellation)
         {
             if (model != owner)
                 throw new ArgumentException("A prompt cache belongs to one loaded model.");
@@ -108,37 +111,34 @@ internal sealed partial class TransformerModel
             {
                 var (entry, shared) = Find(key, ids, cancellation);
                 if (entry == null)
-                    return 0;
-                if (shared == ids.Count)
-                {
-                    if (shared == entry.Length && entry.Final != null)
-                        entry.Final.CopyTo(activation);
-                    else
-                        shared--; // Replay the final token to recover its activation.
-                }
+                    return null;
+                var final = shared == ids.Count && shared == entry.Length ? entry.Final : null;
+                if (shared == ids.Count && final == null)
+                    shared--; // Replay the final token to recover its activation.
+                if (shared == 0)
+                    return null;
 
-                foreach (var layer in target)
-                    layer.BeginRestore();
-                var offset = 0;
-                foreach (var slice in entry.Slices)
+                // Snapshot the slice boundaries and page references under the
+                // lock. Publish can later replace a slice with a shorter page.
+                int count = 0, end = 0;
+                while (end < shared)
+                    end += entry.Slices[count++].Length;
+                var slices = new KvSlice[count];
+                end = 0;
+                for (var i = 0; i < count; i++)
                 {
-                    if (offset == shared)
-                        break;
                     cancellation.ThrowIfCancellationRequested();
-                    var count = Math.Min(slice.Length, shared - offset);
-                    for (var layer = 0; layer < target.Length; layer++)
-                        slice.Page.History[layer].CopyRangeTo(target[layer], 0, offset, count);
-                    offset += count;
+                    var slice = entry.Slices[i];
+                    end = Math.Min(end + slice.Length, shared);
+                    slices[i] = new(slice.Page.History, end);
                 }
-                foreach (var layer in target)
-                    layer.Identity.Mark(entry.Tag, shared);
-                return shared;
+                return new KvPrefix(entry.Tag, slices, final);
             }
         }
 
         // Recheck the resident prefixes at publication. Another session can
         // finish between restore and store. No lock spans model evaluation.
-        internal void Store(string? key, IReadOnlyList<int> ids, int restored, KvCache[] source,
+        internal void Store(string? key, IReadOnlyList<int> ids, int restored, KvHistory[] source,
             float[] activation, CancellationToken cancellation, bool continuation = false)
         {
             lock (gate)
@@ -169,7 +169,7 @@ internal sealed partial class TransformerModel
                     }
                     for (var offset = shared; offset < length;)
                     {
-                        var n = Math.Min(PageSize, length - offset);
+                        var n = Math.Min(pageSize, length - offset);
                         var page = CopyPage(ids, source, offset, n, cancellation);
                         slices.Add(new Slice(page, n));
                         offset += n;
@@ -195,7 +195,7 @@ internal sealed partial class TransformerModel
             }
         }
 
-        private Page CopyPage(IReadOnlyList<int> ids, KvCache[] source, int offset, int count,
+        private Page CopyPage(IReadOnlyList<int> ids, KvHistory[] source, int offset, int count,
             CancellationToken cancellation)
         {
             var history = new KvCache[source.Length];
@@ -203,7 +203,7 @@ internal sealed partial class TransformerModel
             {
                 cancellation.ThrowIfCancellationRequested();
                 history[i] = new KvCache(count, owner.kvWidth, owner.Cpu.KvPrecision, owner.kvHeads);
-                source[i].CopyRangeTo(history[i], offset, 0, count);
+                source[i].CopyRangeTo(history[i], offset, count);
             }
             var tokens = new int[count];
             for (var i = 0; i < count; i++)
@@ -251,7 +251,16 @@ internal sealed partial class TransformerModel
             var trim = new Dictionary<Page, Page>(ReferenceEqualityComparer.Instance);
             foreach (var (page, count) in usage)
                 if (count < page.Ids.Length)
-                    trim.Add(page, CopyPage(page.Ids, page.History, 0, count, cancellation));
+                {
+                    var history = new KvCache[page.History.Length];
+                    for (var i = 0; i < history.Length; i++)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        history[i] = new KvCache(count, owner.kvWidth, owner.Cpu.KvPrecision, owner.kvHeads);
+                        page.History[i].CopyRangeTo(history[i], 0, 0, count);
+                    }
+                    trim.Add(page, new Page(page.Ids[..count], history));
+                }
 
             cancellation.ThrowIfCancellationRequested();
             if (trim.Count > 0)

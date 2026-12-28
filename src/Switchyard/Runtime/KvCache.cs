@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace Switchyard;
 
-// History for one layer. Keep the current token in FP32 through attention.
+// One head-major storage block. Keep the current token in FP32 through attention.
 // Only subsequent tokens see a rounded copy, including after prompt prefill.
 internal sealed class KvCache
 {
@@ -18,6 +18,7 @@ internal sealed class KvCache
     {
         if (positions <= 0 || width <= 0 || heads <= 0 || width % heads != 0)
             throw new ArgumentException("Invalid KV cache dimensions.");
+        Positions = positions;
         this.width = width;
         this.precision = precision;
         var length = checked(positions * width);
@@ -63,35 +64,13 @@ internal sealed class KvCache
         _ => 2 * keys!.LongLength * sizeof(float)
     };
 
-    // [head, position, channel] keeps successive tokens of a head contiguous.
-    // Mirrors keep this small handle, never the session or cached KV arrays.
-    // A snapshot tag denotes exact copied bytes, even when two sessions use
-    // the same token IDs but different prefill or placement histories.
-    internal sealed class Origin
-    {
-        private object? snapshot;
-        private int length;
-
-        internal bool Covers(object tag, int count) => tag == snapshot && count <= length;
-        internal void Mark(object tag, int count) => (snapshot, length) = (tag, count);
-
-        internal int Reusable(Origin? device, int end, int position)
-        {
-            if (device == this)
-                return end == position ? position : 0;
-            if (device == null || snapshot == null || snapshot != device.snapshot)
-                return 0;
-            return Math.Min(Math.Min(length, device.length), Math.Min(end, position));
-        }
-    }
-
-    internal Origin Identity { get; private set; } = new();
-    internal void BeginRestore() => Identity = new();
+    internal int Positions { get; }
+    internal int Width => width;
 
     internal void CopyInterleaved(int start, Span<float> target)
     {
         if (keys == null || start < 0 || target.Length % (2 * width) != 0 ||
-            target.Length / (2 * width) > headStride / headWidth - start)
+            target.Length / (2 * width) > Positions - start)
             throw new ArgumentException("Invalid device KV prefix.");
         for (var i = 0; i < target.Length; i += 2 * width, start++)
             for (var h = 0; h < width / headWidth; h++)
@@ -111,7 +90,7 @@ internal sealed class KvCache
     {
         if (target.width != width || target.headWidth != headWidth || target.precision != precision
             || sourceStart < 0 || targetStart < 0 || count < 0
-            || count > headStride / headWidth - sourceStart || count > target.headStride / headWidth - targetStart)
+            || count > Positions - sourceStart || count > target.Positions - targetStart)
             throw new ArgumentException("Incompatible KV range.");
         var size = count * headWidth;
         for (var head = 0; head < width / headWidth; head++)
@@ -138,7 +117,7 @@ internal sealed class KvCache
 
     public void Commit(int position, ReadOnlySpan<float> key, ReadOnlySpan<float> value)
     {
-        if ((uint)position >= headStride / headWidth || key.Length != width || value.Length != width)
+        if ((uint)position >= Positions || key.Length != width || value.Length != width)
             throw new ArgumentException("Invalid KV cache write.");
         var offset = position * headWidth;
         for (var start = 0; start < width; start += headWidth, offset += headStride)

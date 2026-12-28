@@ -5,8 +5,8 @@ public class PromptCacheTests
     [Fact]
     public void DevicePrefixRequiresCommonSnapshotAndStopsAtTheCopiedExtent()
     {
-        var a = new KvCache(8, 1, KvPrecision.Float32);
-        var b = new KvCache(8, 1, KvPrecision.Float32);
+        var a = new KvHistory(new KvCache(8, 1, KvPrecision.Float32));
+        var b = new KvHistory(new KvCache(8, 1, KvPrecision.Float32));
         var stamp = new object();
         Assert.Equal(0, b.Identity.Reusable(a.Identity, 8, 8));
         Assert.Equal(8, a.Identity.Reusable(a.Identity, 8, 8));
@@ -17,7 +17,7 @@ public class PromptCacheTests
         Assert.Equal(3, b.Identity.Reusable(a.Identity, 3, 7));
         Assert.Equal(2, b.Identity.Reusable(a.Identity, 8, 2));
         var mirror = a.Identity;
-        a.BeginRestore();
+        a = new KvHistory(new KvCache(8, 1, KvPrecision.Float32));
         a.Identity.Mark(new object(), 8);
         Assert.Equal(0, b.Identity.Reusable(a.Identity, 8, 7));
         Assert.Equal(4, b.Identity.Reusable(mirror, 8, 7));
@@ -28,17 +28,19 @@ public class PromptCacheTests
     {
         using var model = TestModel.Load();
         var cache = model.CreatePromptCache(32)!;
-        KvCache New() => new(8, 4, KvPrecision.Float32);
+        KvHistory New(KvPrefix? prefix = null) => new(new KvCache(8, 4, KvPrecision.Float32), prefix);
         var a = New();
-        var b = New();
-        var c = New();
         var ids = new[] { 1, 2, 3 };
         float[] final = [0];
         cache.Store("a", ids, 0, [a], final, default);
-        Assert.Equal(2, cache.Restore(model, "a", [1, 2, 4], [b], final, default));
+        var fork = cache.Restore(model, "a", [1, 2, 4], default)!;
+        Assert.Equal(2, fork.Length);
+        var b = New(fork);
         Assert.Equal(2, b.Identity.Reusable(a.Identity, 3, 3));
         cache.Store("a", [1, 2, 4], 2, [b], final, default);
-        Assert.Equal(3, cache.Restore(model, "a", [1, 2, 4], [c], final, default));
+        var hit = cache.Restore(model, "a", [1, 2, 4], default)!;
+        Assert.Equal(3, hit.Length);
+        var c = New(hit);
         Assert.Equal(3, c.Identity.Reusable(b.Identity, 3, 3));
         Assert.Equal(0, c.Identity.Reusable(a.Identity, 3, 3));
         cache.Store("other", ids, 0, [c], final, default);
@@ -47,7 +49,7 @@ public class PromptCacheTests
         // A concurrent store can match IDs without sharing restored bytes.
         var unrelated = New();
         cache.Store("a", [1, 2, 4, 5], 0, [unrelated], final, default);
-        cache.Restore(model, "a", [1, 2, 4, 5], [c], final, default);
+        c = New(cache.Restore(model, "a", [1, 2, 4, 5], default));
         Assert.Equal(0, c.Identity.Reusable(unrelated.Identity, 4, 4));
     }
 
@@ -223,7 +225,7 @@ public class PromptCacheTests
                 var x = (float)ids[pos];
                 kv.Commit(pos, [x, x, x, x], [-x, -x, -x, -x]);
             }
-            cache.Store(null, ids, reused, [kv], [ids[^1]], default);
+            cache.Store(null, ids, reused, [new KvHistory(kv)], [ids[^1]], default);
         }
 
         Save(first, 0);
@@ -232,15 +234,16 @@ public class PromptCacheTests
             cache.Stats);
 
         var restored = new KvCache(50, 4, model.Cpu.KvPrecision);
-        float[] final = [0];
-        Assert.Equal(38, cache.Restore(model, null, branch, [restored], final, default));
-        Assert.Equal(102f, final[0]);
+        var matched = cache.Restore(model, null, branch, default)!;
+        Assert.Equal(38, matched.Length);
+        Assert.Equal(102f, matched.Final.Span[0]);
+        new KvHistory(null, matched).CopyRangeTo(restored, 0, branch.Length);
         for (var i = 0; i < branch.Length; i++)
         {
             Assert.Equal(branch[i], restored.ReadKey(i * 4, new float[4])[0]);
             Assert.Equal(-branch[i], restored.ReadValue(i * 4, new float[4])[0]);
         }
-        Assert.Equal(36, cache.Restore(model, null, first, [restored], final, default));
+        Assert.Equal(36, cache.Restore(model, null, first, default)!.Length);
     }
 
     [Fact]
@@ -249,7 +252,7 @@ public class PromptCacheTests
         using var model = TestModel.Load();
         var cache = model.CreatePromptCache(64, 1)!;
         var ids = Enumerable.Range(1, 40).ToArray();
-        var before = new KvCache(40, 4, KvPrecision.Float32);
+        var before = new KvHistory(new KvCache(40, 4, KvPrecision.Float32));
         cache.Store("old", ids, 0, [before], [99f], default);
         var stats = cache.Stats;
         using var cancel = new CancellationTokenSource();
@@ -257,9 +260,9 @@ public class PromptCacheTests
         Assert.Throws<OperationCanceledException>(() =>
             cache.Store("new", changed, 0, [before], [100f], cancel.Token));
         Assert.Equal(stats, cache.Stats);
-        float[] activation = [0];
-        Assert.Equal(40, cache.Restore(model, "old", ids, [before], activation, default));
-        Assert.Equal(99f, activation[0]);
+        var original = cache.Restore(model, "old", ids, default)!;
+        Assert.Equal(40, original.Length);
+        Assert.Equal(99f, original.Final.Span[0]);
     }
 
     private sealed class CancelOnRead(int[] ids, CancellationTokenSource cancel, int at) : IReadOnlyList<int>

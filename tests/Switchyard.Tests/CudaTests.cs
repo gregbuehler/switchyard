@@ -48,25 +48,30 @@ public class CudaTests
         {
             foreach (var d in new[] { 32, 128 })
             {
-                MoeFixture.Write(path, width: d, expertWidth: d, attention: true);
+                MoeFixture.Write(path, width: d, expertWidth: d, attention: true, generated: ["ok"]);
                 using var file = new Gguf(path);
                 var options = new CpuOptions(threads: 1, quantize: false);
                 using var host = new TransformerModel(file, cpu: options, cuda: new CudaOptions());
-                using var gpu = new TransformerModel(file, cpu: options, cuda: new CudaOptions(KvTokens: 135));
-                var cache = gpu.CreatePromptCache(256);
-                Assert.Equal(135 * gpu.KvBytesPerToken, gpu.Cuda!.Stats.KvBytes);
-                var prefix = string.Concat(Enumerable.Repeat("ABC", 44));
+                // Cross a cache page on one case. Alternating branches forces
+                // interleaved host uploads before attention leaves the GPU window.
+                var prefix = string.Concat(Enumerable.Repeat("ABC", d == 32 ? 177 : 44));
+                var window = prefix.Length + 3;
+                using var gpu = new TransformerModel(file, cpu: options, cuda: new CudaOptions(KvTokens: window));
+                var cache = gpu.CreatePromptCache(2 * window);
+                Assert.Equal(window * gpu.KvBytesPerToken, gpu.Cuda!.Stats.KvBytes);
                 var a = Start(prefix);
                 var before = gpu.Cuda.Stats.UploadedBytes;
                 var b = Start(prefix + "B");
-                Assert.Equal(132, b.Device.CachedTokens);
-                Assert.InRange(gpu.Cuda.Stats.UploadedBytes - before, 1, 132 * gpu.KvBytesPerToken - 1);
+                Assert.Equal(prefix.Length, b.Device.CachedTokens);
+                Assert.Equal(7 * gpu.KvBytesPerToken, b.Device.PrivateKvBytes);
+                Assert.InRange(gpu.Cuda.Stats.UploadedBytes - before, 1, prefix.Length * gpu.KvBytesPerToken - 1);
+                cache!.Clear();
                 for (var i = 0; i < 7; i++)
                 {
                     Step(a.Host, a.Device);
                     Step(b.Host, b.Device);
                 }
-                Assert.Equal(138, gpu.Cuda.Stats.AttentionTokens);
+                Assert.Equal(prefix.Length + 6, gpu.Cuda.Stats.AttentionTokens);
 
                 (TransformerModel.Session Host, TransformerModel.Session Device) Start(string input)
                 {

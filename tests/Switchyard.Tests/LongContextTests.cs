@@ -39,11 +39,12 @@ public class LongContextTests(ITestOutputHelper log)
                 query[i] = random.NextSingle() * 2 - 1;
 
             Assert.Equal(positions * KvCache.BytesPerPosition(width, 1, precision), cache.StorageBytes);
+            var pages = new KvHistory(cache);
             var full = new float[query.Length];
             foreach (var tiled in new[] { false, true })
             {
                 var scores = new float[2 * TransformerModel.ScoreCapacity(positions, tiled)];
-                void Step() => TransformerModel.AttendGroup(cache, 0, positions - 1, query,
+                void Step() => TransformerModel.AttendGroup(pages, 0, positions - 1, query,
                     key, value, output, scores, tile, tiled: tiled);
 
                 for (var i = 0; i < 3; i++)

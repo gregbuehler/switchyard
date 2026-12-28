@@ -341,14 +341,27 @@ internal sealed partial class TransformerModel : IDisposable
         public float[] Value { get; } = new float[model.kvWidth];
     }
 
-    private sealed partial class State(TransformerModel model, int positions) : Lane(model)
+    private KvHistory[] CreateHistory(int positions, KvPrefix? prefix, CancellationToken cancellation)
+    {
+        int writable = positions - (prefix?.Length ?? 0);
+        var histories = new KvHistory[layers.Length];
+        for (var i = 0; i < histories.Length; i++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var suffix = writable == 0 ? null : new KvCache(writable, kvWidth, Cpu.KvPrecision, kvHeads);
+            histories[i] = new KvHistory(suffix, prefix, i);
+        }
+        return histories;
+    }
+
+    private sealed partial class State(TransformerModel model, int positions, KvPrefix? prefix = null,
+        CancellationToken cancellation = default) : Lane(model)
     {
         private readonly TransformerModel owner = model;
         public DecodeProfile? Profile { get; set; }
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
         public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
-        public KvCache[] Cache { get; } = model.layers
-            .Select(_ => new KvCache(positions, model.kvWidth, model.Cpu.KvPrecision, model.kvHeads)).ToArray();
+        public KvHistory[] Cache { get; } = model.CreateHistory(positions, prefix, cancellation);
 
         // Assign complete query pairs to a worker. Each job reads one KV head.
         private readonly int jobs = model.heads / model.headsPerJob;
@@ -356,10 +369,10 @@ internal sealed partial class TransformerModel : IDisposable
             * Math.Min(model.heads, model.workers.Count * model.headsPerJob))];
         private readonly float[] history = new float[checked(model.headWidth * HistoryTile * Math.Min(model.heads / model.headsPerJob, model.workers.Count))];
         private Action<int>? processHeads;
-        private KvCache currentCache = null!;
+        private KvHistory currentCache = null!;
         private int position, chunks;
 
-        public void Attend(KvCache cache, int tokenPosition)
+        public void Attend(KvHistory cache, int tokenPosition)
         {
             currentCache = cache;
             position = tokenPosition;
@@ -381,7 +394,7 @@ internal sealed partial class TransformerModel : IDisposable
             AttendHeads(this, currentCache, position, index, first, end);
         }
 
-        private void AttendHeads(Lane lane, KvCache cache, int tokenPosition, int index, int first, int end)
+        private void AttendHeads(Lane lane, KvHistory cache, int tokenPosition, int index, int first, int end)
         {
             var width = owner.headWidth;
             var queries = width * owner.headsPerJob;

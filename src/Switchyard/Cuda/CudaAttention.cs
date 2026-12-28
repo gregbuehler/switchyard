@@ -14,7 +14,7 @@ internal sealed partial class TransformerModel
 
     // Host KV remains authoritative for prefix reuse, switching sessions and
     // positions beyond the device window. One stream fence returns K, V and O.
-    private void DeviceAttention(Layer layer, int index, KvCache cache, ReadOnlySpan<Lane> tokens, int position)
+    private void DeviceAttention(Layer layer, int index, KvHistory cache, ReadOnlySpan<Lane> tokens, int position)
     {
         var gpu = Cuda!;
         using var scope = gpu.Enter();
@@ -61,7 +61,7 @@ internal sealed unsafe partial class CudaBackend
     private ulong kvArena;
     private nint prepareHeads, attendHeads;
     private long attentionTokens;
-    private (KvCache.Origin? Owner, int End)[] mirrors = [];
+    private (KvHistory.Origin? Owner, int End)[] mirrors = [];
     public int KvTokens { get; private set; }
     public long KvBytes { get; private set; }
 
@@ -92,12 +92,12 @@ internal sealed unsafe partial class CudaBackend
         KvTokens = tokens;
         KvBytes = bytes;
         Budget -= bytes;
-        mirrors = new (KvCache.Origin?, int)[layers];
+        mirrors = new (KvHistory.Origin?, int)[layers];
     }
 
     private ulong History(int index) => kvArena + (ulong)(index * (KvBytes / mirrors.Length));
 
-    internal void RestoreKv(int index, KvCache cache, int position, int width)
+    internal void RestoreKv(int index, KvHistory cache, int position, int width)
     {
         var (owner, end) = mirrors[index];
         var resident = cache.Identity.Reusable(owner, end, position);
@@ -110,7 +110,7 @@ internal sealed unsafe partial class CudaBackend
         for (var t = resident; t < position;)
         {
             var count = Math.Min(capacity / stride, position - t);
-            cache.CopyInterleaved(t, Host(0, count * stride));
+            cache.CopyInterleaved(t, count, Host(0, count * stride));
             var bytes = count * stride * sizeof(float);
             var dest = History(index) + (ulong)t * (ulong)stride * sizeof(float);
             Check(cuMemcpyHtoDAsync_v2(dest, host, (nuint)bytes, stream));
@@ -120,7 +120,7 @@ internal sealed unsafe partial class CudaBackend
         }
     }
 
-    internal void CommitKv(int index, KvCache cache, int end) => mirrors[index] = (cache.Identity, end);
+    internal void CommitKv(int index, KvHistory cache, int end) => mirrors[index] = (cache.Identity, end);
 
     internal void Attend(int index, int first, int n, int heads, int kvHeads, int d, float epsilon, int input, int output)
     {

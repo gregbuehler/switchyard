@@ -14,12 +14,11 @@ internal sealed partial class TransformerModel
 
     // One or two adjacent queries against the same KV head. The current token
     // always comes from FP32 projection scratch, including on replay.
-    internal static void AttendGroup(KvCache cache, int head, int position, ReadOnlySpan<float> query,
+    internal static void AttendGroup(KvHistory cache, int head, int position, ReadOnlySpan<float> query,
         ReadOnlySpan<float> currentKey, ReadOnlySpan<float> currentValue, Span<float> output,
         Span<float> scores, Span<float> history, float? attentionScale = null, bool tiled = false)
     {
         var width = currentKey.Length;
-        var start = cache.HeadOffset(head);
         var scale = attentionScale ?? 1 / MathF.Sqrt(width);
         var paired = query.Length == 2 * width;
         var length = position + 1;
@@ -35,8 +34,17 @@ internal sealed partial class TransformerModel
             var past = Math.Min(count, position - offset);
             var a = scores[..count];
             var b = paired ? scores.Slice(count, count) : default;
-            var location = start + offset * width;
-            ScoreKeys(cache, location, past, query, currentKey, scale, a, b, history);
+            // Page boundaries split storage only. Keep softmax and its
+            // reduction order over the whole logical attention block.
+            var keys = cache.Read(offset, count);
+            var values = keys;
+            int at = 0;
+            while (keys.Next(out var page, out var start, out var size))
+            {
+                ScoreKeys(page, page.HeadOffset(head) + start * width, Math.Min(size, past - at),
+                    query, currentKey, scale, a.Slice(at, size), paired ? b.Slice(at, size) : default, history);
+                at += size;
+            }
 
             if (online)
             {
@@ -52,7 +60,13 @@ internal sealed partial class TransformerModel
                 if (paired)
                     Softmax(b);
             }
-            AddValues(cache, location, past, output, currentValue, a, b, history);
+            at = 0;
+            while (values.Next(out var page, out var start, out var size))
+            {
+                AddValues(page, page.HeadOffset(head) + start * width, Math.Min(size, past - at),
+                    output, currentValue, a.Slice(at, size), paired ? b.Slice(at, size) : default, history);
+                at += size;
+            }
         }
         if (online)
         {

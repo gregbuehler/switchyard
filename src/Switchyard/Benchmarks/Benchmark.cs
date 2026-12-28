@@ -135,6 +135,7 @@ internal static class Benchmark
             };
         var prefillTimes = new double[runs];
         int cached = 0, fresh = 0;
+        long privateKvBytes = 0;
         var times = new double[runs];
         var firstTimes = new double[runs];
         var speeds = new double[runs];
@@ -204,6 +205,7 @@ internal static class Benchmark
 
             prefillTimes[i] = prefill.TotalMilliseconds;
             cached = session.CachedTokens;
+            privateKvBytes = session.PrivateKvBytes;
             fresh = session.PromptTokens - cached;
             times[i] = total.TotalMilliseconds;
             firstTimes[i] = firstTime.TotalMilliseconds;
@@ -228,6 +230,8 @@ internal static class Benchmark
         var ms = Median(prefillTimes);
         var rate = fresh == 0 || ms <= 0 ? "" : $" · {fresh * 1000 / ms:F1} tok/s";
         Console.WriteLine($"Prefill       {ms:F1} ms · {fresh} evaluated · {cached} cached{rate}");
+        if (options.Profile && promptCache != null)
+            Console.WriteLine($"Host KV       {cached * model.KvBytesPerToken / 1048576.0:F2} MiB shared · {privateKvBytes / 1048576.0:F2} MiB private capacity");
         SaveCapture();
         if (config.ExpertCount > 0 && options.Profile)
             Console.WriteLine($"Routing       {selections} selections · {routes.Count} distinct layer/expert pairs including warm-up");

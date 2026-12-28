@@ -44,12 +44,13 @@ public class TiledAttentionTests
             var cache = new KvCache(Block * 3 + 5, width * 2, precision, heads: 2);
             for (var t = 0; t < Block * 3 + 5; t++)
                 cache.Commit(t, Input(width * 2), Input(width * 2));
+            var pages = new KvHistory(cache);
             foreach (var count in new[] { 1, 3, Block - 1, Block, Block + 1, Block + 3, Block + 4,
                          Block + 5, 2 * Block, 2 * Block + 1, 3 * Block + 5 })
             {
-                TransformerModel.AttendGroup(cache, 1, count - 1, query, key, value, expected,
+                TransformerModel.AttendGroup(pages, 1, count - 1, query, key, value, expected,
                     new float[heads * count], history, attentionScale: 0.75f);
-                TransformerModel.AttendGroup(cache, 1, count - 1, query, key, value, output,
+                TransformerModel.AttendGroup(pages, 1, count - 1, query, key, value, output,
                     scores, history, attentionScale: 0.75f, tiled: true);
                 if (count <= Block)
                     Assert.Equal(expected, output);
@@ -78,7 +79,7 @@ public class TiledAttentionTests
         key[0] = 10000;
         value[0] = 3;
         var output = new float[query.Length];
-        TransformerModel.AttendGroup(cache, 0, Block * 2, query, key, value, output,
+        TransformerModel.AttendGroup(new KvHistory(cache), 0, Block * 2, query, key, value, output,
             new float[2 * Block], new float[4 * width], attentionScale: 1, tiled: true);
         Assert.Equal(3, output[0]);
         Assert.Equal(-7, output[width]);

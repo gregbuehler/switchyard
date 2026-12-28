@@ -12,7 +12,11 @@ A chat client keeps sending the full message history. The service renders and to
 
 ## Storage and correctness
 
-The [cache](../../src/Switchyard/Runtime/PromptCache.cs) belongs to a single loaded model. Each immutable page holds up to 32 consecutive token IDs and the corresponding keys and values for all active layers. The current request reads matching ranges into its own writable KV buffers. Only newly evaluated suffixes need new pages. Branches can share part of a page. If eviction leaves an unused page tail, the cache compacts that page before publication.
+The [cache](../../src/Switchyard/Runtime/PromptCache.cs) belongs to a single loaded model. Each immutable page holds consecutive token IDs and their keys and values for all active layers. Pages hold up to 512 positions, reduced when necessary to target at most 128 MiB of KV per page with a minimum of one position. At lookup, a request takes a snapshot of page references and the exact range it can read. It never writes to the shared prefix. Branches can end inside a page.
+
+[Session history](../../src/Switchyard/Runtime/KvHistory.cs) allocates private KV for the remaining prompt and at most the output limit minus one. The final sampled token needs no KV slot. For a complete 1,024-token hit on Qwen3-0.6B with eight requested tokens and FP32 KV, the session shares 224 MiB and reserves 1.53 MiB of its own. With one requested token it needs no private KV. Use `bench --prompt-cache N --profile` to see both figures.
+
+New positions are copied into immutable pages when admitted to the cache. If eviction leaves an unused tail, the cache compacts that page before publication. Active sessions retain their original pages across eviction, compaction or a cache clear. The retained-cache budget excludes those old pages once evicted, so physical memory can fall later when the sessions release them.
 
 A completed prompt also retains its final normalized activation. This lets a repeat compute fresh logits with no additional prompt passes. The default cache retains prompt positions only. Stop buffers and sampling state stay private to a request. A cancellation during prefill leaves existing entries and their recency intact. After a successful prefill the prompt can remain cached even if the client cancels decoding.
 
@@ -30,4 +34,4 @@ This opt-in retains model output in process memory. Use it only on trusted hosts
 
 ## Measurements
 
-See [alternating conversations and cache reuse](../benchmarks/cache-reuse.md) for the test setups, results and limitations.
+See [shared host pages and alternating conversations](../benchmarks/cache-reuse.md) for the test setups, results and limitations.

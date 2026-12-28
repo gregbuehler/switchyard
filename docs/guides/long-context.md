@@ -21,7 +21,7 @@ Qwen3-0.6B uses 28 layers, 8 KV heads per layer and 128 channels per head. These
 | FP16 | 114,688 | 224 MiB | 896 MiB | 1,792 MiB | 3,584 MiB |
 | Q8 | 64,512 | 126 MiB | 504 MiB | 1,008 MiB | 2,016 MiB |
 
-Count the prompt and requested output in the session budget. Weights, scratch, object overhead and retained [prompt cache](prompt-cache.md) pages are additional. A 128 MiB prefix budget holds up to 2,080 Q8 positions on this model. The precision setting leaves the model's context limit unchanged.
+Count the prompt and requested output in the session budget. Add weights, scratch, object overhead and [retained pages](prompt-cache.md) outside the matching prefix. Count the shared prefix once. A 128 MiB prefix budget holds up to 2,080 Q8 positions on this model. The precision setting leaves the model's context limit unchanged.
 
 For each token, Q8 stores a signed byte per channel and a four-byte scale per group of up to 32 channels. Keys and values have separate scales for each head. For a head width of `D`, the per-position cost in bytes is `2 × layers × KV heads × (D + 4 × ceil(D / 32))`. A partial group uses exactly the remaining channels.
 
@@ -74,6 +74,6 @@ do
 done
 ```
 
-Check the printed warm-up length and cached count. With this fixture both should be 2,048. The timed runs include copying the prefix. Use `--prompt-cache 0` to time full prefill.
+Check the printed warm-up length and cached count. With this fixture both should be 2,048. The timed runs read the retained KV pages directly. `Host KV` separates shared history from the private suffix allocation. Use `--prompt-cache 0` to time full prefill.
 
 On the same M1 Pro, each timed run reused all 2,048 tokens and reproduced its own warm-up's 16 token IDs. The three precisions produced different continuations. The repeated word controls input length. Compare answer quality separately on representative prompts.

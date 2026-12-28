@@ -67,7 +67,9 @@ internal sealed partial class TransformerModel
         private readonly TransformerModel model;
         private readonly IReadOnlyList<int> prompt;
         private readonly int limit;
-        private readonly State state;
+        // The prompt match determines how much private KV the request needs.
+        private State? state;
+        private DecodeProfile? profile;
         private readonly ITokenDecoder decoder;
         private readonly string[] stops;
         private readonly Sampler sampler;
@@ -93,7 +95,6 @@ internal sealed partial class TransformerModel
             this.grammar = grammar;
             greedy = sampling.Temperature == 0 && sampling.RepetitionPenalty == 1;
             sampler = new Sampler(sampling, model.Tokenizer.Count, prompt);
-            state = new State(model, prompt.Count + limit - 1);
             decoder = model.Tokenizer.CreateDecoder();
         }
 
@@ -103,8 +104,17 @@ internal sealed partial class TransformerModel
         internal int Remaining => limit - CompletionTokens;
         public int CompletionTokens { get; private set; }
         public string? FinishReason { get; private set; }
-        internal ReadOnlySpan<float> LastLogits => state.Logits;
-        internal DecodeProfile? Profile { set => state.Profile = value; }
+        internal ReadOnlySpan<float> LastLogits => state?.Logits;
+        internal long PrivateKvBytes => state?.Cache.Sum(layer => layer.PrivateBytes) ?? 0;
+        internal DecodeProfile? Profile
+        {
+            set
+            {
+                profile = value;
+                if (state != null)
+                    state.Profile = value;
+            }
+        }
         private readonly string? answerFormat;
         private readonly OutputGrammar? grammar;
         internal bool LearnDuringDecode { get; set; } = true;
@@ -115,7 +125,10 @@ internal sealed partial class TransformerModel
                 throw new InvalidOperationException("This session has already been started.");
 
             cancellation.ThrowIfCancellationRequested();
-            CachedTokens = cache?.Restore(model, cacheKey, prompt, state.Cache, state.X, cancellation) ?? 0;
+            var prefix = cache?.Restore(model, cacheKey, prompt, cancellation);
+            CachedTokens = prefix?.Length ?? 0;
+            state = new State(model, prompt.Count + limit - 1, prefix, cancellation) { Profile = profile };
+            prefix?.Final.Span.CopyTo(state.X);
             state.Prefill(prompt, CachedTokens, PromptTokens, cancellation);
             cancellation.ThrowIfCancellationRequested();
             cache?.Store(cacheKey, prompt, CachedTokens, state.Cache, state.X, cancellation);
@@ -132,7 +145,7 @@ internal sealed partial class TransformerModel
         // Consume the last prompt activation first. Later steps consume the previous sample.
         public (int Id, string Text) Decode(CancellationToken cancellation)
         {
-            if (position < PromptTokens || FinishReason != null)
+            if (state == null || position < PromptTokens || FinishReason != null)
                 throw new InvalidOperationException("Decode requires a prefilled, unfinished session.");
             cancellation.ThrowIfCancellationRequested();
             if (CompletionTokens > 0)
@@ -199,7 +212,7 @@ internal sealed partial class TransformerModel
                 text = FilterStops(text);
             if (Turn?.ToolCalls.Length > 0)
                 FinishReason = "tool_calls";
-            if (FinishReason != null && state.Observations?.EndRequest() is { } trace)
+            if (FinishReason != null && state?.Observations?.EndRequest() is { } trace)
             {
                 state.Profile?.Start();
                 model.adaptive!.Update(model, trace);
@@ -212,7 +225,7 @@ internal sealed partial class TransformerModel
         // the logical KV cursor only through the first correction or bonus.
         internal int Verify(ReadOnlySpan<int> proposals, List<int> tokens, CancellationToken cancellation)
         {
-            if (!greedy || Turn != null || model.Metal != null || model.loop != null || position < PromptTokens)
+            if (state == null || !greedy || Turn != null || model.Metal != null || model.loop != null || position < PromptTokens)
                 throw new InvalidOperationException("Verification requires a prefilled greedy raw CPU target.");
             Span<int> inputs = stackalloc int[Math.Min(8, model.Cpu.BatchSize)];
             var matched = 0;

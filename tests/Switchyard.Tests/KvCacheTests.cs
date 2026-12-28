@@ -71,6 +71,7 @@ public class KvCacheTests
         foreach (var width in new[] { System.Numerics.Vector<float>.Count, 64, 128 })
         {
             var cache = new KvCache(capacity, heads * width, precision, heads);
+            var pages = new KvHistory(cache);
             for (var pos = 0; pos < capacity; pos++)
             {
                 cache.Commit(pos, Input(heads * width), Input(heads * width));
@@ -83,10 +84,10 @@ public class KvCacheTests
                 var expected = new float[2 * width];
                 var tile = new float[4 * width];
                 var head = pos % heads;
-                TransformerModel.AttendGroup(cache, head, pos, pair, currentKey, currentValue, actual,
+                TransformerModel.AttendGroup(pages, head, pos, pair, currentKey, currentValue, actual,
                     new float[2 * (pos + 1)], tile);
                 foreach (var start in new[] { 0, width })
-                    TransformerModel.AttendGroup(cache, head, pos, pair.AsSpan(start, width), currentKey, currentValue,
+                    TransformerModel.AttendGroup(pages, head, pos, pair.AsSpan(start, width), currentKey, currentValue,
                         expected.AsSpan(start, width), new float[pos + 1], tile);
                 Assert.Equal(expected, actual);
             }
@@ -120,7 +121,7 @@ public class KvCacheTests
         cache.Commit(0, [127, 1.75f], [127, 3.25f]);
         cache.Commit(1, [127, 0.25f], [127, -1.25f]);
         var output = new float[2];
-        TransformerModel.AttendGroup(cache, 0, 1, [0, 1], [127, 0.25f], [127, -1.25f],
+        TransformerModel.AttendGroup(new KvHistory(cache), 0, 1, [0, 1], [127, 0.25f], [127, -1.25f],
             output, new float[2], new float[8], attentionScale: 0.5f);
 
         // The first position's scale is one, so its second key and value
