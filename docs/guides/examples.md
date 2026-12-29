@@ -1,6 +1,6 @@
 # Example commands and reference models
 
-Run examples from the repository root. Use a second terminal for clients and stop an existing service before reusing its port.
+For a packaged executable, start with [installation](installation.md). These source examples run from the repository root. Use a second terminal for clients and stop an existing service before reusing its port.
 
 ## CPU smoke run
 

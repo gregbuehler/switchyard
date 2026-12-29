@@ -10,7 +10,35 @@ The [model support guide](adding-models.md) explains how to add and test a famil
 
 ## From a request to a token
 
-The standalone CLI and HTTP host share the [generation session](../../src/Switchyard/Runtime/GenerationSession.cs). Model weights persist across requests. Each request gets its own mutable state so a cancelled turn cannot affect the next one.
+The standalone CLI and HTTP host share the [generation session](../../src/Switchyard/Runtime/GenerationSession.cs). Model weights persist across requests. Each request gets its own sampling state and writable token history.
+
+The first token comes from the final prompt activation. In ordinary decoding, each later step feeds the previous token back through the model. A full [prompt cache hit](../guides/prompt-cache.md#storage-and-correctness) can skip prompt evaluation entirely.
+
+```mermaid
+sequenceDiagram
+    accTitle: How a chat request generates tokens
+    accDescr: The CLI or HTTP host starts a session. The session restores any cached prefix and evaluates the remaining prompt. It selects the first token, then feeds each selected token back through the model until a stopping condition is met.
+    participant Host as CLI or HTTP host
+    participant S as Session
+    participant C as Prompt cache
+    participant M as Model
+    Host->>S: Start chat with full history
+    opt Prompt caching enabled
+        S->>C: Look up key and token IDs
+        C-->>S: Reusable prefix, if any
+    end
+    opt Prompt tokens remain
+        S->>M: Evaluate remaining tokens
+        M-->>S: Final prompt activation
+    end
+    S-->>Host: Visible text from first token, if any
+    loop Until a stop or the token limit
+        S->>M: Evaluate previous token
+        M-->>S: Next activation
+        S-->>Host: Visible text from next token, if any
+    end
+    S-->>Host: Stop reason and usage
+```
 
 | Lifetime | Owner | Responsibilities |
 | --- | --- | --- |
@@ -20,6 +48,8 @@ The standalone CLI and HTTP host share the [generation session](../../src/Switch
 | Invocation | CLI or HTTP adapter | Translate input, consume incremental output, and format the final stop reason and usage. |
 
 **Load once.** Read the tensor directory before allocating weights. Validate block sizes, offsets, bounds, and required tensors with checked 64-bit arithmetic. The CPU loader retains the selected weights in managed arrays. It keeps quantized weights packed by default. The expanded FP32 path is useful for small-model reference runs. CUDA placement checks available device memory at load time.
+
+**Hybrid models.** [Qwen3.6](qwen35.md) keeps a per-session convolution history and recurrent matrices alongside the KV of the full-attention layers. Its serial prefill updates this state on every token. Prefix reuse stays disabled for this layout. Native prediction checkpoints recurrent state before evaluating speculative tokens.
 
 **Prefill.** For chat, render the selected model's template once. Tokenize the complete prompt and check the context budget including requested output. Process the prompt into the session's KV cache. The final prompt position produces the first logits. The [CPU evaluator](../../src/Switchyard/Runtime/BatchForward.cs) batches consecutive positions and shares weight tiles across them. Each position quantizes once per projection group (Q/K/V or gate/up). Commit the block's K/V before attention. Each query reads only earlier positions and uses its own current K/V at FP32 precision. This preserves serial semantics with FP16 or Q8 history. Use `--batch-size 1` as the reference. In an MoE layer, group prompt tokens by selected expert and scatter weighted results back to their original positions.
 
@@ -41,7 +71,7 @@ The service can publish [read-only status snapshots](../guides/cli.md#status-sna
 
 **CPU buffer ownership.** A [matrix](../../src/Switchyard/Cpu/WeightMatrix.cs) owns either FP32 values or [packed GGUF blocks](k-quants.md). The [loader](../../src/Switchyard/Gguf/Gguf.cs) reads packed matrices directly and expands only the selected token row for embedding lookup. The vocabulary projection can reuse the same matrix. Normalization vectors stay in FP32. The optional expanded loader converts blocks in batches.
 
-**Attention and history.** Each layer's [history](../../src/Switchyard/Runtime/KvHistory.cs) spans shared prefix pages and one private suffix. Each [storage block](../../src/Switchyard/Runtime/KvCache.cs) is ordered by head, position and channel. The score and value passes walk the same slice boundaries and normalize across the logical attention window, even when it crosses pages. A first pass commits its keys and values after key normalization and rotation. The current token stays in FP32. A replay uses scratch space and leaves committed history intact. With `--kv-cache f16` or [`q8`](../guides/long-context.md), each worker expands past entries into scratch as needed. [Q8 history](../../src/Switchyard/Runtime/Q8History.cs) scales each group of up to 32 channels independently by token, head and plane. Prefix pages copy the original codes and scales. Both compressed modes reject non-finite entries.
+**Attention and history.** Each attention layer's [history](../../src/Switchyard/Runtime/KvHistory.cs) spans shared prefix pages and one private suffix. Each [storage block](../../src/Switchyard/Runtime/KvCache.cs) is ordered by head, position and channel. The score and value passes walk the same slice boundaries and normalize across the logical attention window, even when it crosses pages. A first pass commits its keys and values after key normalization and rotation. The current token stays in FP32. A replay uses scratch space and leaves committed history intact. With `--kv-cache f16` or [`q8`](../guides/long-context.md), each worker expands past entries into scratch as needed. [Q8 history](../../src/Switchyard/Runtime/Q8History.cs) scales each group of up to 32 channels independently by token, head and plane. Prefix pages copy the original codes and scales. Both compressed modes reject non-finite entries.
 
 When a KV head serves an even number of vector-aligned queries, [paired attention](../../src/Switchyard/Runtime/Attention.cs) reads four consecutive positions for both queries together. Other shapes use individual heads. Matrix workers split whole groups for longer histories, preserving the reduction order within each head. See the [timings and score comparisons](../benchmarks/archive/attention.md).
 
@@ -58,7 +88,7 @@ When a KV head serves an even number of vector-aligned queries, [paired attentio
 | Mode | Current implementation |
 | --- | --- |
 | CPU | Default execution with scalar, AVX2 and ARM64 NEON paths. |
-| [CUDA](../guides/cuda.md) | Optional placement of projection groups and experts on one GPU. Host memory retains all weights. An optional FP32 device KV mirror supports compatible attention. |
+| [CUDA](../guides/cuda.md) | Optional placement of projection groups and experts on one GPU. Host memory retains all weights. An optional FP32 or FP16 device KV mirror supports compatible attention. |
 | Metal | Experimental vocabulary projection for `bench` on Apple silicon. |
 
 ## Memory planning
@@ -76,7 +106,7 @@ The Qwen3-Coder-30B-A3B-Instruct Q4_K_M reference model contains about **16.75 G
 | FP16 KV per token, one sequence, 48 layers × 2 × 4 heads × 128 elements × 2 bytes | 96 KiB |
 | FP16 KV at 8,192 / 32,768 total positions | 0.75 / 3 GiB |
 
-The FP16 figures describe **host** KV. The CUDA mirror uses FP32, which costs 192 KiB per position on this model. Reserving 512 positions consumes 96 MiB of the GPU budget before placement.
+The CUDA mirror uses the selected host precision. For this model, 512 positions need 96 MiB of GPU memory at the default FP32 precision or 48 MiB at FP16. The host retains its own copy for cache reuse and attention beyond the device window.
 
 ### Which work to move for this model
 

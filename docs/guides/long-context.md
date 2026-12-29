@@ -25,7 +25,7 @@ Count the prompt and requested output in the session budget. Add weights, scratc
 
 For each token, Q8 stores a signed byte per channel and a four-byte scale per group of up to 32 channels. Keys and values have separate scales for each head. For a head width of `D`, the per-position cost in bytes is `2 × layers × KV heads × (D + 4 × ceil(D / 32))`. A partial group uses exactly the remaining channels.
 
-The current token uses FP32 keys and values. Later queries read the rounded history, including within a prefill batch. Copying a prefix preserves the original codes and scales. `--activations q8` separately controls matrix inputs. CUDA weight placement can use Q8 history on the host. [Device attention](cuda.md#device-attention) with `--cuda-kv` requires FP32 history.
+The current token uses FP32 keys and values. Later queries read the rounded history, including within a prefill batch. Copying a prefix preserves the original codes and scales. `--activations q8` separately controls matrix inputs. CUDA weight placement can use Q8 history on the host. [Device attention](cuda.md#device-attention) with `--cuda-kv` supports FP32 and FP16 history. The host and device use the same storage precision.
 
 ## Bound attention scratch
 

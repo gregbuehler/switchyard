@@ -1,5 +1,7 @@
 # HTTP API
 
+The server accepts request bodies up to 1 MiB (1,048,576 bytes), including JSON formatting and tool definitions. Larger bodies return HTTP 413. The model’s token window applies separately to the rendered prompt and output.
+
 The [inference service](examples.md#serve-and-observe) implements discovery, text chat, sampling, both token-limit names, stops, JSON, SSE and usage. With the switchable Qwen3 template, it renders the entire conversation and defaults to 256 generated tokens with thinking off. The [Qwen3-Coder](coder-tools.md) and [Granite](../architecture/granite.md) adapters support direct text chat. Models without a supported chat adapter, including TinyStories, take one raw user message and default to 24 generated tokens. Omitted limits shrink to fit the remaining context. The switchable Qwen3 and supported Qwen3-Coder templates support [function calls](#function-calling) in JSON and SSE. Other adapters return `400 unsupported_tools` for active tools or tool history.
 
 **Effort.** For Qwen3, `reasoning_effort` accepts `none` (default), `minimal`, `low`, `medium`, `high` or `xhigh`. Switchyard maps these to [fractions of the output limit](cli.md#effort). With `"max_completion_tokens": 128` and `"reasoning_effort": "medium"`, the thinking block can use at most 64 tokens. The legacy `enable_thinking` boolean works alone. True permits the model to spend the entire output allowance on thinking. False requests direct answers.
@@ -66,9 +68,27 @@ Set `response_format.type` to `json_schema` with a named schema for constrained 
 
 ## Function calling
 
+The client owns the conversation and executes authorized tools. This example shows one successful call across two Chat Completions requests. A model can also answer directly or request more tools.
+
+```mermaid
+sequenceDiagram
+    accTitle: A client performs one lookup for Switchyard
+    accDescr: Switchyard returns a validated function call to the client. The client authorizes and runs the tool, then sends the history, call and matching tool result back to Switchyard for a final answer.
+    participant C as Client
+    participant S as Switchyard
+    participant T as Client tool
+    C->>S: Messages and tool definitions
+    S-->>C: Function name, arguments and call ID
+    C->>C: Validate and authorize
+    C->>T: Execute lookup
+    T-->>C: Result
+    C->>S: History, assistant call and result with matching ID
+    S-->>C: Final answer
+```
+
 The [Qwen3 adapter](../../src/Switchyard/Models/Qwen/QwenTools.cs) reads the fixed instructions around function definitions from the GGUF's switchable hybrid template. It recognizes Qwen3's JSON calls inside `<tool_call>` markers. The [Coder adapter](coder-tools.md) handles the native XML format in matching Qwen3-Coder templates. Check the served model's capability before relying on a function exchange. Model discovery lists IDs.
 
-Switchyard never executes functions. The caller validates the returned arguments against its schema, authorizes the operation and supplies each result by ID. Both adapters check names, argument syntax and supported parameter constraints. For `function.strict: true`, use a closed object from the [supported schema subset](structured-output.md#supported-schema). Unsupported strict definitions fail with `400 unsupported_option` before decoding. The model generates native calls freely. The server validates the complete set before exposing any call.
+Both adapters check names, argument syntax and supported parameter constraints. For `function.strict: true`, use a closed object from the [supported schema subset](structured-output.md#supported-schema). Unsupported strict definitions fail with `400 unsupported_option` before decoding. The model generates native calls freely. The server validates the complete set before exposing any call.
 
 1. **Offer.** Accept `tools` entries of type `function` with a unique name, optional description, and JSON Schema parameters. `tool_choice` defaults to `auto` with tools and `none` otherwise. In `auto` the model may answer normally. In `none` withhold function definitions and emit no calls for that turn. A text-only model rejects requests for active tools or tool history with `400 unsupported_tools`.
 2. **Call.** Parse the model's native output in its adapter, including delimiters split across tokens. Validate the name against the offered functions and parse the arguments as a JSON object before exposing a call. Give each call a unique ID. In JSON return `message.tool_calls` and `finish_reason: "tool_calls"`. Arguments on the wire are a JSON **string**.

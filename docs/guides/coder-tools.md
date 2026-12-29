@@ -58,11 +58,13 @@ The expected final answer is **amber**. With `auto` the model may also answer di
 
 ## What the adapter handles
 
-- **Prompt rendering** uses the [published Coder template](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/tokenizer_config.json). The adapter reads fixed instructions from the GGUF without running Jinja. A supplied system or developer message replaces the fallback system text.
+- **Prompt rendering** recognizes the [published Coder template](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/tokenizer_config.json) and the [Unsloth Coder variant](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/blob/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf). The adapter reads fixed instructions and formatting markers from GGUF metadata without running Jinja. A supplied system or developer message replaces the fallback system text.
 - **Arguments** use the declared parameter types. String values retain numeric-looking text, indentation and line breaks. Arrays and objects use JSON. Numbers, booleans and null are converted to JSON scalars. Declare types explicitly to avoid ambiguity. Reserved delimiters such as `</parameter>` cannot appear inside an argument.
 - **Validation** checks offered names, duplicate keys and [supported schema constraints](../../src/Switchyard/Chat/ToolArguments.cs) on every call. The client still authorizes each action.
 - **Streaming** can deliver ordinary text before a call. The adapter buffers all calls until the whole set is valid. Wait for `finish_reason` equal to `tool_calls` and a successful stream ending before acting. An invalid set raises `invalid_tool_call`. A token limit inside a call yields `length` and no executable calls. A disconnected stream may contain only partial text.
 - **Multiple calls** have distinct IDs. Return exactly one result per call. Switchyard pairs results by ID and renders them in call order. Set `parallel_tool_calls` to false to reject a second call.
+
+The Unsloth variant lists required names and string enum values in backticks. It renders nested schema objects as JSON and prior structured arguments using Python-style lists and dictionaries. These differences stay inside the prompt. Clients always send and receive OpenAI function arguments as JSON strings. Switchyard never evaluates Python literals. Even though this template omits top-level `additionalProperties` from the prompt, the validator still enforces it.
 
 ## Strict function parameters
 
@@ -80,6 +82,13 @@ Strict mode validates the model's **complete parsed calls before publication**. 
 
 ```sh
 SWITCHYARD_CODER_GGUF="$model" dotnet test -c Release --filter 'FullyQualifiedName~CoderTool|FullyQualifiedName~StrictToolTests'
+```
+
+The [Unsloth reference tests](../../tests/Switchyard.Tests/UnslothCoderToolTests.cs) need only the GGUF header, including the tensor directory. The pinned UD-Q4_K_XL file fits that directory in its first 8 MiB. The tests compare four UTF-8 prompt hashes against independent Jinja renders with active tools, a custom system, history without active tools, and ordinary chat. These checks exercise template compatibility independently of weight format and generation quality.
+
+```sh
+SWITCHYARD_UNSLOTH_CODER_GGUF=models/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf \
+  dotnet test -c Release --filter 'FullyQualifiedName~UnslothCoderToolTests'
 ```
 
 ## Pi CLI check

@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.1.0
+
+First developer preview of Switchyard, a local C# inference engine for GGUF models.
+
+- Run a model in the terminal or serve it through [OpenAI Chat Completions](docs/guides/http-api.md). Stream replies, reuse prompt prefixes and monitor a local or remote service with `switchyard top`.
+- [Inspect a GGUF](docs/guides/cli.md) before loading it. The [compatibility table](README.md#compatibility) covers dense Qwen3, Qwen3 MoE, hybrid Qwen, Granite MoE and raw Llama completion.
+- Use [JSON Schema constraints](docs/guides/structured-output.md) for direct answers or call functions with supported Qwen templates. The client executes tools.
+- Split supported models between system RAM and a single NVIDIA GPU. [CUDA](docs/guides/cuda.md) is experimental. Rolling expert placement and streamed prefill are opt-in.
+- Compare prompt time, generation speed and [answer quality](docs/benchmarks/README.md) on the same requests.
+
+### Limits
+
+The service handles one model and one active generation at a time. It listens on loopback without authentication. GPU memory settings can have a large effect on long prompts. Hybrid MoE models run on CPU and cannot reuse prompt prefixes. The optional Metal output experiment requires a separate source build.
+
+[Installation and checksums](docs/guides/installation.md) · [First chat](README.md#quickstart) · [Known areas for improvement](docs/roadmap.md)

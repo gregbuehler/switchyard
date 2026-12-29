@@ -12,6 +12,22 @@ A chat client keeps sending the full message history. The service renders and to
 
 ## Storage and correctness
 
+The [lookup](../../src/Switchyard/Runtime/PromptCache.cs) compares token IDs within the same cache key. Even if every input token matches, the session needs the activation at the end of **this** prompt to generate its first answer token.
+
+```mermaid
+flowchart TD
+    accTitle: How much of a prompt can Switchyard reuse?
+    accDescr: A miss evaluates the whole prompt. A partial match evaluates the new suffix. A complete match can skip evaluation if the final activation is available. Otherwise Switchyard replays the last token.
+    lookup{"Matching prefix?"}
+    lookup -->|None| full["Evaluate full prompt"]
+    lookup -->|Some tokens| suffix["Evaluate new suffix"]
+    lookup -->|All tokens| saved{"Final activation saved?"}
+    saved -->|Yes| restore["Restore activation"]
+    saved -->|No| replay["Replay last token"]
+```
+
+For example, cache a 100-token prompt and then ask for its first 80 tokens under the same key. If the cache only has the 100-token entry, the second request reuses 79 positions and evaluates token 80. An exact repeat of the original prompt can reuse all 100 positions.
+
 The [cache](../../src/Switchyard/Runtime/PromptCache.cs) belongs to a single loaded model. Each immutable page holds consecutive token IDs and their keys and values for all active layers. Pages hold up to 512 positions, reduced when necessary to target at most 128 MiB of KV per page with a minimum of one position. At lookup, a request takes a snapshot of page references and the exact range it can read. It never writes to the shared prefix. Branches can end inside a page.
 
 [Session history](../../src/Switchyard/Runtime/KvHistory.cs) allocates private KV for the remaining prompt and at most the output limit minus one. The final sampled token needs no KV slot. For a complete 1,024-token hit on Qwen3-0.6B with eight requested tokens and FP32 KV, the session shares 224 MiB and reserves 1.53 MiB of its own. With one requested token it needs no private KV. Use `bench --prompt-cache N --profile` to see both figures.

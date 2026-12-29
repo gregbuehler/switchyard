@@ -55,6 +55,7 @@ Use `--cuda-placement MODE` with local `run`, `serve`, `bench` or `plan`. This f
 | `balanced` | Required | The most selected expert from each layer, then the second most selected, and so on. Within a round, higher selections per aligned byte go first. |
 | `adaptive` | Optional | Start with frequency when seeded, otherwise round-robin. Update between requests. |
 | `rolling` | Optional | Start with balanced when seeded, otherwise round-robin. Update during decode. |
+| `smoothed` | Optional | Start like rolling. Update more often and retain fractional demand scores. |
 | `prefetch` | Optional | Same seed as rolling. Predict next-token demand and copy asynchronously. |
 | `cost` | Required | Use the trace with [measured costs](#measured-costs) for each layer. |
 
@@ -70,9 +71,11 @@ Adaptive placement keeps a per-layer distribution of observed selections. A comp
 - Every 16 decode steps, compare the most selected CPU experts with the least selected residents in the same layer. Require a score advantage of at least five. Halve scores after ranking, rounding down.
 - Apply the largest gains first, reusing equal-sized slots. Move up to eight experts per step with a 24 MiB upload target. A larger expert can move alone. Discard pending candidates when the next ranking is ready. Stop moving weights when fewer than 16 tokens remain or generation ends.
 
+Use `--cuda-placement smoothed` to rank every **eight** steps and retain **7/8** of each score. Scores use eight fractional bits. A one-off selection can still contribute at the next refresh. The five-hit margin, 32-token minimum, 16-token cutoff, transfer budget and within-layer exchange rules stay the same. This is an experiment for recurring demand. In the [4K replay](../benchmarks/residency-and-lookup.md#expert-residency), it reduced CPU assignments and uploads. Live answers changed.
+
 Scores expire with the request. Replacements already made persist for the loaded model, including after cancellation. A later request may inherit the previous client's placement. A plan shows only the initial allocation. Use a fresh process and `--runs 1` to measure the first response. Multiple runs in one process also measure the effect of reuse.
 
-Transfers can cost more than they save when demand shifts quickly. Compare [sustained decode](../benchmarks/archive/sustained-moe.md) against a static policy on representative prompts.
+A [background worker](cuda.md#small-inputs-and-expert-uploads) can stage weights and start uploads during the next token. Only work that needs the new expert waits for it at first use. Rolling, smoothed and cost placement keep every scheduled exchange even when the copy stream is busy. Transfers can cost more than they save when demand shifts quickly. Compare [sustained decode](../benchmarks/archive/sustained-moe.md) against a static policy on representative prompts.
 
 ## Predictive prefetch
 

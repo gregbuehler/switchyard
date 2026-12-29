@@ -2,12 +2,14 @@
 
 The [runtime](architecture/runtime.md), [CLI](guides/cli.md) and [HTTP reference](guides/http-api.md) describe the current implementation. These are open engineering questions.
 
-## Release checks
+## After the first developer preview
 
-- Run the [contributor checks](../CONTRIBUTING.md) on a clean checkout without model downloads. Run optional integrations on the hardware listed in the release notes.
-- Review licensing, third-party notices, fixtures and redistribution terms for packaged artifacts.
-- Check tracked files and Git history for secrets, personal data, local paths and large files. Review the visibility of issue discussions and build logs separately.
-- Confirm the [support table](../README.md#compatibility), command examples and HTTP behavior match the release build.
+- Make the [streamed prefill results](benchmarks/repository-session.md#streamed-moe-prefill) easier to reproduce on unfamiliar hardware. Plan device KV space, expert residency and batch size together.
+- Reduce the [latency increase beyond the GPU window](benchmarks/fidelity.md#independent-context-checks). Measure realistic multi-turn sessions across the boundary.
+- Exercise long-lived servers with mixed prompt lengths, cancelled requests and memory pressure. Track tail latency, memory growth and correct answers separately.
+- Evaluate concurrent generation against the [single active request and waiting queue](guides/http-api.md#request-queue).
+
+See the [release guide](releasing.md) for the checks that apply to each version.
 
 ## Model coverage
 
@@ -17,7 +19,7 @@ The [runtime](architecture/runtime.md), [CLI](guides/cli.md) and [HTTP reference
 
 ## Execution and deployment
 
-- Evaluate batched GPU prefill and tiled device attention with the [long-context checks](guides/long-context.md). Compare end-to-end time and peak memory at 2K to 32K positions.
+- Extend the [long-context checks](guides/long-context.md) to more model layouts and measure end-to-end time and peak memory beyond 32K positions.
 - Extend [local tuning](guides/tuning.md) to search CUDA allocation and placement within a user-specified budget.
 - Repeat the Windows CUDA checks with a Linux NVIDIA device. Compare long prefixes, session switches and partial residency against CPU reference runs.
 - Measure both latency and peak memory before choosing defaults for KV placement, cache size and expert residency. Compare calibration traces on disjoint prompts.

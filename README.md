@@ -1,27 +1,44 @@
 # Switchyard
 
-Switchyard is a C# inference engine for running GGUF language models locally. Chat in your terminal or serve a model to apps that use the OpenAI Chat Completions API. The CPU engine runs on Windows, Linux and macOS without GPU libraries or llama.cpp.
+[![CI on main](https://github.com/gregbuehler/switchyard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gregbuehler/switchyard/actions/workflows/ci.yml)
+[![Latest GitHub release](https://badgen.net/github/release/gregbuehler/switchyard/stable?label=latest%20release)](https://github.com/gregbuehler/switchyard/releases)
+[![MIT license](https://badgen.net/badge/license/MIT/blue)](LICENSE)
+[![Windows, Linux and macOS](https://badgen.net/badge/platforms/Windows%20%7C%20Linux%20%7C%20macOS/52667A)](docs/guides/installation.md#choose-a-build)
 
-**Models can be larger than GPU memory.** With [experimental CUDA support](docs/guides/cuda.md), the CPU and one NVIDIA GPU can share the work. In [a Qwen3-Coder 30B test](docs/benchmarks/cuda-windows.md#full-model-on-windows), Switchyard ran a 16.75 GiB model with a 6 GiB budget for GPU weights. System RAM still needs to hold the full model, context and working buffers.
+Switchyard is a C# inference engine for running GGUF language models locally. Chat in a terminal or serve a model through the OpenAI Chat Completions API.
+
+**Run models larger than VRAM** by [sharing work between the CPU and one NVIDIA GPU](#how-a-model-larger-than-vram-runs). CUDA is experimental. CPU inference works on Windows, Linux and macOS without GPU libraries or llama.cpp.
+
+**v0.1.0 developer preview** · [Install](docs/guides/installation.md) · [Supported models](#compatibility) · [API](docs/guides/http-api.md) · [Benchmarks](#performance-vs-llamacpp) · [Changelog](CHANGELOG.md)
 
 ## Quickstart
 
-With the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) installed, build the CLI and download [Qwen3-0.6B](docs/benchmarks/methodology.md#reference-artifacts) (610 MiB). Chat runs offline on your CPU.
+[Install Switchyard](docs/guides/installation.md) on your `PATH` or build it locally.
 
-In Windows PowerShell, use `curl.exe` and put the download command on one line without the `\`.
+<details>
+<summary>Build from source</summary>
+
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), then run these commands.
 
 ```sh
 git clone https://github.com/gregbuehler/switchyard.git
 cd switchyard
 dotnet publish src/Switchyard -c Release --self-contained true -o bin
-
-curl -fL --create-dirs -o models/Qwen3-0.6B-Q8_0.gguf \
-  https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
-
-./bin/Switchyard run Qwen3-0.6B-Q8_0 --chat
 ```
 
-Once the model loads, try these three lines.
+Use `./bin/Switchyard` in place of `switchyard` below.
+
+</details>
+
+Download [Qwen3-0.6B Q8_0](docs/benchmarks/methodology.md#reference-artifacts) (610 MiB) and start a CPU chat. In Windows PowerShell, use `curl.exe`.
+
+```sh
+switchyard --version
+curl -fL --create-dirs -o models/Qwen3-0.6B-Q8_0.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+switchyard run Qwen3-0.6B-Q8_0 --chat
+```
+
+Try a follow-up to see prompt reuse.
 
 ```text
 What does a railway switch do? Answer in one sentence.
@@ -29,58 +46,74 @@ What does a railway switch do? Answer in one sentence.
 Explain that to a five-year-old.
 ```
 
-After the second reply, you’ll see how long it took to start answering and how many prompt tokens Switchyard reused. Type `/clear` to start over or `/exit` to quit.
+After the second reply, check the timing and cached token count. Use `/clear` to reset or `/exit` to quit.
+
+**Already have a GGUF?** Pass its path to `switchyard inspect` to check chat support and `switchyard plan` to estimate memory. Short names resolve under `./models`.
 
 ## Connect an app
 
-Exit chat, then serve the same model.
+Exit chat and start the server.
 
 ```sh
-./bin/Switchyard serve Qwen3-0.6B-Q8_0 --model-id local --monitor
+switchyard serve Qwen3-0.6B-Q8_0 --model-id local --monitor
 ```
 
-Set your client’s **base URL** to `http://127.0.0.1:8080/v1` and **model** to `local`. To watch requests, run `./bin/Switchyard top` in a second terminal.
+Use **`http://127.0.0.1:8080/v1`** and model **`local`** in an OpenAI client. The CLI takes the server root without `/v1`. Try these commands in a second terminal.
 
-The server listens on loopback without authentication and handles one generation at a time. See the [supported API subset](docs/guides/http-api.md) for streaming, conversation history and tool calls.
+```sh
+switchyard run local "What is the capital of France?" --chat --remote http://127.0.0.1:8080
+switchyard top
+```
+
+The server listens on loopback without authentication and handles one generation at a time. See the [API guide](docs/guides/http-api.md) for streaming and function calls, or [configure a remote over SSH](docs/guides/cli.md#choose-where-inference-runs) to run `switchyard top --remote my-server`.
+
+## How a model larger than VRAM runs
+
+In [one Qwen3-Coder 30B run](docs/benchmarks/cuda-windows.md#full-model-on-windows), Switchyard held **16.75 GiB of weights in system RAM** and copied **6 GiB to the GPU**. Context and working buffers need additional memory.
+
+Each layer of this [mixture-of-experts model](docs/architecture/moe.md) selects eight experts per token. The CPU and GPU can evaluate them in parallel.
+
+```mermaid
+flowchart LR
+    accTitle: Generating one token in a Qwen3-Coder expert layer
+    accDescr: The router picks eight experts. The GPU runs selected experts resident in device memory, the CPU runs the rest, and Switchyard combines the weighted results in rank order.
+    route["Router picks 8 of 128"] --> gpu["GPU runs resident experts"]
+    route --> cpu["CPU runs the rest"]
+    gpu --> sum["Weighted sum"]
+    cpu --> sum
+```
+
+Use `switchyard run model.gguf --chat --cuda --stats` for [automatic GPU budgeting](docs/guides/cuda.md). For long prompts, [streamed prefill](docs/guides/cuda.md#large-moe-prompts) can upload additional experts and reuse them across many tokens.
 
 ## Compatibility
 
 | GGUF architecture | What you can run |
 | --- | --- |
-| `qwen3` | Dense models with chat, reasoning effort and tool calls on supported templates |
-| `qwen3moe` | [Mixture-of-experts models](docs/architecture/moe.md) including Qwen3-Coder 30B, with [direct chat and function calls](docs/guides/coder-tools.md) |
-| `granitemoe` | [Granite 3.1 1B-A400M Instruct](docs/architecture/granite.md) with direct chat and eight active experts per layer |
-| `llama` | Raw text completion with SentencePiece and byte fallback, including the [27 MB TinyStories example](docs/guides/examples.md#cpu-smoke-run) |
+| `qwen3` | Dense models with chat, [reasoning effort](docs/guides/cli.md#effort) and tool calls on supported templates |
+| `qwen3moe` | Qwen3-Coder 30B with [chat and function calls](docs/guides/coder-tools.md) |
+| `qwen35moe` | [Qwen3.6 hybrid MoE](docs/architecture/qwen35.md) text generation and thinking on CPU |
+| `granitemoe` | [Granite 3.1 1B-A400M Instruct](docs/architecture/granite.md) with direct chat |
+| `llama` | Raw text completion, including the [27 MB TinyStories example](docs/guides/examples.md#cpu-smoke-run) |
 
-**Have your own GGUF?** Substitute its path below to check chat features and estimate memory before loading the weights.
-
-```sh
-./bin/Switchyard inspect models/Qwen3-0.6B-Q8_0.gguf
-./bin/Switchyard plan models/Qwen3-0.6B-Q8_0.gguf
-```
-
-Compatibility depends on the tensor layout and tokenizer. Supported types are `F32`, `Q8_0` and [`Q3_K` through `Q6_K`](docs/architecture/k-quants.md).
+Support depends on the tokenizer, chat template and [tensor types](docs/architecture/k-quants.md). The [CUDA fast path](docs/guides/cuda.md#large-moe-prompts) has additional layout requirements.
 
 ## Performance vs. llama.cpp
 
-Both engines generated 257 tokens from the same 37-token C# prompt. Each row compares **decode speed** on the same GGUF, excluding load time and prompt processing.
+The 32K session includes four repository reads and four code reviews on Coder 30B with an RTX 3080. Decode rates measure output after the first token. Each pair uses the same GGUF and hardware.
 
-| Model and hardware | Switchyard (tok/s) | llama.cpp b13729 (tok/s) |
+| Workload | Switchyard | llama.cpp b13729 |
 | --- | --- | --- |
-| [Qwen3-0.6B Q8_0 · M1 Pro CPU](docs/benchmarks/llama-cpp.md#m1-pro-cpu) | 63.19 default · 108.87 Q8 activations | 94.09 FP32 KV · 98.24 FP16 KV |
-| [Qwen3-Coder 30B Q4_K_M · RTX 3080 + Ryzen 7 5800X3D](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 26.05 round-robin · 35.78 rolling | 30.16 fixed split |
+| [32K session, matched 2,048-token batches](docs/benchmarks/repository-session.md#streamed-moe-prefill) | 42.76 s | 40.90 s |
+| [32K session, fastest settings tested](docs/benchmarks/llama-offload.md) | 31.61 s at 8,192 | 40.90 s at 2,048 |
+| [Coder 30B Q4_K_M decode, RTX 3080 + Ryzen 7 5800X3D](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 26.05 tok/s round-robin · 35.78 rolling | 30.16 tok/s fixed |
+| [Qwen3-0.6B Q8_0 decode, M1 Pro CPU](docs/benchmarks/llama-cpp.md#m1-pro-cpu) | 63.19 tok/s default · 108.87 Q8 activations | 94.09 tok/s FP32 KV · 98.24 FP16 KV |
 
-On the Mac, `--activations q8` matched llama.cpp’s text after trimming whitespace. The default FP32 output differed. The earlier Windows runs used about 6 GiB of GPU weights per engine and Q8 activations in Switchyard.
-
-Results are medians of eight Mac runs or three Windows runs, except round-robin (one run). Switchyard includes sampling in decode time. llama.cpp times it separately. [Methods and raw CPU timings](docs/benchmarks/llama-cpp.md)
+Switchyard’s 8,192-token result is a three-run median with extra GPU workspace. The 2,048-token results are single runs. Both engines passed all four lookups and wrote different reviews. See [answer quality](docs/benchmarks/fidelity.md) and [timing methods](docs/benchmarks/llama-cpp.md).
 
 ## Explore further
 
-- **Run a larger model.** Set a [GPU memory budget](docs/guides/cuda.md) and choose [which experts stay on the GPU](docs/guides/placement.md).
-- **Tune a conversation.** Set a [reasoning budget](docs/guides/cli.md#effort) or [reuse prompt history](docs/guides/prompt-cache.md).
-- **Generate JSON.** [Constrain output to a schema](docs/guides/structured-output.md) in the CLI or over HTTP.
-- **Tune for your machine.** [Benchmark and save settings](docs/guides/tuning.md) or [reduce long-context memory](docs/guides/long-context.md).
-- **Measure performance.** Compare [time per correct answer](docs/benchmarks/README.md) alongside token throughput.
-- **Work on the engine.** Follow [a request from prompt to token](docs/architecture/runtime.md#from-a-request-to-a-token) or [add a model family](docs/architecture/adding-models.md).
+- **Build an integration** with [Pi tool calls](docs/guides/coder-tools.md#pi-cli-check), [prompt caching](docs/guides/prompt-cache.md) or [structured JSON](docs/guides/structured-output.md).
+- **Tune your machine** with [local benchmarks](docs/guides/tuning.md), [expert placement](docs/guides/placement.md) and [long-context settings](docs/guides/long-context.md).
+- **Work on the engine** by following [a request from prompt to token](docs/architecture/runtime.md#from-a-request-to-a-token) or [adding a model family](docs/architecture/adding-models.md).
 
-[All documentation](docs/README.md) · [CLI reference](docs/guides/cli.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Documentation](docs/README.md) · [CLI reference](docs/guides/cli.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)

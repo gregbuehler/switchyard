@@ -1,6 +1,6 @@
 # Command line
 
-`switchyard --help` lists commands and flags. The [examples](examples.md) show how to run the CLI from source.
+Use `switchyard --version` to check the active [installation](installation.md) and `switchyard --help` to list commands and flags. The [examples](examples.md) show how to run the CLI from source.
 
 ## Choose where inference runs
 
@@ -38,6 +38,8 @@ The URL port is the Switchyard port on the remote loopback interface. The client
 `run --chat` uses the loaded model’s [chat template](../../src/Switchyard/Chat/ChatTemplate.cs) or sends unrendered messages to a Switchyard service with `--remote`. Interactive history includes only completed user and assistant pairs. Cancellation, failure or truncation leaves the earlier history intact. Each turn supplies the complete history. The engine can reuse an identical token prefix. Use `/clear` to start over. Without chat or effort options, interactive prompts are independent. A local run then uses the raw prompt while remote runs use the server's template.
 
 ## Answer formats and comparisons
+
+Use `bench MODEL --fidelity capture.bin --report scores.json` to [compare predictions against a fixed reference](../benchmarks/fidelity.md). This mode takes local execution options and a new report path. The [numerical comparison script](../../tests/fidelity/compare.py) compares runs against the same capture.
 
 Use `run MODEL PROMPT --json-schema FILE` to [generate structured JSON](structured-output.md) locally with direct chat. This option also works with a local interactive session.
 
@@ -118,19 +120,28 @@ Apply these to local `run`, `serve`, `plan` or `bench`. A remote client uses the
 | `--threads N` | Up to 4 | Limit the workers for matrix products and attention to 1 through the logical processor count visible to .NET. Small workloads use fewer workers. |
 | `--kernel auto` | Auto | Select `avx2`, ARM64 `neon` or `scalar` for matrix products. Specify one to force it. Unsupported instructions are rejected before loading. |
 | `--expert-map FILE` | Off | Read the [selected MoE layers](mixed-precision.md) from a second pinned GGUF. Even `plan` hashes both files. |
-| `--weights packed` | Packed | Keep Q8_0, Q3_K, Q4_K, Q5_K and Q6_K matrices in GGUF blocks. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
+| `--weights packed` | Packed | Retain [supported GGUF matrix encodings](../architecture/k-quants.md) including F16, BF16 and mixed quantizations. `f32` expands them at load time. Existing F32 tensors stay in FP32. |
 | `--activations f32` | FP32 | `q8` rounds the input to each packed projection to signed bytes in groups of 32. This can change output and requires a packed projection. |
-| `--batch-size N` | 32 | Evaluate 1 to 128 consecutive prompt positions together. Use 1 for serial evaluation. Damped layer loops always run serially. |
+| `--batch-size N` | 32 | Evaluate 1 to 512 consecutive prompt positions together. Use 1 for serial evaluation. Larger batches increase scratch memory. Damped layer loops and the Qwen3.6 hybrid decoder run serially. |
 | `--prompt-cache auto` | Off | Keep up to one context of positions within 1/64 of the runtime memory limit and 512 MiB. |
 | `--cache-continuations` | Off | Reuse [completed direct answers](prompt-cache.md#completed-answers) within the explicit prompt cache budget. |
-| `--cuda-kv N` | Off | Reserve the first N positions of [compatible FP32 attention](cuda.md#device-attention) on the GPU, within the combined device weight and KV budget. |
+| `--cuda-kv N` | Off | Reserve the first N positions of [compatible FP32 or FP16 attention](cuda.md#device-attention) on the GPU, within the GPU budget. |
+| `--cuda-moe-prefill N` | Off | [Stream Q4_K experts](cuda.md#large-moe-prompts) through CUDA for large prompt batches. Use a multiple of 32 from 128 to 8,192. Requires compatible attention, Q8 activations and FP16 device KV. |
+| `--cuda-moe-precision q8\|f16` | Q8 | Choose the [projection precision](cuda.md#projection-precision) for large streamed batches. Short batches and decode keep Q8 activations. |
+| `--cuda-moe-min N` | Measured | With streamed MoE prefill, skip startup calibration and set the minimum prompt batch size from 32 through the requested maximum. |
+| `--cuda-kv-experts` | Off | Use [unused device KV space](cuda.md#borrowing-unused-kv-space) to cache frequently routed experts during prefill. Requires `--cuda-kv` and a batch size of at least 16. Experimental. |
+| `--cuda-prefill-mib N` | Off | Reserve N MiB of the GPU budget and N MiB of pinned host memory for [temporary expert uploads](cuda.md#temporary-expert-uploads). Requires a routed model and batch size of at least 16. Can change generated tokens. |
+| `--cuda-prefill-adaptive` | Off | [Measure the cost of staging](cuda.md#adaptive-prefill) and reuse slots across paired batches. Requires `--cuda-prefill-mib N`. Can change generated tokens. |
+| `--cuda-routing` | Off | [Select experts on device](cuda.md#device-routing) for fully resident layers with static placement. Try `--cuda-placement contiguous`. Can change generated tokens. |
+| `--cuda-graphs` | Off | Replay single-token projections, device attention and expert work using [CUDA Graphs](cuda.md#profiling-and-graphs). |
+| `--cuda-flash` | Off | Try [Flash-Decoding](cuda.md#device-attention) at 512 or more prior positions. Requires 128-wide heads and `--cuda-kv` above 512. Can change generated tokens. |
 | `--prompt-cache N` | See [prompt caching](#prompt-caching) | Maximum total retained positions. `plan` estimates the additional KV storage. |
 | `--kv-cache f32` | FP32 | `f16` halves history storage. [`q8`](long-context.md) stores signed bytes and one FP32 scale per group of up to 32 channels. Attention still accumulates in FP32. Either mode can change logits. |
 | `--tiled-attention` | Off | [Online softmax](long-context.md#bound-attention-scratch) limits CPU score buffers to 128 positions per query. This can change rounding. Incompatible with `--cuda-kv` and `--tuned`. |
 
-[CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive weight budget. Either option enables CUDA. With `--cuda-kv`, the cap includes device KV. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Draft verification stays on CPU.
+[CUDA](cuda.md) is opt-in on NVIDIA hosts. For local `run`, `serve`, `plan` and `bench`, use `--cuda` for automatic placement, `--cuda-device N` to select a device ordinal or `--cuda-mib N` for a positive budget. Either option enables CUDA. The cap covers resident weights, device KV and temporary expert slots. `plan` previews an explicit weight cap without initializing the device. Load a model to see actual residency. CUDA and Metal cannot be combined. Greedy history lookup supports fixed CUDA placement.
 
-For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive`, `rolling`, [`prefetch`](placement.md#predictive-prefetch) and [`cost`](placement.md#measured-costs). `adaptive` updates placement between requests. `rolling` can move experts during a long response. `prefetch` predicts near-term demand during decode and reports next-token hits in `bench`, `top` and `status --json`. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment. Use `--cuda-graphs` to replay eligible fixed decode projections.
+For MoE models, `--cuda-placement` accepts `round-robin` (default), `contiguous`, `frequency`, `balanced`, `adaptive`, `rolling`, [`smoothed`](placement.md#rolling-placement-for-long-responses), [`prefetch`](placement.md#predictive-prefetch) and [`cost`](placement.md#measured-costs). `adaptive` updates placement between requests. `rolling` and `smoothed` move experts during long responses. The latter remembers less frequent selections for longer. `prefetch` predicts near-term demand during decode and reports next-token hits in `bench`, `top` and `status --json`. Use `bench --save-routes FILE` on CPU or CUDA to collect calibration counts for `--cuda-routes FILE`. With an explicit `--cuda-mib` budget, `plan --eval-routes FILE` estimates held-out coverage. See the [placement comparison](placement.md) for a complete experiment.
 
 For a scalar matrix reference run `switchyard bench --kernel scalar --threads 1 --weights f32`. The thread count controls CPU work per request. The HTTP host still admits one generation at a time.
 
@@ -140,18 +151,42 @@ For [mixed-precision experiments](mixed-precision.md), use `bench MODEL --expert
 
 On a raw benchmark, `--profile` records the time between consecutive samples in groups of 64 steps. The first token comes from prefill. The last window can be shorter. The profile includes wall time in attention projections, attention with KV reads and writes, feed-forward blocks and the final vocabulary projection. Sampling and other work are included in overall throughput. A one-token completion has no decode steps. Each window reports the 95th percentile and maximum token gap. With a prompt cache, `Host KV` reports the shared prefix size and the session's private KV capacity for the last timed request. For greedy completions, `Tokens` compares every measured token ID with the warm-up and reports the first mismatch, including a length difference.
 
+For a greedy raw benchmark, `--profile` prints the SHA-256 of all warm-up output token IDs as consecutive 32-bit integers in machine byte order. Compare hashes across configurations on the same architecture and check whether each measured run matches its own warm-up. Equal decoded text alone can conceal a different token sequence.
+
 For [hybrid MoE](../benchmarks/archive/sustained-moe.md), `Window` includes the GPU share of expert assignments, kernel count per step, expert submission and wait times, total host-to-device traffic, replacement count and time spent updating placement. On CUDA, `Projection` reports host submissions and waits for projection groups, including the vocabulary head. The QKV wait is part of that total. See [timing boundaries](../benchmarks/archive/cuda-decode.md#reading-the-profile). The raw benchmark disables rolling exchanges during warm-up. Use a fresh process for each cold placement trial.
 
 `--metal-output` requires an [optional Apple silicon build](examples.md#experimental-metal-projection) and packed Q8_0 vocabulary weights. It runs that projection on Metal for each sample, with the rest of the model on CPU. Unsupported configurations fail explicitly. Metal output is limited to `bench`.
 
 ## Inference controls
 
-Use `plan` and `bench` to try a modified layer schedule. Layer IDs are zero-based. Skipping and repeating layers change the target. Run an unmodified control on the same prompt. Greedy draft verification is available with `bench TARGET --draft-model DRAFT` on CPU. See the [research notes](../research/inference-options.md) for experimental ideas.
+Use `plan` and `bench` to try a modified layer schedule. Layer IDs are zero-based. Skipping and repeating layers change the target. Run an unmodified control on the same prompt.
 
 ```sh
 switchyard plan MODEL --skip-layers 2
 switchyard bench MODEL --loop-layers 2-3 --iterations 2
 ```
+
+### Compare greedy decoding with a draft
+
+Use one optional draft source in a raw benchmark. Each run compares the complete token IDs and finish reason against ordinary greedy decoding on the same target. The benchmark fails on the first disagreement. Compare **elapsed time including prefill** alongside accepted proposals and tokens committed per round. A high acceptance rate alone need not save time.
+
+```sh
+switchyard bench MODEL "Repeat this phrase, repeat this phrase, repeat this phrase," --lookup --max-tokens 128
+switchyard bench MODEL "Continue this code" --lookup --draft-tokens 3 --cuda --runs 3
+switchyard bench MODEL "Continue this code" --adaptive-lookup --runs 3
+switchyard run MODEL "Continue this code" --adaptive-lookup --stats
+switchyard bench HYBRID_WITH_MTP "Continue this code" --mtp --max-tokens 64 --runs 3
+switchyard bench TARGET "Continue this code" --draft-model DRAFT --draft-tokens 2
+```
+
+- **`--lookup`** searches the prompt and committed output for repeated suffixes. It proposes up to three following IDs by default. Set `--draft-tokens` from 1 to 7. Use a batch size of at least two. One position in each batch is reserved for a correction or bonus. This works on CPU or fixed CUDA placement with optional `--cuda-kv` and `--cuda-graphs`. Dynamic placement, `--cuda-flash`, `--cuda-routing`, and `--cuda-prefill-mib` are unavailable here.
+- **`--adaptive-lookup`** uses the same verifier. It pauses proposals for suffix lengths that have cost more than ordinary decoding, then retries. `--draft-tokens` still caps each proposal. Compare both modes on representative prompts.
+- **`--mtp`** loads one trained prediction layer from a `qwen35moe` GGUF. It proposes one token at a time on CPU. The estimate includes prediction weights and KV, with the recurrent checkpoint listed separately. The two trunk steps run in order and share a batched vocabulary projection. Checkpointing and evaluating rejected positions can outweigh any savings.
+- **`--draft-model DRAFT`** runs a second model on CPU with matching token IDs, types and end markers. The default is two proposals. Set `--batch-size 1` for serial target verification. External drafts and lookup require nonrecurrent models.
+
+Both lookup modes work in local **raw** `run`. They stream committed text after each round. Use `--stats` for accepted and proposed tokens, skipped matches and rounds. Use `bench` first to check exact agreement with greedy decoding. Ordinary `run` has no side-by-side control. Chat, remote requests and the HTTP service do not use speculation.
+
+These [verification experiments](../research/inference-options.md#multi-token-prediction-and-external-drafts) are off by default. MTP and external draft models require `bench`. Omit sampling options or set only `--temperature 0`. Use an unmodified layer schedule without task files, prompt caching, profiling, monitoring or Metal output.
 
 ## Watch a service
 
