@@ -16,9 +16,9 @@ For engine optimizations, freeze the weights, prompt and decoding policy. Verify
 ## Focused measurements
 
 - [Testing changes to inference precision](fidelity.md) covers full-vocabulary comparisons at increasing depth and 500 graded cases with held-out task families.
-- [A repository review and a live Pi edit](repository-session.md) compare Switchyard and llama.cpp on file reads, cached follow-ups and a verified change.
+- [Matched 32K sessions](matched-session.md) compare five replays per engine with the same GPU layers, KV window and prefill limit. The [repository review and live Pi edit](repository-session.md) cover tuning and a verified change.
 - [Long-context generation](longform.md) compares a poker CLI and a five-minute presentation with 4K, 8K and 16K input packets. The [Coder 30B pilot](coder-longform.md) measures CUDA kernel changes and CPU batch sizes with matched answers. It also compares two model exports.
-- The [llama.cpp comparison](llama-cpp.md) covers CPU and partial GPU placement on the same C# prompt.
+- The [llama.cpp decode comparison](llama-cpp.md) uses one external clock and checks the completion text for fixed and dynamic GPU expert placement and CPU-only runs.
 - [Expert precision comparisons](expert-precision.md) track memory, quality, calibration and held-out results across several mixed-precision exports.
 - [Cache reuse](cache-reuse.md) measures alternating conversations and prompt-only caching.
 - [Expert residency, speculative lookup and CUDA prefill](residency-and-lookup.md) separates fixed-route replay, matching completions and kernel timing.

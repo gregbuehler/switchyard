@@ -100,16 +100,17 @@ Support depends on the tokenizer, chat template and [tensor types](docs/architec
 
 ## Performance vs. llama.cpp
 
-The 32K session includes four repository reads and four code reviews on Coder 30B with an RTX 3080. Decode rates measure output after the first token. Each pair uses the same GGUF and hardware.
+We timed [Switchyard 1f2b882](https://github.com/gregbuehler/switchyard/commit/1f2b882216f208d1073ed39e3fce6eb2147345a3) and llama.cpp b13729 from the client. Within each pair, both engines used the same GGUF, hardware and C# prompt and produced **identical completion text** after normalizing line endings.
 
-| Workload | Switchyard | llama.cpp b13729 |
-| --- | --- | --- |
-| [32K session, matched 2,048-token batches](docs/benchmarks/repository-session.md#streamed-moe-prefill) | 42.76 s | 40.90 s |
-| [32K session, fastest settings tested](docs/benchmarks/llama-offload.md) | 31.61 s at 8,192 | 40.90 s at 2,048 |
-| [Coder 30B Q4_K_M decode, RTX 3080 + Ryzen 7 5800X3D](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 26.05 tok/s round-robin · 35.78 rolling | 30.16 tok/s fixed |
-| [Qwen3-0.6B Q8_0 decode, M1 Pro CPU](docs/benchmarks/llama-cpp.md#m1-pro-cpu) | 63.19 tok/s default · 108.87 Q8 activations | 94.09 tok/s FP32 KV · 98.24 FP16 KV |
+| Workload | Switchyard | llama.cpp |
+| --- | ---: | ---: |
+| [Coder 30B Q4_K_M · fixed experts](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 34.42 tok/s | 33.99 tok/s |
+| [Coder 30B Q4_K_M · rolling vs. MoE cache](docs/benchmarks/llama-cpp.md#rtx-3080-and-ryzen-7-5800x3d) | 56.12 tok/s | 43.08 tok/s |
+| [Qwen3-0.6B Q8_0 · M1 Pro CPU, Q8 activations in Switchyard](docs/benchmarks/llama-cpp.md#m1-pro-cpu) | 88.21 tok/s | 79.42 tok/s |
 
-Switchyard’s 8,192-token result is a three-run median with extra GPU workspace. The 2,048-token results are single runs. Both engines passed all four lookups and wrote different reviews. See [answer quality](docs/benchmarks/fidelity.md) and [timing methods](docs/benchmarks/llama-cpp.md).
+**Decode** measures 256 steps after the first token. The Coder tests used a Ryzen 7 5800X3D and RTX 3080 with the same GPU expert budget. Fixed placement was close. With dynamic placement, Switchyard’s median decode rate was 30% higher across six runs per configuration. Including startup and loading, median time to the last token was **11.38 s vs. 11.72 s**. The Mac results cover 18 runs per configuration with overlapping ranges.
+
+**[32K repository session](docs/benchmarks/matched-session.md)** · With fixed expert placement and a 2,048-token prefill limit, median time across five runs was **49.78 s for Switchyard** and **41.46 s for llama.cpp**. Both passed all four lookups on every run. Three of the four code reviews differed. The [earlier 31.61 s Switchyard result](docs/benchmarks/repository-session.md#streamed-moe-prefill) used rolling placement and 8,192-token prefill.
 
 ## Explore further
 

@@ -43,6 +43,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: python3 tests/check_docs.py
       - if: runner.os == 'Linux'
+        run: python3 tests/peer/test_decode.py
+      - if: runner.os == 'Linux'
         run: python3 tests/longform/test_longform.py
       - if: runner.os == 'Linux'
         run: python3 tests/sessions/test_sessions.py

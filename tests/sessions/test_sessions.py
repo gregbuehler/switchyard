@@ -6,6 +6,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from compare import compare, load
+from paired import paired
 from run import payload, prefill_sample, requests, stream_response
 
 
@@ -83,6 +84,20 @@ class ReplayTests(unittest.TestCase):
                 compare(before, [before[0], dict(before[1], **change)])
         with self.assertRaises(ValueError):
             compare(before, after[::-1])
+
+    def test_paired_sessions_require_equal_prefix_reuse(self):
+        captures = Path(__file__).resolve().parents[2] / "docs/benchmarks/sessions/fixed-2048"
+        left = [load(captures / f"switchyard-{n}.jsonl") for n in range(1, 6)]
+        right = [load(captures / f"llama-{n}.jsonl") for n in range(1, 6)]
+        report = paired(left, right)
+        for engine in ("switchyard", "llama.cpp"):
+            self.assertEqual(4, report[engine]["medians"]["checks_passed"])
+            self.assertEqual(90739, report[engine]["medians"]["cached_tokens"])
+        with self.assertRaises(ValueError):
+            paired(left, right[1:])
+        right[0][1]["cached"] -= 1
+        with self.assertRaisesRegex(ValueError, "prefix reuse"):
+            paired(left, right)
 
 
 if __name__ == "__main__":

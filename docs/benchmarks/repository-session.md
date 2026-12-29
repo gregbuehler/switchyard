@@ -1,5 +1,7 @@
 # A repository review with Switchyard and llama.cpp
 
+For the current comparison, see [five matched 32K sessions per engine](matched-session.md). The measurements below track experiments with different placements and batch limits.
+
 **The eight-request session through 32K took 31.61 seconds** with [experimental Q8 streamed experts](#streamed-moe-prefill) on Qwen3-Coder 30B Q4_K_M. Three fresh servers each cleared 35 seconds. The [FP16 option](#fp16-projection-replay) also cleared 35 seconds on all three runs, with a median of **33.28 seconds**. The previous [Tensor Core attention run](#tensor-core-prefill) took 209.51 seconds. At a common 2,048-token batch limit Switchyard took 42.76 seconds and llama.cpp took 40.90. The fastest Switchyard configuration used a larger batch and extra GPU workspace.
 
 **HTTP limit.** The original Switchyard server completed the 4K and 8K stages, then rejected the 16K request with HTTP 413. The standard and extended tables use an isolated Switchyard build with a larger request body limit. Current builds accept 1 MiB by default and need no patch. The live Pi test used the stock server.
