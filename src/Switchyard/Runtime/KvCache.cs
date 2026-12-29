@@ -4,8 +4,8 @@ using System.Runtime.InteropServices;
 
 namespace Switchyard;
 
-// One head-major storage block. Keep the current token in FP32 through attention.
-// Only subsequent tokens see a rounded copy, including after prompt prefill.
+// One head-major storage block. Host attention sees the current token in
+// FP32. Only subsequent tokens see a rounded copy.
 internal sealed class KvCache
 {
     private readonly float[]? keys, values;
@@ -67,9 +67,20 @@ internal sealed class KvCache
     internal int Positions { get; }
     internal int Width => width;
 
-    internal void CopyInterleaved(int start, Span<float> target)
+    // Preserve each stored bit when staging a prefix for device attention.
+    internal void CopyInterleaved<T>(int start, Span<T> target) where T : unmanaged
     {
-        if (keys == null || start < 0 || target.Length % (2 * width) != 0 ||
+        if (typeof(T) == typeof(float) && keys != null)
+            Interleave(start, MemoryMarshal.Cast<T, float>(target), keys, values!);
+        else if (typeof(T) == typeof(Half) && halfKeys != null)
+            Interleave(start, MemoryMarshal.Cast<T, Half>(target), halfKeys, halfValues!);
+        else
+            throw new ArgumentException("Incompatible device KV precision.");
+    }
+
+    private void Interleave<T>(int start, Span<T> target, T[] keys, T[] values)
+    {
+        if (start < 0 || target.Length % (2 * width) != 0 ||
             target.Length / (2 * width) > Positions - start)
             throw new ArgumentException("Invalid device KV prefix.");
         for (var i = 0; i < target.Length; i += 2 * width, start++)
@@ -112,6 +123,36 @@ internal sealed class KvCache
                 halfKeys.AsSpan(src, size).CopyTo(target.halfKeys.AsSpan(dst, size));
                 halfValues.AsSpan(src, size).CopyTo(target.halfValues.AsSpan(dst, size));
             }
+        }
+    }
+
+    internal void CommitHalf(int position, int count, int kvWidth, ReadOnlySpan<Half> data)
+    {
+        if (kvWidth != width || position < 0 || count < 0 || position > Positions - count ||
+            halfKeys == null || halfValues == null || data.Length != checked(count * width * 2))
+            throw new ArgumentException("Invalid FP16 KV batch.");
+        // Reject overflow before writing any heads. In binary16 all
+        // non-finite values have an all-ones exponent.
+        var bits = MemoryMarshal.Cast<Half, ushort>(data);
+        var exponent = new Vector<ushort>(0x7c00);
+        while (bits.Length >= Vector<ushort>.Count)
+        {
+            if (Vector.EqualsAny(new Vector<ushort>(bits) & exponent, exponent))
+                throw new InvalidDataException("Non-finite FP16 KV entry.");
+            bits = bits[Vector<ushort>.Count..];
+        }
+        foreach (var value in bits)
+            if ((value & 0x7c00) == 0x7c00)
+                throw new InvalidDataException("Non-finite FP16 KV entry.");
+        for (int t = 0; t < count; ++t)
+        {
+            int dest = (position + t) * headWidth;
+            for (int i = 0; i < width; i += headWidth, dest += headStride)
+            {
+                data.Slice(i, headWidth).CopyTo(halfKeys.AsSpan(dest));
+                data.Slice(width + i, headWidth).CopyTo(halfValues.AsSpan(dest));
+            }
+            data = data[(width * 2)..];
         }
     }
 

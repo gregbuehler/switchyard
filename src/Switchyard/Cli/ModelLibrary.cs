@@ -47,21 +47,46 @@ internal static class ModelLibrary
             ? models[index - 1] : throw new ArgumentException("Invalid selection.");
     }
 
+    private static string Size(string path)
+    {
+        var file = new FileInfo(path);
+        if (file.LinkTarget != null && file.ResolveLinkTarget(returnFinalTarget: true) is FileInfo target)
+            file = target;
+        return file.Exists ? $"{file.Length / 1048576.0:F1} MiB" : "unavailable";
+    }
+
     public static void List()
     {
         var paths = Paths();
         if (paths.Length == 0)
             Console.WriteLine("No GGUF files in ./models. Supply a local path or see the README for sample models.");
         foreach (var path in paths)
-            Console.WriteLine($"{Path.GetFileNameWithoutExtension(path),-32} {new FileInfo(path).Length / 1048576.0,9:F1} MiB");
+            Console.WriteLine($"{Path.GetFileNameWithoutExtension(path),-32} {Size(path),13}");
     }
 
     public static void Inspect(string path)
     {
         using var file = new Gguf(path);
         var arch = file.ArchitectureId;
-        var types = file.TensorTypes.Select(t => t switch { 0 => "F32", 8 => "Q8_0", 11 => "Q3_K", 12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", _ => $"type {t}" });
-        Console.WriteLine($"File          {path} ({new FileInfo(path).Length / 1048576.0:F1} MiB)");
+        var types = file.TensorTypes.Select(t => t switch
+        {
+            0 => "F32",
+            1 => "F16",
+            2 => "Q4_0",
+            3 => "Q4_1",
+            8 => "Q8_0",
+            10 => "Q2_K",
+            11 => "Q3_K",
+            12 => "Q4_K",
+            13 => "Q5_K",
+            14 => "Q6_K",
+            20 => "IQ4_NL",
+            23 => "IQ4_XS",
+            30 => "BF16",
+            40 => "NVFP4",
+            _ => $"type {t}"
+        });
+        Console.WriteLine($"File          {path} ({Size(path)})");
         Console.WriteLine($"Architecture  {arch}");
         Console.WriteLine($"Layers        {file.Get(arch + ".block_count", 0u)}");
         Console.WriteLine($"Context       {file.Get(arch + ".context_length", 0u)} tokens");

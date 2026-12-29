@@ -36,7 +36,7 @@ internal sealed partial class TransformerModel
             throw OutputSchema.Invalid("Use JSON Schema for direct answers without tools, custom stops or numeric formats.");
         var prompt = template.Render(messages, thinking, tools);
         return StartSession(prompt, limit, stops, cancellation, false, ChatSampling(sampling, thinking),
-            count => template.Start(reasoning.Limit(count), tools, parallelToolCalls), format, schema);
+            count => template.Start(reasoning.Limit(count), tools, parallelToolCalls, thinking), format, schema);
     }
 
     public Session CreateSession(string prompt, int? limit = null, string[]? stops = null,
@@ -62,7 +62,7 @@ internal sealed partial class TransformerModel
         return new Session(this, ids, count, stops ?? [], sampling, startTurn?.Invoke(count), format, schema?.Bind(Tokenizer, count));
     }
 
-    public sealed class Session
+    public sealed partial class Session
     {
         private readonly TransformerModel model;
         private readonly IReadOnlyList<int> prompt;
@@ -152,9 +152,10 @@ internal sealed partial class TransformerModel
             {
                 if (CompletionTokens == 1 && LearnDuringDecode && model.rollingCosts != null &&
                     Remaining >= 2 * RollingRouting.Interval)
-                    state.Rolling = model.Cuda!.PrefetchEnabled
+                    state.Rolling = model.Cuda!.Placement == CudaPlacement.Prefetch
                         ? new PredictiveRouting(model.layers.Length, model.expertCount, model.Cuda.RecordPrediction)
-                        : new RollingRouting(model.layers.Length, model.expertCount, model.rollingBenefit);
+                        : new RollingRouting(model.layers.Length, model.expertCount, model.rollingBenefit,
+                            smoothed: model.Cuda.Placement == CudaPlacement.Smoothed);
                 model.Forward(state, nextInput, position, cancellation);
                 position++;
             }
@@ -221,21 +222,42 @@ internal sealed partial class TransformerModel
             return (token, text);
         }
 
-        // Greedy benchmark only. Score tentative inputs in parallel but advance
-        // the logical KV cursor only through the first correction or bonus.
-        internal int Verify(ReadOnlySpan<int> proposals, List<int> tokens, CancellationToken cancellation)
+        // A single target pass must keep each position on the same side of
+        // the CUDA KV window as ordinary decode. Reserve one correction/bonus.
+        private int VerificationBatch
         {
-            if (state == null || !greedy || Turn != null || model.Metal != null || model.loop != null || position < PromptTokens)
-                throw new InvalidOperationException("Verification requires a prefilled greedy raw CPU target.");
+            get
+            {
+                var size = Math.Min(8, model.Cpu.BatchSize);
+                if (model.Cuda is { } gpu && position < gpu.KvTokens)
+                    size = Math.Min(size, gpu.KvTokens - position);
+                return Math.Min(size, Remaining);
+            }
+        }
+        internal int ProposalCapacity => CompletionTokens == 0 ? 0 : Math.Max(0, VerificationBatch - 1);
+
+        // Score tentative inputs in parallel but advance the logical KV
+        // cursor only through the first correction or bonus. Return the
+        // matched prefix length and append all committed IDs to tokens.
+        internal int Verify(ReadOnlySpan<int> proposals, List<int> tokens, CancellationToken cancellation,
+            System.Text.StringBuilder? text = null)
+        {
+            if (state == null || !greedy || Turn != null || model.Metal != null || model.loop != null ||
+                position < PromptTokens || model.Cuda is { Verification: false } ||
+                model.rollingCosts != null || model.adaptive != null || model.hybrid && text != null)
+                throw new InvalidOperationException("Verification requires a prefilled greedy raw target with fixed CPU or verification-enabled CUDA placement.");
+            if (model.hybrid)
+                return VerifyHybrid(proposals, tokens, cancellation);
             Span<int> inputs = stackalloc int[Math.Min(8, model.Cpu.BatchSize)];
             var matched = 0;
             while (FinishReason == null)
             {
-                var count = Math.Min(inputs.Length, Math.Min(Remaining, proposals.Length - matched + 1));
+                var count = Math.Min(VerificationBatch, proposals.Length - matched + 1);
                 // The first sample comes directly from the prompt activation.
                 if (CompletionTokens == 0 || count == 1)
                 {
-                    var token = Decode(cancellation).Id;
+                    var (token, chunk) = Decode(cancellation);
+                    text?.Append(chunk);
                     tokens.Add(token);
                     if (matched == proposals.Length || proposals[matched] != token)
                         break;
@@ -251,13 +273,16 @@ internal sealed partial class TransformerModel
                     cancellation.ThrowIfCancellationRequested();
                     position++;
                     var token = sampler.Next(scores[i]);
-                    Commit(token);
+                    var chunk = Commit(token).Text;
+                    text?.Append(chunk);
                     tokens.Add(token);
                     var accepted = matched < proposals.Length && proposals[matched] == token;
                     if (accepted)
                         matched++;
                     if (!accepted || FinishReason != null)
                     {
+                        if (i + 1 < count)
+                            model.Cuda?.TruncateKv(state.Cache, position);
                         scores[i].CopyTo(state.Logits, 0);
                         return matched;
                     }

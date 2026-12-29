@@ -306,7 +306,7 @@ public class PromptCacheTests
         Assert.Null(Options.Parse(["serve", "m"]).PromptCacheTokens);
         Assert.Throws<ArgumentException>(() => Options.Parse(["run", "m", "--prompt-cache", "-1"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["bench", "m", "--batch-size", "0"]));
-        Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "m", "--batch-size", "129"]));
+        Assert.Throws<ArgumentException>(() => Options.Parse(["serve", "m", "--batch-size", "513"]));
         Assert.Throws<ArgumentException>(() => Options.Parse(["run", "m", "--remote", "r", "--prompt-cache", "10"]));
     }
 }

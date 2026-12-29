@@ -7,26 +7,8 @@ internal static class ExpertRouting
 {
     public static void Select(ReadOnlySpan<float> scores, Span<ExpertChoice> choices)
     {
-        if (choices.IsEmpty || choices.Length > scores.Length)
-            throw new ArgumentException("Invalid number of active experts.");
-
-        // Select on the original FP32 logits. Strict comparisons preserve the
-        // lower expert ID on ties. The active set is small (eight for Coder).
-        for (var id = 0; id < scores.Length; id++)
-        {
-            var score = scores[id];
-            if (!float.IsFinite(score))
-                throw new InvalidDataException("Non-finite expert router logit.");
-            var rank = Math.Min(id, choices.Length);
-            while (rank > 0 && score > choices[rank - 1].Weight)
-            {
-                if (rank < choices.Length)
-                    choices[rank] = choices[rank - 1];
-                rank--;
-            }
-            if (rank < choices.Length)
-                choices[rank] = new ExpertChoice(id, score);
-        }
+        if (!TryRank(scores, choices))
+            throw new InvalidDataException("Non-finite expert router logit.");
 
         // Softmax over the selected logits is equivalent to renormalizing
         // the selected probabilities from a full softmax.
@@ -39,6 +21,31 @@ internal static class ExpertRouting
         }
         foreach (ref var choice in choices)
             choice = new ExpertChoice(choice.Id, choice.Weight / total);
+    }
+
+    internal static bool TryRank(ReadOnlySpan<float> scores, Span<ExpertChoice> choices)
+    {
+        if (choices.IsEmpty || choices.Length > scores.Length)
+            throw new ArgumentException("Invalid number of active experts.");
+
+        // Select on the original FP32 logits. Strict comparisons preserve the
+        // lower expert ID on ties. The active set is small (eight for Coder).
+        for (var id = 0; id < scores.Length; id++)
+        {
+            var score = scores[id];
+            if (!float.IsFinite(score))
+                return false;
+            var rank = Math.Min(id, choices.Length);
+            while (rank > 0 && score > choices[rank - 1].Weight)
+            {
+                if (rank < choices.Length)
+                    choices[rank] = choices[rank - 1];
+                rank--;
+            }
+            if (rank < choices.Length)
+                choices[rank] = new ExpertChoice(id, score);
+        }
+        return true;
     }
 }
 
@@ -56,12 +63,15 @@ internal sealed partial class TransformerModel
         private int used;
         private bool single;
         public ReadOnlySpan<int> Active => active.AsSpan(0, used);
+        public PrefillPlan? Prefill;
+        public bool OnDevice(Expert expert, int id) => expert.Resident || Prefill?.Slots[id].Active == true;
         private readonly Assignment[] assignments = new Assignment[checked(model.Cpu.BatchSize * model.expertsUsed)];
 
         // Counting sort by expert. Routing rank is kept with each token so the
         // final reduction order is independent of grouping and device placement.
         public void Group(ReadOnlySpan<Lane> tokens)
         {
+            Prefill?.Reset();
             used = 0;
             single = tokens.Length == 1;
             if (single)
@@ -104,14 +114,44 @@ internal sealed partial class TransformerModel
     {
         private ExpertGroups? expertGroups;
         private ExpertSchedule? schedule;
+        private DecodeSubmission? decodeSubmission;
 
-        public void EvaluateExperts(Layer layer, ReadOnlySpan<Lane> tokens, int start, CancellationToken cancellation)
+        // One callback per session. The thread holding the CUDA context
+        // submits the GPU tiles while workers read disjoint host experts.
+        private sealed class DecodeSubmission(State state, CudaBackend gpu, ExpertGroups groups)
+        {
+            private Layer layer = null!;
+            private CancellationToken cancellation;
+            private Action? submit;
+            private int selected;
+            private long submitted;
+
+            public (int Selected, long Submitted) Run(ExpertSchedule schedule, Layer current, CancellationToken token)
+            {
+                layer = current;
+                cancellation = token;
+                schedule.Run(layer, [state], groups, token, submit ??= Submit);
+                return (selected, submitted);
+            }
+
+            private void Submit()
+            {
+                selected = state.EnqueueExperts(gpu, layer, [state], groups, cancellation);
+                submitted = gpu.Submitted();
+            }
+        }
+
+        public void EvaluateExperts(Layer layer, ReadOnlySpan<Lane> tokens, int start, CancellationToken cancellation,
+            PromptBatch? next = null, Span<ExpertChoice> deferred = default, int prefillLayer = -1)
         {
             for (var t = 0; t < tokens.Length; t++)
             {
                 var lane = tokens[t];
                 ExpertRouting.Select(lane.RouterScores, lane.Choices);
-                owner.OnRoute?.Invoke(layer.Id, start + t, lane.Choices);
+                if (deferred.IsEmpty)
+                    owner.OnRoute?.Invoke(layer.Id, start + t, lane.Choices);
+                else
+                    lane.Choices.CopyTo(deferred[(t * owner.expertsUsed)..]);
                 Observations?.Observe(layer.Id, start + t, lane.Choices);
             }
 
@@ -121,18 +161,19 @@ internal sealed partial class TransformerModel
             {
                 using var scope = gpu.Enter();
                 var hasDeviceWork = false;
-                foreach (var lane in tokens)
+                var hasHostWork = false;
+                foreach (var id in groups.Active)
                 {
-                    foreach (var choice in lane.Choices)
-                        if (layer.Experts[choice.Id].Resident)
-                        {
-                            hasDeviceWork = true;
-                            break;
-                        }
-                    if (hasDeviceWork)
+                    if (layer.Experts[id].Resident)
+                        hasDeviceWork = true;
+                    else
+                        hasHostWork = true;
+                    if (hasDeviceWork && hasHostWork)
                         break;
                 }
-                if (!hasDeviceWork)
+                bool stream = prefillLayer >= 0 && (gpu.PrefillBytes > 0 || gpu.KvExperts) &&
+                    tokens.Length >= PrefillPlan.MinimumUses;
+                if (!hasDeviceWork && !stream && next == null)
                 {
                     gpu.Routed(0, tokens.Length * owner.expertsUsed);
                     CpuExperts(layer, tokens, groups, cancellation);
@@ -143,13 +184,34 @@ internal sealed partial class TransformerModel
                 long submitted = 0, wait = 0;
                 int selected;
                 bool full;
+                int attention = -1;
                 try
                 {
-                    selected = EnqueueExperts(gpu, layer, tokens, groups, cancellation);
-                    submitted = gpu.Submitted();
-                    full = selected == tokens.Length * owner.expertsUsed;
-                    if (!full)
-                        CpuExperts(layer, tokens, groups, cancellation);
+                    if (hasDeviceWork && hasHostWork && gpu.GraphsEnabled && owner.workers.Count > 1 &&
+                        tokens.Length == 1 && ReferenceEquals(tokens[0], this) && next == null)
+                    {
+                        schedule ??= new ExpertSchedule(owner);
+                        decodeSubmission ??= new DecodeSubmission(this, gpu, groups);
+                        (selected, submitted) = decodeSubmission.Run(schedule, layer, cancellation);
+                        full = false;
+                    }
+                    else
+                    {
+                        if (stream && gpu.KvExperts)
+                            CacheKvExperts(gpu, layer, groups, prefillLayer, start + tokens.Length, cancellation);
+                        else if (stream)
+                            StagePrefillExperts(gpu, layer, groups, next, cancellation);
+                        selected = EnqueueExperts(gpu, layer, tokens, groups, cancellation);
+                        submitted = gpu.Submitted();
+                        full = selected == tokens.Length * owner.expertsUsed;
+                        if (!full)
+                        {
+                            if (next != null)
+                                attention = owner.QueueAttention(owner.layers[next.Index], next.Index, Cache[next.Index],
+                                    next.Lanes, next.Start, selected == 0 ? 0 : expertResult + (selected - mixed!.Prefix.Saved) * owner.width);
+                            CpuExperts(layer, tokens, groups, cancellation);
+                        }
+                    }
                 }
                 finally
                 {
@@ -158,11 +220,16 @@ internal sealed partial class TransformerModel
                     gpu.Finish();
                 }
                 if (selected > 0)
-                {
                     gpu.RecordTimes(begin, submitted, wait, !full);
-                    CollectExperts(gpu, layer, tokens, groups, full);
-                    if (full)
-                        return;
+                if (attention >= 0 && next != null)
+                {
+                    owner.CollectAttention(next.Index, Cache[next.Index], next.Lanes, next.Start, attention);
+                    next.Ready = true;
+                }
+                if (selected > 0)
+                {
+                    CollectExperts(gpu, tokens, full);
+                    return;
                 }
             }
             else

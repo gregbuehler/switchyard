@@ -95,7 +95,7 @@ internal sealed class GraniteChat : IChatTemplate
         return prompt.Append(StartMarker).Append("assistant").Append(End).ToString();
     }
 
-    public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls) => new DirectTurn();
+    public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls, bool thinking = false) => new DirectTurn();
 
     private sealed class DirectTurn : IChatTurn
     {

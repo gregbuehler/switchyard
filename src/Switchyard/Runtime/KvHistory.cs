@@ -30,6 +30,13 @@ internal sealed class KvHistory
     internal long PrivateBytes => suffix?.StorageBytes ?? 0;
     internal Origin Identity { get; } = new();
 
+    internal void CommitHalf(int position, int count, int width, ReadOnlySpan<Half> data)
+    {
+        if (position < shared || suffix == null)
+            throw new ArgumentException("Cannot write outside the private KV suffix.");
+        suffix.CommitHalf(position - shared, count, width, data);
+    }
+
     internal void Commit(int position, ReadOnlySpan<float> key, ReadOnlySpan<float> value)
     {
         if (position < shared || suffix == null)
@@ -114,7 +121,7 @@ internal sealed class KvHistory
         }
     }
 
-    internal void CopyInterleaved(int start, int count, Span<float> target)
+    internal void CopyInterleaved<T>(int start, int count, Span<T> target) where T : unmanaged
     {
         var reader = Read(start, count);
         while (reader.Next(out var block, out var source, out var length))

@@ -15,8 +15,15 @@ internal sealed partial class TransformerModel
 
         public void Prefill(IReadOnlyList<int> ids, int start, int end, CancellationToken cancellation)
         {
-            var size = owner.loop == null ? owner.Cpu.BatchSize : 1;
+            if (owner.Cuda?.Moe != null && ObserveExperts == null && start < end)
+                start = owner.PrefillMoe(this, ids, start, end, cancellation);
+            if (start == end)
+                return;
+            // DeltaNet updates the same per-layer state at every position.
+            var size = owner.loop == null && !owner.hybrid ? owner.Cpu.BatchSize : 1;
             Span<int> block = stackalloc int[size];
+            if (size > 1 && owner.Cuda != null && end - start >= 2 * size)
+                start = PrefillPairs(ids, start, end, size, cancellation);
             while (start < end)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -27,7 +34,7 @@ internal sealed partial class TransformerModel
                 {
                     for (var t = 0; t < n; t++)
                         block[t] = ids[start + t];
-                    ForwardBlock(block[..n], start, cancellation);
+                    ForwardBlock(block[..n], start, cancellation, prefill: true);
                     if (start + n == end)
                         lanes[n - 1].X.CopyTo(X, 0);
                 }
@@ -40,6 +47,8 @@ internal sealed partial class TransformerModel
 
         public float[][] ScoreBlock(ReadOnlySpan<int> inputs, int start, CancellationToken cancellation)
         {
+            if (owner.hybrid)
+                throw new NotSupportedException("Hybrid recurrent models require causal single-position scoring.");
             ForwardBlock(inputs, start, cancellation);
             if (verificationLogits.Length < inputs.Length)
                 Array.Resize(ref verificationLogits, inputs.Length);
@@ -54,7 +63,8 @@ internal sealed partial class TransformerModel
             return verificationLogits;
         }
 
-        private void ForwardBlock(ReadOnlySpan<int> tokens, int start, CancellationToken cancellation)
+        internal void ForwardBlock(ReadOnlySpan<int> tokens, int start, CancellationToken cancellation,
+            bool prefill = false)
         {
             batchStart = start;
             batchLength = tokens.Length;
@@ -72,7 +82,7 @@ internal sealed partial class TransformerModel
             for (var t = 0; t < batchLength; t++)
                 owner.Embed(lanes[t], tokens[t], start + t);
 
-            for (layerIndex = 0; layerIndex < owner.layers.Length; layerIndex++)
+            for (layerIndex = 0; layerIndex < Cache.Length; layerIndex++)
             {
                 cancellation.ThrowIfCancellationRequested();
                 var layer = owner.layers[layerIndex];
@@ -100,7 +110,7 @@ internal sealed partial class TransformerModel
                         Run(Stage.Down);
                     else
                     {
-                        EvaluateExperts(layer, lanes.AsSpan(0, batchLength), start, cancellation);
+                        EvaluateExperts(layer, lanes.AsSpan(0, batchLength), start, cancellation, prefillLayer: prefill ? layerIndex : -1);
                         if (ObserveExperts != null)
                             for (var t = 0; t < batchLength; t++)
                                 ObserveExperts(layer.Id, start + t, lanes[t]);

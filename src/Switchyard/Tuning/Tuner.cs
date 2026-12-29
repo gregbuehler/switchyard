@@ -67,12 +67,14 @@ internal sealed partial class TransformerModel
             // Device scratch buffers and residency depend on the batch size.
             // For CPU prefill, refine only the best matching worker count.
             var best = trials.Where(t => t.Matched && t.Quantize == quantize).MinBy(t => t.TotalMs);
-            if (best == null || model.Cuda != null)
+            if (best == null || model.Cuda != null || model.hybrid)
                 return;
             if (reference.PromptTokens > 8)
                 Measure(new CpuOptions(threads: best.Threads, quantize: quantize, batchSize: 8));
             if (reference.PromptTokens > CpuOptions.DefaultBatchSize)
                 Measure(new CpuOptions(threads: best.Threads, quantize: quantize, batchSize: 64));
+            if (reference.PromptTokens > 64)
+                Measure(new CpuOptions(threads: best.Threads, quantize: quantize, batchSize: 128));
         }
 
         void Measure(CpuOptions cpu)
@@ -103,7 +105,7 @@ internal sealed partial class TransformerModel
             trials.Add(trial);
             var mode = cpu.Quantize ? "Q8" : "FP32";
             var verdict = matched ? "match" : "excluded (different tokens)";
-            Console.WriteLine($"{mode,-4} {cpu.Threads,3} threads · batch {cpu.BatchSize,2} · {trial.FirstMs:F2} ms first · {trial.TotalMs:F2} ms total · {verdict}");
+            Console.WriteLine($"{mode,-4} {cpu.Threads,3} threads · batch {cpu.BatchSize,3} · {trial.FirstMs:F2} ms first · {trial.TotalMs:F2} ms total · {verdict}");
         }
 
         Probe RunProbe()
@@ -128,6 +130,6 @@ internal sealed partial class TransformerModel
     }
 
     private bool HasPackedProjection() => output.Packed || layers.Any(layer =>
-        layer.Query.Packed || layer.Key.Packed || layer.Value.Packed || layer.AttentionOutput.Packed ||
+        layer.Full is { } full && (full.Query.Packed || full.Key.Packed || full.Value.Packed || full.Output.Packed) ||
         layer.Experts.Any(e => e.Gate.Packed || e.Up.Packed || e.Down.Packed));
 }

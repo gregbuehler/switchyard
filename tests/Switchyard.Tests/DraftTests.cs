@@ -14,7 +14,7 @@ public class DraftTests
         using var target = TestModel.Load();
         using var draft = TestModel.Load(mismatch: mismatch);
         var session = target.CreateSession("");
-        var result = DraftBenchmark.Measure(session, draft, width);
+        var result = SpeculativeDecoding.Generate(session, draft, width);
         Assert.Equal([259, 260, 2], result.Tokens);
         Assert.Equal((rounds, proposed, accepted), (result.Rounds, result.Proposed, result.Accepted));
         Assert.Equal("stop", session.FinishReason);
@@ -26,17 +26,17 @@ public class DraftTests
         using var target = TestModel.Load();
         using var draft = TestModel.Load();
         var session = target.CreateSession("C", 5);
-        var limited = DraftBenchmark.Measure(session, draft, 2);
+        var limited = SpeculativeDecoding.Generate(session, draft, 2);
         Assert.Equal(5, limited.Tokens.Length);
         Assert.Equal(2, limited.Rounds);
         Assert.Equal("length", session.FinishReason);
         session = target.CreateSession("C", 8, ["CCCC"]);
-        var stopped = DraftBenchmark.Measure(session, draft, 2);
+        var stopped = SpeculativeDecoding.Generate(session, draft, 2);
         Assert.Equal(4, stopped.Tokens.Length);
         Assert.Equal(2, stopped.Rounds);
         Assert.Equal("stop", session.FinishReason);
         Assert.Throws<OperationCanceledException>(() =>
-            DraftBenchmark.Measure(target.CreateSession("C"), draft, 2, new CancellationToken(true)));
+            SpeculativeDecoding.Generate(target.CreateSession("C"), draft, 2, new CancellationToken(true)));
     }
 
     [Fact]

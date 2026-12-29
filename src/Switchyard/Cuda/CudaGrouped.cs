@@ -9,9 +9,9 @@ internal sealed unsafe partial class CudaBackend
     // These structs are shared by C# and Projection.cu. Each expert tile
     // contains up to four token indices and their assigned output slots.
     [StructLayout(LayoutKind.Sequential)]
-    private readonly struct DeviceMatrix(WeightMatrix matrix)
+    private readonly struct DeviceMatrix(WeightMatrix matrix, ulong temporary = 0)
     {
-        private readonly ulong weights = matrix.Address;
+        private readonly ulong weights = temporary == 0 ? matrix.Address : temporary;
         private readonly int stride = matrix.Packed ? matrix.Stride : checked(matrix.Columns * sizeof(float));
         private readonly uint type = matrix.Type;
     }
@@ -54,7 +54,7 @@ internal sealed unsafe partial class CudaBackend
 
     public string TimingSummary =>
         $"Expert timing {activeLayers} GPU layers · {overlappedLayers} mixed · {Ms(enqueueTicks):F2} ms enqueue · {Ms(cpuTicks):F2} ms CPU · {Ms(waitTicks):F2} ms wait · {streamMs:F2} ms stream · {overlapMs:F2} ms minimum span overlap (including warm-up)\n" +
-        $"CUDA graphs   {graphs.Count} captured · {graphReplays} replays · {replacements} expert replacements";
+        $"CUDA graphs   {graphs.Count + expertGraphs.Count + attentionGraphs.Count} captured · {graphReplays} replays · {replacements} expert replacements";
 
     private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
@@ -62,7 +62,7 @@ internal sealed unsafe partial class CudaBackend
     {
         if (sizeof(ExpertTile) != TileFloats * sizeof(float))
             throw new InvalidOperationException("Unexpected CUDA expert tile layout.");
-        graphsEnabled = useGraphs;
+        GraphsEnabled = useGraphs;
         Check(cuModuleGetFunction(out groupedGate, module, "grouped_gate"));
         Check(cuModuleGetFunction(out groupedDown, module, "grouped_down"));
         Check(cuModuleGetFunction(out reduceRanks, module, "reduce_ranks"));
@@ -74,9 +74,15 @@ internal sealed unsafe partial class CudaBackend
 
     private void ReleaseGrouped()
     {
+        if (prefillArena != 0) cuMemFree_v2(prefillArena);
+        if (prefillHost != 0) cuMemFreeHost(prefillHost);
         if (started != 0) cuEventDestroy_v2(started);
         if (finished != 0) cuEventDestroy_v2(finished);
         if (uploaded != 0) cuEventDestroy_v2(uploaded);
+        foreach (var graph in attentionGraphs.Values)
+            cuGraphExecDestroy(graph.Exec);
+        foreach (var graph in expertGraphs.Values)
+            cuGraphExecDestroy(graph.Exec);
         foreach (var graph in graphs.Values)
             cuGraphExecDestroy(graph.Exec);
     }
@@ -117,15 +123,18 @@ internal sealed unsafe partial class CudaBackend
     }
 
     public void SetTile(int index, WeightMatrix gate, WeightMatrix up, WeightMatrix down,
-        ReadOnlySpan<int> tokens, ReadOnlySpan<int> slots)
+        ReadOnlySpan<int> tokens, ReadOnlySpan<int> slots, PrefillSlot temporary = default)
     {
-        if (gate.Device != this || up.Device != this || down.Device != this)
-            throw new InvalidOperationException("Expert is not resident.");
-        transfers?.WaitFor(gate, stream);
+        if (!temporary.Active)
+        {
+            if (gate.Device != this || up.Device != this || down.Device != this)
+                throw new InvalidOperationException("Expert is not resident.");
+            transfers?.WaitFor(gate, stream);
+        }
         ref var tile = ref MemoryMarshal.Cast<float, ExpertTile>(Host(index * TileFloats, TileFloats))[0];
-        tile.Gate = new(gate);
-        tile.Up = new(up);
-        tile.Down = new(down);
+        tile.Gate = new(gate, temporary.Gate);
+        tile.Up = new(up, temporary.Up);
+        tile.Down = new(down, temporary.Down);
         for (var i = 0; i < 4; i++)
         {
             tile.Tokens[i] = i < tokens.Length ? tokens[i] : -1;
@@ -146,12 +155,12 @@ internal sealed unsafe partial class CudaBackend
         Interlocked.Increment(ref launches);
     }
 
-    public int RunTiles(int tiles, int n, int ranks, int selected, int width, int hidden,
-        bool roundGate, bool roundUp, bool roundDown)
+    private int QueueTiles(int tiles, int n, int ranks, int selected, int width, int hidden,
+        bool roundGate, bool roundUp, bool roundDown, DeviceRouter? router, RankPrefix prefix)
     {
         var reduce = selected == n * ranks;
         var meta = tiles * TileFloats;
-        var src = meta + (reduce ? selected : 0);
+        var src = meta + (reduce ? selected : prefix.Inputs);
         var size = n * width;
         var linear = src + size;
         var act = linear + (roundGate != roundUp ? size : 0);
@@ -162,10 +171,11 @@ internal sealed unsafe partial class CudaBackend
         var result = At(dst, selected * width);
         // A mixed F32/packed gate and up pair needs both input versions.
         // Both projections share the same version in the common case.
-        if (roundGate != roundUp)
-            Host(src, size).CopyTo(Host(linear, size));
-        UploadInput(0, act, roundGate && roundUp ? size : 0);
-        if (roundGate != roundUp)
+        if (router == null)
+            UploadInput(0, act, roundGate && roundUp ? size : 0);
+        else
+            QueueRouter(router, ranks, src, act, dst + selected * width);
+        if (roundGate != roundUp || router != null && roundGate)
             Round(src, size);
         var gx = At(roundGate || !roundUp ? src : linear, size);
         var ux = At(roundUp || !roundGate ? src : linear, size);
@@ -177,16 +187,27 @@ internal sealed unsafe partial class CudaBackend
         void** downArgs = stackalloc void*[5] { &info, &mid, &result, &hidden, &width };
         Check(cuLaunchKernel(groupedDown, (uint)(width + 3) / 4, (uint)tiles, 1, 128, 1, 1, 0, stream, downArgs, null));
         Interlocked.Increment(ref launches);
-        if (reduce)
+        // After down projection the hidden buffer and input are dead.
+        // Put prefix sums just before the uncombined rows, so a single
+        // contiguous download returns both without a device-to-device copy.
+        var outputOffset = reduce ? src : dst - prefix.Tokens * width;
+        var reduction = reduce ? new RankPrefix(n, ranks) : prefix;
+        if (reduction.Tokens != 0)
         {
-            var weights = At(meta, selected);
-            var reduced = At(src, size);
-            void** args = stackalloc void*[5] { &result, &weights, &reduced, &width, &ranks };
-            Check(cuLaunchKernel(reduceRanks, (uint)(width + 127) / 128, (uint)n, 1, 128, 1, 1, 0, stream, args, null));
+            var weights = At(meta, reduction.Inputs);
+            var tail = At(dst + (selected - reduction.Inputs) * width, reduction.Inputs * width);
+            var reduced = At(outputOffset, reduction.Tokens * width);
+            var count = reduction.Ranks;
+            void** args = stackalloc void*[5] { &tail, &weights, &reduced, &width, &count };
+            Check(cuLaunchKernel(reduceRanks, (uint)(width + 127) / 128, (uint)reduction.Tokens, 1,
+                128, 1, 1, 0, stream, args, null));
             Interlocked.Increment(ref launches);
         }
-        var outputOffset = reduce ? src : dst;
-        Download(outputOffset, reduce ? size : selected * width);
-        return outputOffset;
+        // Only the device needs space for intermediate activations.
+        // Pack batched rank downloads directly behind the live host input
+        // to leave more pinned space for the next attention block.
+        var hostOffset = !reduce && n > 1 ? act : outputOffset;
+        Download(outputOffset, (selected - reduction.Saved) * width, hostOffset, GraphsEnabled && n == 1);
+        return hostOffset;
     }
 }

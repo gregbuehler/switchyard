@@ -30,6 +30,23 @@ internal static partial class KQuant
     private readonly record struct Group(Vector128<sbyte> Lo, Vector128<sbyte> Hi,
         float ScaleLo, float ScaleHi, float Min);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ReadScale(ref byte data) => CpuKernels.HalfValue(Unsafe.ReadUnaligned<ushort>(ref data));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AffineFields(ref byte block, out uint s, out uint highS, out uint m, out uint highM)
+    {
+        // Four low fields and four split fields per coefficient. Extract
+        // four packed bytes at a time before widening on AVX2 or NEON.
+        s = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 4));
+        m = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 8));
+        var packed = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref block, 12));
+        highS = (packed & 0x0f0f0f0fu) | ((s & 0xc0c0c0c0u) >> 2);
+        highM = ((packed >> 4) & 0x0f0f0f0fu) | ((m & 0xc0c0c0c0u) >> 2);
+        s &= 0x3f3f3f3fu;
+        m &= 0x3f3f3f3fu;
+    }
+
     // Each instance views one complete, size-checked superblock. Load
     // binary16 scales only once for its eight 32-element groups.
     private readonly ref struct Superblock
@@ -42,8 +59,8 @@ internal static partial class KQuant
         {
             this.type = type;
             this.data = data;
-            d = (float)BinaryPrimitives.ReadHalfLittleEndian(data[ScaleOffset(type)..]);
-            dMin = type is 11 or 14 ? 0 : (float)BinaryPrimitives.ReadHalfLittleEndian(data[2..]);
+            d = CpuKernels.HalfValue(BinaryPrimitives.ReadUInt16LittleEndian(data[ScaleOffset(type)..]));
+            dMin = type is 11 or 14 ? 0 : CpuKernels.HalfValue(BinaryPrimitives.ReadUInt16LittleEndian(data[2..]));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -148,7 +165,7 @@ internal static partial class KQuant
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Expand16(Vector128<sbyte> codes, float scale, float min, Span<float> output)
+    internal static void Expand16(Vector128<sbyte> codes, float scale, float min, Span<float> output)
     {
         var (lo, hi) = Vector128.Widen(codes);
         var (a, b) = Vector128.Widen(lo);
@@ -220,6 +237,12 @@ internal static partial class KQuant
         if (codes.Length != input.Length || codes.Length % Block != 0 || scales.Length != codes.Length / WeightMatrix.Block ||
             !sums.IsEmpty && sums.Length != scales.Length || data.Length != (long)stride * result.Length)
             throw new ArgumentException("Invalid Q8 activation dimensions.");
+        if (kernel == CpuKernel.Neon && Dp.IsSupported && AdvSimd.Arm64.IsSupported &&
+            !sums.IsEmpty && type is 12 or 14)
+        {
+            MultiplyNeon(type, data, codes, scales, sums, result);
+            return;
+        }
         if (kernel == CpuKernel.Avx2 && Avx2.IsSupported && !sums.IsEmpty)
         {
             MultiplyAvx(type, data, new Lane(codes, scales, sums, result));
@@ -253,6 +276,11 @@ internal static partial class KQuant
     {
         var bytes = BlockBytes(type);
         var stride = inputs.Length / Groups * bytes;
+        if (Dp.IsSupported && AdvSimd.Arm64.IsSupported && (!sums.IsEmpty || type is 11 or 14))
+        {
+            MultiplyFourNeon(type, data, inputs, a, b, c, d, sums);
+            return;
+        }
         for (var row = 0; row < a.Length; row++)
         {
             float sa = 0, sb = 0, sc = 0, sd = 0;

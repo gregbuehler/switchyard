@@ -120,7 +120,8 @@ internal sealed record TuningProfile(TuningKey Key, TuningResidency? Residency, 
         foreach (var t in Trials)
         {
             if (t == null || !unique.Add((t.Threads, t.BatchSize, t.Quantize)) ||
-                t.Threads <= 0 || t.Threads > Key.Processors || t.BatchSize is not (8 or 32 or 64) ||
+                t.Threads <= 0 || t.Threads > Key.Processors || t.BatchSize is not (8 or 32 or 64 or 128) ||
+                t.BatchSize == 128 && PromptTokens <= 64 ||
                 Key.Device != null && t.BatchSize != CpuOptions.DefaultBatchSize ||
                 !double.IsFinite(t.FirstMs) || !double.IsFinite(t.TotalMs) || t.FirstMs <= 0 || t.TotalMs < t.FirstMs)
                 throw new InvalidDataException("Invalid tuning trial.");

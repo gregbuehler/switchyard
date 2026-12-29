@@ -10,6 +10,9 @@ public sealed class MoeTests : IDisposable
     public void RankingIsStableAndSoftmaxRenormalizesSelectedExperts()
     {
         var choices = new ExpertChoice[3];
+        Assert.False(ExpertRouting.TryRank([1, float.NaN, 3], choices));
+        Assert.True(ExpertRouting.TryRank([10000, 10001, 9999, 10001, 10000], choices));
+        Assert.Equal([new(1, 10001), new(3, 10001), new(0, 10000)], choices);
         ExpertRouting.Select([10000, 10001, 9999, 10001, 10000], choices);
         Assert.Equal([1, 3, 0], choices.Select(c => c.Id));
         Assert.Equal(1 / (2 + Math.Exp(-1)), choices[0].Weight, 6);
@@ -81,6 +84,40 @@ public sealed class MoeTests : IDisposable
                 if (grouped.CompletionTokens == 1)
                     CheckLogits(grouped.LastLogits, prompt[^1] - 'A', quantize);
             }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LargerPrefillBatchesPreserveRoutesAndDecodeLogits(bool quantize)
+    {
+        MoeFixture.Write(path, attention: true, layers: new([14]));
+        using var file = new Gguf(path);
+        using var baseline = new TransformerModel(file, cpu: new CpuOptions(quantize: quantize));
+        using var candidate = new TransformerModel(file, cpu: new CpuOptions(quantize: quantize, batchSize: 128));
+        var expected = new List<ExpertChoice>();
+        var actual = new List<ExpertChoice>();
+        baseline.OnRoute = (_, _, choices) => expected.AddRange(choices);
+        candidate.OnRoute = (_, _, choices) => actual.AddRange(choices);
+        // Cover an entire large block followed by both serial and grouped remainders.
+        foreach (int length in new[] { 128, 129, 139 })
+        {
+            var prompt = string.Concat(Enumerable.Repeat("ABC", 47))[..length];
+            var a = baseline.CreateSession(prompt, 4);
+            var b = candidate.CreateSession(prompt, 4);
+            expected.Clear();
+            actual.Clear();
+            a.Prefill(default);
+            b.Prefill(default);
+            Assert.Equal(length * 2, actual.Count);
+            Assert.Equal(expected, actual);
+            while (a.FinishReason == null)
+            {
+                Assert.Equal(a.Decode(default), b.Decode(default));
+                Assert.True(a.LastLogits.SequenceEqual(b.LastLogits));
+            }
+            Assert.Equal(a.FinishReason, b.FinishReason);
         }
     }
 

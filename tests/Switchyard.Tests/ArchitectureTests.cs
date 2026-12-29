@@ -84,7 +84,7 @@ public sealed class ArchitectureTests : IDisposable
         public bool SupportsTools => false;
         public bool CanCacheAnswers => false;
         public string Render(IReadOnlyList<ChatMessage> messages, bool thinking, ToolDefinition[]? tools) => messages.Single().Content;
-        public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls) => new PlainTurn();
+        public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls, bool thinking = false) => new PlainTurn();
     }
 
     private sealed class PlainTurn : IChatTurn

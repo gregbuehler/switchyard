@@ -10,12 +10,12 @@ internal static class MoeFixture
 
     public static void Write(string path, bool packed = true, int active = 2, int expertWidth = 32,
         string[]? generated = null, int width = 32, string? floatProjection = null, KLayers? layers = null, bool attention = false, bool direct = false,
-        string? chatTemplate = null, TransformerScales? granite = null)
+        string? chatTemplate = null, TransformerScales? granite = null, int? context = null,
+        int heads = 1, int experts = 3, int extraTokens = 0)
     {
-        const int experts = 3;
         if (layers != null)
             width = expertWidth = 256;
-        var vocab = generated == null ? 259 : 261 + generated.Length;
+        var vocab = (generated == null ? 259 : 261 + generated.Length) + extraTokens;
         var tensors = new List<(string Name, int[] Shape, float[] Data, bool Packed)>();
         void Add(string name, int[] shape, float[] data) =>
             tensors.Add((name + ".weight", shape, data, packed && shape.Length >= 2 &&
@@ -50,7 +50,10 @@ internal static class MoeFixture
         Add("output", [width, vocab], output);
         foreach (var name in new[] { "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm" })
             if (granite == null || name is not ("blk.0.attn_q_norm" or "blk.0.attn_k_norm"))
-                Add(name, [width], Enumerable.Repeat(1f, width).ToArray());
+            {
+                int size = name is "blk.0.attn_q_norm" or "blk.0.attn_k_norm" ? width / heads : width;
+                Add(name, [size], Enumerable.Repeat(1f, size).ToArray());
+            }
         foreach (var name in new[] { "attn_q", "attn_k", "attn_v", "attn_output" })
         {
             var matrix = new float[width * width];
@@ -121,7 +124,7 @@ internal static class MoeFixture
         writer.Write((layers == null ? 22L : 24L) + (granite == null ? 0 : 3));
         if (layers != null) UInt("general.file_type", 15);
         Field("general.architecture", 8); Text(arch);
-        UInt($"{arch}.context_length", generated == null ? 256 : 4096);
+        UInt($"{arch}.context_length", context ?? (generated == null ? 256 : 4096));
         UInt($"{arch}.block_count", layers?.Types.Length ?? 1);
         UInt($"{arch}.embedding_length", width);
         UInt($"{arch}.feed_forward_length", granite != null ? expertWidth : width * 2);
@@ -136,9 +139,9 @@ internal static class MoeFixture
         }
         UInt($"{arch}.expert_count", experts);
         UInt($"{arch}.expert_used_count", active);
-        UInt($"{arch}.attention.head_count", 1);
-        UInt($"{arch}.attention.key_length", width);
-        UInt($"{arch}.attention.value_length", width);
+        UInt($"{arch}.attention.head_count", heads);
+        UInt($"{arch}.attention.key_length", width / heads);
+        UInt($"{arch}.attention.value_length", width / heads);
         Field($"{arch}.attention.layer_norm_rms_epsilon", 6); writer.Write(1f / width);
         Field("tokenizer.ggml.model", 8); Text("gpt2");
         Field("tokenizer.ggml.pre", 8); Text(granite == null ? "qwen2" : "refact");
@@ -164,6 +167,8 @@ internal static class MoeFixture
             foreach (var piece in generated)
                 Text(piece);
         }
+        for (int i = 0; i < extraTokens; ++i)
+            Text($"<|extra_{i}|>");
         Field("tokenizer.ggml.token_type", 9); writer.Write(5); writer.Write((long)vocab);
         for (var i = 0; i < vocab; i++)
             writer.Write(i < 256 ? 1 : 3);

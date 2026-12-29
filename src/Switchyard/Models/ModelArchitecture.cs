@@ -26,6 +26,7 @@ internal sealed record TextProfile(string Tokenizer, string? PreTokenizer, Func<
 internal sealed record ModelArchitecture(string Id, AttentionLayout Attention, FeedForwardKind FeedForward, TextProfile Text)
 {
     public bool PerExpertWidth { get; init; }
+    public bool Hybrid { get; init; }
     public Func<Gguf, TransformerScales> ReadScales { get; init; } = _ => new();
 
     // A family using different GGUF names can supply its own binding. The
@@ -41,7 +42,8 @@ internal sealed class ModelCatalog(params ModelArchitecture[] entries)
         entries.ToFrozenDictionary(a => a.Id, StringComparer.Ordinal);
 
     public static ModelCatalog BuiltIn { get; } = new(
-        LlamaArchitecture.Dense, QwenArchitecture.Dense, QwenArchitecture.Mixture, GraniteArchitecture.Mixture);
+        LlamaArchitecture.Dense, QwenArchitecture.Dense, QwenArchitecture.Mixture, GraniteArchitecture.Mixture,
+        Qwen35Architecture.Mixture);
 
     public ModelArchitecture Resolve(string id) => architectures.TryGetValue(id, out var architecture)
         ? architecture

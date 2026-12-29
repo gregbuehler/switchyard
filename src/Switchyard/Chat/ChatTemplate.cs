@@ -31,7 +31,7 @@ internal interface IChatTemplate
     // token prefix as generation may publish a completed answer.
     bool CanCacheAnswers { get; }
     string Render(IReadOnlyList<ChatMessage> messages, bool thinking, ToolDefinition[]? tools);
-    IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls);
+    IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls, bool thinking = false);
 }
 
 internal interface IChatTurn

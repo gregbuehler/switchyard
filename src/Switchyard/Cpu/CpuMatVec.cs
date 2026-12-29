@@ -10,6 +10,7 @@ internal sealed partial class CpuMatVec
     internal readonly record struct Projection(WeightMatrix Matrix, Memory<float> Output);
     private readonly CpuOptions options;
     private readonly CpuWorkers team;
+    internal CpuWorkers Workers => team;
     private readonly Action<int> process;
     private readonly sbyte[] codes;
     private readonly float[] scales;
@@ -113,16 +114,19 @@ internal sealed partial class CpuMatVec
     private static void PrepareBatch(CpuMatVec[] inputs, int length)
     {
         var first = inputs[0];
-        // AVX2 K-quants consume eight consecutive activation groups
-        // from each position instead of transposing them into quartets.
+        var needsOctets = false;
         var needsQuartets = false;
         var needsSums = false;
         for (var i = 0; i < first.count; i++)
         {
             var type = first.group[i].Matrix.Type;
-            needsQuartets |= type == 8 || first.options.InterleaveRows;
+            needsOctets |= type == 12;
+            needsQuartets |= type == 8 || first.options.InterleaveRows && type is >= 11 and <= 14;
             needsSums |= first.options.InterleaveRows && type is 12 or 13;
         }
+        if (needsOctets && length >= 8 && first.quantized && first.options.Kernel == CpuKernel.Avx2 &&
+            first.group[0].Matrix.Device == null)
+            first.PackOctets(inputs, length);
         if (first.quantized && first.group[0].Matrix.Device == null && needsQuartets &&
             (first.options.Kernel == CpuKernel.Avx2 || first.options.InterleaveRows))
         {
@@ -200,14 +204,19 @@ internal sealed partial class CpuMatVec
             return;
         }
         var stride = matrix.Packed ? matrix.Stride : matrix.Stride * sizeof(float);
-        var tile = Math.Max(1, 32768 / stride / matrix.RowGroup) * matrix.RowGroup;
+        // The AVX2 Q6_K kernel prepares bias corrections once per row tile.
+        // Amortize that cost across more rows while bounding weight reuse.
+        var tileBytes = length != 0 && matrix.Type == 14 && options.Kernel == CpuKernel.Avx2 ? 256 * 1024 : 32 * 1024;
+        var tile = Math.Max(1, tileBytes / stride / matrix.RowGroup) * matrix.RowGroup;
         for (var start = first; start < end; start += tile)
         {
             var stop = Math.Min(end, start + tile);
             var t = 0;
-            if (length != 0 && matrix.Type != 8 && options.Kernel == CpuKernel.Avx2)
+            if (length != 0 && matrix.Type is >= 11 and <= 14 && options.Kernel == CpuKernel.Avx2)
             {
                 var data = matrix.RawBytes.Slice(start * stride, (stop - start) * stride);
+                if (matrix.Type == 12 && batchCount >= 8)
+                    ProjectOctets(data, i, start, stop, length, ref t);
                 for (; t + 4 <= batchCount; t += 4)
                     KQuant.MultiplyFourAvx(matrix.Type, data,
                         batch[t].KInput(i, start, stop, length), batch[t + 1].KInput(i, start, stop, length),
@@ -220,7 +229,8 @@ internal sealed partial class CpuMatVec
                 }
             }
             else if (length != 0 && packed.Length > 0 &&
-                (matrix.Type != 8 || matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2))
+                (matrix.Type is >= 11 and <= 14 || matrix.Type == 8 &&
+                    (matrix.RowGroup == WeightMatrix.NeonRows || options.Kernel == CpuKernel.Avx2)))
             {
                 var blocks = length / WeightMatrix.Block;
                 for (; t + 4 <= batchCount; t += 4)
@@ -253,6 +263,8 @@ internal sealed partial class CpuMatVec
     // Symmetric groups of 32 with FP32 scales. Quantize once per group of projections.
     private void Quantize(ReadOnlySpan<float> input, bool needSums = true)
     {
+        if (input.Length % WeightMatrix.Block != 0)
+            throw new ArgumentException("Q8 activations require groups of 32 inputs.");
         if (options.Kernel != CpuKernel.Scalar)
             QuantizeVector(input);
         else

@@ -9,10 +9,19 @@ internal sealed partial class TransformerModel : IDisposable
     {
         public bool Resident => Gate.Device != null && Up.Device != null && Down.Device != null;
     }
+    private sealed record FullAttention(WeightMatrix Query, WeightMatrix Key, WeightMatrix Value,
+        WeightMatrix Output, float[]? QueryNorm, float[]? KeyNorm);
     private sealed record Layer(
-        int Id, float[] AttentionNorm, WeightMatrix Query, WeightMatrix Key, WeightMatrix Value, WeightMatrix AttentionOutput,
-        float[] FeedForwardNorm, WeightMatrix? Router, Expert[] Experts,
-        float[]? QueryNorm, float[]? KeyNorm);
+        int Id, float[] AttentionNorm, FullAttention? Full, DeltaNet? Recurrent,
+        float[] FeedForwardNorm, WeightMatrix? Router, Expert[] Experts, SharedExpert? Shared)
+    {
+        public WeightMatrix Query => Full!.Query;
+        public WeightMatrix Key => Full!.Key;
+        public WeightMatrix Value => Full!.Value;
+        public WeightMatrix AttentionOutput => Full!.Output;
+        public float[]? QueryNorm => Full!.QueryNorm;
+        public float[]? KeyNorm => Full!.KeyNorm;
+    }
 
     private readonly int width;
     private readonly int hiddenWidth;
@@ -24,6 +33,9 @@ internal sealed partial class TransformerModel : IDisposable
     private readonly int kvWidth;
     private readonly int headsPerJob;
     private readonly int queryWidth;
+    private readonly bool hybrid;
+    private readonly int sharedWidth;
+    private readonly int projectionWidth;
     private readonly bool splitHalf;
     private readonly TransformerScales scales;
     private readonly float epsilon;
@@ -41,10 +53,13 @@ internal sealed partial class TransformerModel : IDisposable
     {
         if (cuda != null && metalOutput)
             throw new ArgumentException("Select one GPU backend.");
+        var config = file.Config;
+        hybrid = config.Hybrid;
+        if (hybrid && (cuda != null || metalOutput))
+            throw new NotSupportedException("Hybrid recurrent models currently require CPU inference.");
         cuda?.CheckPlatform();
         Cpu = cpu ?? new CpuOptions();
         workers = new CpuWorkers(Cpu.Threads);
-        var config = file.Config;
         plan ??= LayerPlan.Create(config.Depth);
         config.WeightBytes(file, plan, Cpu);
         loop = plan.Repeat;
@@ -60,6 +75,9 @@ internal sealed partial class TransformerModel : IDisposable
         headWidth = config.HeadWidth;
         kvWidth = config.KvWidth;
         queryWidth = config.QueryWidth;
+        sharedWidth = config.SharedWidth;
+        projectionWidth = Math.Max(Math.Max(hiddenWidth, Math.Max(width, queryWidth)),
+            Math.Max(sharedWidth, config.SsmInner));
         // Never pair heads across a KV group boundary.
         headsPerJob = Vector.IsHardwareAccelerated && (heads / kvHeads) % 2 == 0 &&
             headWidth % Vector<float>.Count == 0 ? 2 : 1;
@@ -67,9 +85,9 @@ internal sealed partial class TransformerModel : IDisposable
         scales = config.Scales;
         epsilon = config.Epsilon;
 
-        ropeFrequencies = new float[headWidth / 2];
+        ropeFrequencies = new float[config.RotaryWidth / 2];
         for (var pair = 0; pair < ropeFrequencies.Length; pair++)
-            ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / headWidth);
+            ropeFrequencies[pair] = MathF.Pow(config.RopeBase, -2f * pair / config.RotaryWidth);
 
         var interleave = cuda == null && Cpu.InterleaveRows;
         WeightMatrix Load(MatrixSpec spec) => spec.Load(file, Cpu.Packed, interleave);
@@ -79,19 +97,37 @@ internal sealed partial class TransformerModel : IDisposable
 
         layers = new Layer[plan.Layers.Length];
         for (var i = 0; i < layers.Length; i++)
-        {
-            var id = plan.Layers[i];
-            var tensors = config.Layer(id);
-            layers[i] = new Layer(id, tensors.AttentionNorm.Load(file),
-                Load(tensors.Query), Load(tensors.Key), Load(tensors.Value), Load(tensors.Output),
-                tensors.FeedForwardNorm.Load(file), tensors.Router?.Load(file, false),
-                LoadExperts(startFromBase ? file : file.ExpertSource(id), id, interleave),
-                tensors.QueryNorm?.Load(file), tensors.KeyNorm?.Load(file));
-        }
+            layers[i] = LoadLayer(file, plan.Layers[i], interleave, startFromBase);
         if (metalOutput)
             Metal = output.CreateMetalOutput(Cpu.Quantize);
         if (cuda != null)
+        {
             Cuda = LoadCuda(cuda, config, plan);
+            if (Cuda.Moe is { } pipeline && cuda.MoeMinimum == 0)
+            {
+                try { CalibrateMoe(pipeline); }
+                catch
+                {
+                    Dispose();
+                    throw;
+                }
+            }
+        }
+    }
+
+    private Layer LoadLayer(Gguf file, int id, bool interleave, bool startFromBase)
+    {
+        var config = file.Config;
+        var tensors = config.Layer(id);
+        WeightMatrix Load(MatrixSpec spec) => spec.Load(file, Cpu.Packed, interleave);
+        var recurrent = config.IsRecurrent(id);
+        return new Layer(id, tensors.AttentionNorm.Load(file),
+            recurrent ? null : new FullAttention(Load(tensors.Query), Load(tensors.Key), Load(tensors.Value),
+                Load(tensors.Output), tensors.QueryNorm?.Load(file), tensors.KeyNorm?.Load(file)),
+            recurrent ? new DeltaNet(file, config, id, Cpu, interleave) : null,
+            tensors.FeedForwardNorm.Load(file), tensors.Router?.Load(file, false),
+            LoadExperts(startFromBase ? file : file.ExpertSource(id), id, interleave),
+            hybrid ? new SharedExpert(file, config, id, Cpu, interleave) : null);
     }
 
     private Expert[] LoadExperts(Gguf source, int layer, bool interleave, LayerScratch? scratch = null)
@@ -153,26 +189,36 @@ internal sealed partial class TransformerModel : IDisposable
         Normalize(state.X, outputNorm, state.X);
     }
 
-    private void RunLayers(State state, int position, int start, int end, CancellationToken cancellation, bool replay = false)
+    private void RunLayers(State state, int position, int start, int end, CancellationToken cancellation, bool replay = false,
+        Layer? prediction = null, KvHistory? predictionCache = null)
     {
         for (var i = start; i < end; i++)
         {
             cancellation.ThrowIfCancellationRequested();
             state.Profile?.Start();
-            var layer = layers[i];
+            var layer = prediction ?? layers[i];
             Normalize(state.X, layer.AttentionNorm, state.Normalized);
-            var cache = state.Cache[i];
-            if (UseDeviceAttention(layer, position + 1))
+            var cache = predictionCache ?? state.Cache[i];
+            if (layer.Recurrent is { } recurrent)
+            {
+                recurrent.Forward(state.Recurrent[i]!, state.Normalized, state.Projected, state.MatVec);
+                state.Profile?.Attention();
+            }
+            else if (UseDeviceAttention(layer, position + 1))
                 DeviceAttention(layer, i, cache, [state], position);
             else
             {
-                state.MatVec.Project(state.Normalized, new(layer.Query, state.Query),
+                state.MatVec.Project(state.Normalized, new(layer.Query, state.GatedQuery ?? state.Query),
                     new(layer.Key, state.Key), new(layer.Value, state.Value));
+                if (state.GatedQuery != null)
+                    Qwen35Architecture.UnpackQueries(state.GatedQuery, state.Query, headWidth);
                 TransformHeads(state, layer);
                 state.Profile?.Projections();
                 if (!replay)
                     cache.Commit(position, state.Key, state.Value);
                 state.Attend(cache, position);
+                if (state.GatedQuery != null)
+                    Qwen35Architecture.GateAttention(state.GatedQuery, state.Attention, headWidth);
                 state.Profile?.Attention();
                 state.MatVec.Multiply(state.Attention, layer.AttentionOutput, state.Projected);
             }
@@ -189,6 +235,8 @@ internal sealed partial class TransformerModel : IDisposable
                 Activate(state);
                 state.MatVec.Multiply(state.Gate, dense.Down, state.Projected);
             }
+            else if (deviceRouters?[i] is { } router)
+                RouteOnDevice(router, layer, state, position);
             else
             {
                 state.MatVec.Multiply(state.Normalized, layer.Router, state.RouterScores);
@@ -196,6 +244,7 @@ internal sealed partial class TransformerModel : IDisposable
                 if (!replay || state.Rolling is RollingRouting)
                     state.Rolling?.Observe(i, state.Choices);
             }
+            layer.Shared?.Add(state.Normalized, state.Projected, state.MatVec, state.Shared!);
             AddResidual(state.X, state.Projected);
             state.Profile?.FeedForward();
         }
@@ -236,7 +285,7 @@ internal sealed partial class TransformerModel : IDisposable
     // consecutive channels together. Both outputs use the original pair.
     private void Rotate(Span<float> vector, ReadOnlySpan<float> rotation)
     {
-        var half = headWidth / 2;
+        var half = rotation.Length / 2;
         var sin = rotation[..half];
         var cos = rotation[half..];
         var s = MemoryMarshal.Cast<float, Vector<float>>(sin);
@@ -248,7 +297,7 @@ internal sealed partial class TransformerModel : IDisposable
             if (splitHalf)
             {
                 var first = MemoryMarshal.Cast<float, Vector<float>>(head[..half]);
-                var second = MemoryMarshal.Cast<float, Vector<float>>(head[half..]);
+                var second = MemoryMarshal.Cast<float, Vector<float>>(head.Slice(half, half));
                 for (var i = 0; i < s.Length; i++)
                 {
                     var x = first[i];
@@ -324,9 +373,8 @@ internal sealed partial class TransformerModel : IDisposable
 
     private class Lane(TransformerModel model)
     {
-        public CpuMatVec MatVec { get; } = new(model.Cpu,
-            Math.Max(model.hiddenWidth, Math.Max(model.width, model.queryWidth)), model.workers);
-        public float[] Rotation { get; } = new float[model.headWidth];
+        public CpuMatVec MatVec { get; } = new(model.Cpu, model.projectionWidth, model.workers);
+        public float[] Rotation { get; } = new float[2 * model.ropeFrequencies.Length];
         public float[] X { get; } = new float[model.width];
         public float[] Normalized { get; } = new float[model.width];
         public float[] Query { get; } = new float[model.queryWidth];
@@ -341,27 +389,34 @@ internal sealed partial class TransformerModel : IDisposable
         public float[] Value { get; } = new float[model.kvWidth];
     }
 
-    private KvHistory[] CreateHistory(int positions, KvPrefix? prefix, CancellationToken cancellation)
+    private KvHistory[] CreateHistory(int positions, KvPrefix? prefix, CancellationToken cancellation, int historyLayers)
     {
         int writable = positions - (prefix?.Length ?? 0);
-        var histories = new KvHistory[layers.Length];
+        var histories = new KvHistory[Math.Min(layers.Length, historyLayers)];
         for (var i = 0; i < histories.Length; i++)
         {
             cancellation.ThrowIfCancellationRequested();
-            var suffix = writable == 0 ? null : new KvCache(writable, kvWidth, Cpu.KvPrecision, kvHeads);
+            var suffix = writable == 0 || layers[i].Recurrent != null
+                ? null : new KvCache(writable, kvWidth, Cpu.KvPrecision, kvHeads);
             histories[i] = new KvHistory(suffix, prefix, i);
         }
         return histories;
     }
 
     private sealed partial class State(TransformerModel model, int positions, KvPrefix? prefix = null,
-        CancellationToken cancellation = default) : Lane(model)
+        CancellationToken cancellation = default, bool prediction = false, int historyLayers = int.MaxValue) : Lane(model)
     {
         private readonly TransformerModel owner = model;
         public DecodeProfile? Profile { get; set; }
         public float[] Logits { get; } = new float[model.Tokenizer.Count];
         public float[] LoopInput { get; } = model.loop == null ? [] : new float[model.width];
-        public KvHistory[] Cache { get; } = model.CreateHistory(positions, prefix, cancellation);
+        public KvHistory[] Cache { get; } = prediction ? [] : model.CreateHistory(positions, prefix, cancellation, historyLayers);
+        // Each session owns its causal convolution history and recurrent matrices.
+        // A prediction head has independent KV and never advances the trunk.
+        public DeltaNet.State?[] Recurrent { get; } = !model.hybrid || prediction ? [] :
+            model.layers.Select(layer => layer.Recurrent?.CreateState()).ToArray();
+        public SharedExpert.Scratch? Shared { get; } = model.hybrid ? new(model.width, model.sharedWidth) : null;
+        public float[]? GatedQuery { get; } = model.hybrid ? new float[checked(2 * model.queryWidth)] : null;
 
         // Assign complete query pairs to a worker. Each job reads one KV head.
         private readonly int jobs = model.heads / model.headsPerJob;

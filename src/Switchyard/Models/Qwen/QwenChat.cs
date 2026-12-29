@@ -22,7 +22,7 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
     string IChatTemplate.Render(IReadOnlyList<ChatMessage> messages, bool thinking, ToolDefinition[]? tools) =>
         Render(messages, thinking, SupportsThinking, toolTemplate, tools);
 
-    public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls) =>
+    public IChatTurn Start(int? thinkingLimit, ToolDefinition[]? tools, bool parallelToolCalls, bool thinking = false) =>
         new QwenTurn(tokenizer, thinkingLimit, SupportsThinking,
             tools is { Length: > 0 } ? new ToolCallParser(tools, parallelToolCalls, toolTemplate?.Coder == true) : null);
 
@@ -106,7 +106,7 @@ internal sealed class QwenChat(QwenTokenizer tokenizer, bool thinkingEnabled, Qw
             prompt.Append("<|im_start|>").Append(role).Append('\n').Append(content);
             if (message.ToolCalls is { } calls)
             {
-                QwenTools.History(prompt, calls, messages, ref index, callIds ??= new(StringComparer.Ordinal), content.Length > 0, coder);
+                QwenTools.History(prompt, calls, messages, ref index, callIds ??= new(StringComparer.Ordinal), content.Length > 0, template);
                 expected = "assistant";
             }
             else

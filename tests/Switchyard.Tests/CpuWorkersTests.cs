@@ -43,6 +43,28 @@ public class CpuWorkersTests
     }
 
     [Fact]
+    public void CallerSubmissionRunsOnceAndJoinsWorkersOnFailure()
+    {
+        using var team = new CpuWorkers(3);
+        var caller = Environment.CurrentManagedThreadId;
+        var completed = 0;
+        var submissions = 0;
+        Assert.Throws<InvalidDataException>(() => team.Run(
+            _ => Interlocked.Increment(ref completed),
+            () =>
+            {
+                Assert.Equal(caller, Environment.CurrentManagedThreadId);
+                submissions++;
+                throw new InvalidDataException();
+            }));
+        Assert.Equal(1, submissions);
+        Assert.Equal(2, completed);
+        team.Run(_ => Interlocked.Increment(ref completed), () => submissions++);
+        Assert.Equal(2, submissions);
+        Assert.Equal(5, completed);
+    }
+
+    [Fact]
     public void DisposedModelRejectsNewSessions()
     {
         var model = TestModel.Load();

@@ -81,7 +81,8 @@ internal sealed unsafe partial class CudaBackend
         {
             var bytes = transfers.Upload(address, next);
             Interlocked.Add(ref uploads, bytes);
-            Interlocked.Add(ref prefetchBytes, bytes);
+            if (PrefetchEnabled)
+                Interlocked.Add(ref prefetchBytes, bytes);
         }
         else
         {

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 
 namespace Switchyard.Tests;
@@ -125,7 +126,7 @@ public class KQuantTests
             new WeightMatrix(width, rows, Blocks(13, 176, rows * 2), 13, true),
             new WeightMatrix(width, rows, Blocks(14, 210, rows * 2), 14, true)
         };
-        var lanes = Enumerable.Range(0, 7).Select(_ => new CpuMatVec(options, width, team)).ToArray();
+        var lanes = Enumerable.Range(0, 15).Select(_ => new CpuMatVec(options, width, team)).ToArray();
         var expected = new float[lanes.Length][][];
         var actual = new float[lanes.Length][][];
         var row = new float[width];
@@ -157,6 +158,83 @@ public class KQuantTests
     }
 
     [Fact]
+    public void Q4OctetsMatchScalarAcrossTilesAndChangingBatchSizes()
+    {
+        const int width = 2048, rows = 97;
+        var raw = Blocks(12, 144, rows * (width / 256));
+        for (var p = 0; p < raw.Length; p += 144)
+        {
+            if (p % 432 == 0)
+                raw.AsSpan(p + 16, 128).Fill(255);
+            if (p % 576 == 0)
+                BinaryPrimitives.WriteHalfLittleEndian(raw.AsSpan(p + 2), (Half)0);
+            else
+                raw[p + 8] &= 0xc0;
+        }
+        var matrix = new WeightMatrix(width, rows, raw, 12, false);
+        var options = new CpuOptions(threads: Math.Min(2, Environment.ProcessorCount), quantize: true);
+        using var team = new CpuWorkers(options.Threads);
+        using var serial = new CpuWorkers(1);
+        var reference = new CpuMatVec(new CpuOptions(CpuKernel.Scalar, threads: 1, quantize: true), width, serial);
+        var lanes = Enumerable.Range(0, 23).Select(_ => new CpuMatVec(options, width, team)).ToArray();
+        var expected = lanes.Select(_ => new float[rows]).ToArray();
+        var actual = lanes.Select(_ => new float[rows]).ToArray();
+        foreach (var count in new[] { 8, 23, 7, 16 })
+        {
+            for (var t = 0; t < count; t++)
+            {
+                var input = Enumerable.Range(0, width).Select(j => t switch
+                {
+                    0 => 1f,
+                    1 => -1f,
+                    2 => 0f,
+                    _ => MathF.Sin(j + count + 0.37f * t)
+                }).ToArray();
+                reference.Multiply(input, matrix, expected[t]);
+                Array.Fill(actual[t], float.NaN);
+                lanes[t].Prepare(input, new CpuMatVec.Projection(matrix, actual[t]));
+            }
+            CpuMatVec.ProjectBatch(lanes, count);
+            for (var t = 0; t < count; t++)
+                Assert.True(MemoryMarshal.AsBytes(expected[t].AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual[t].AsSpan())));
+        }
+    }
+
+    [Fact]
+    public void Q6BatchMatchesSingleAcrossWeightTileAndTokenTails()
+    {
+        // 156 rows fit in 256 KiB. Exercise the last partial tile as well
+        // as the four-, two- and one-input kernels with distinct activations.
+        const int width = 2048, rows = 161;
+        var matrix = new WeightMatrix(width, rows, Blocks(14, 210, rows * (width / 256)), 14, true);
+        var options = new CpuOptions(threads: 1, quantize: true);
+        using var workers = new CpuWorkers(1);
+        var lanes = Enumerable.Range(0, 7).Select(_ => new CpuMatVec(options, width, workers)).ToArray();
+        var expected = lanes.Select(_ => new float[rows]).ToArray();
+        var actual = lanes.Select(_ => new float[rows]).ToArray();
+        for (var i = 0; i < lanes.Length; i++)
+        {
+            var input = Enumerable.Range(0, width).Select(j => MathF.Sin(j + 0.3f * i)).ToArray();
+            lanes[i].Multiply(input, matrix, expected[i]);
+            lanes[i].Prepare(input, new CpuMatVec.Projection(matrix, actual[i]));
+        }
+        CpuMatVec.ProjectBatch(lanes, lanes.Length);
+        for (var i = 0; i < lanes.Length; i++)
+            Assert.Equal(expected[i], actual[i]);
+    }
+
+    [Fact]
+    public void CachedScalesPreserveEveryBinary16Value()
+    {
+        for (var i = 0; i <= ushort.MaxValue; i++)
+        {
+            var expected = (float)BitConverter.UInt16BitsToHalf((ushort)i);
+            var actual = CpuKernels.HalfValue((ushort)i);
+            Assert.Equal(BitConverter.SingleToInt32Bits(expected), BitConverter.SingleToInt32Bits(actual));
+        }
+    }
+
+    [Fact]
     public void ActivationSumsUseSignedCodesAndDoNotCrossGroups()
     {
         var codes = new sbyte[96];
@@ -178,12 +256,27 @@ public class KQuantTests
     [InlineData(14u)]
     public void NativeKernelsMatchScalarAcrossSuperblocksAndExtremeInputs(uint type)
     {
-        const int width = 768, rows = 41;
+        CheckNative(type, 768, 41);
+    }
+
+    [Fact]
+    public void Q6NativeMatchesScalarAtAndBeyondBiasScratchLimit()
+    {
+        CheckNative(14, 8192, 3);
+        CheckNative(14, 8192 + KQuant.Block, 3);
+    }
+
+    private static void CheckNative(uint type, int width, int rows)
+    {
         var random = new Random(1234);
         var bytes = KQuant.BlockBytes(type);
         var data = Blocks(type, bytes, width / KQuant.Block * rows);
         for (var p = 0; p < data.Length; p += bytes)
         {
+            // Exercise the largest possible four-code sums with both
+            // signs of the activation and distinct scales for each half.
+            if (type == 14 && p == 0)
+                data.AsSpan(0, 192).Fill(0xff);
             var value = (Half)(random.NextSingle() * 0.003f);
             var offset = KQuant.ScaleOffset(type);
             BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + offset), value);
@@ -191,10 +284,25 @@ public class KQuantTests
             {
                 // Include zero minima. The reference uses two separately
                 // scaled half-products in these groups, even for Q4 and Q5.
-                if (p / bytes % 3 == 0)
-                    BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + 2), (Half)0);
-                else
-                    data[p + 8] &= 0xc0;
+                switch (p / bytes % 3)
+                {
+                    case 0:
+                        BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + 2), (Half)0);
+                        break;
+                    case 1:
+                        data[p + 8] &= 0xc0;
+                        break;
+                    case 2:
+                        // Both four-group vectors must take the integer path.
+                        // A subnormal minimum is nonzero even at scale one.
+                        BinaryPrimitives.WriteHalfLittleEndian(data.AsSpan(p + 2), Half.Epsilon);
+                        for (var j = 0; j < 4; j++)
+                        {
+                            data[p + 8 + j] |= 1;
+                            data[p + 12 + j] |= 0x10;
+                        }
+                        break;
+                }
             }
         }
 
@@ -218,6 +326,26 @@ public class KQuantTests
             KQuant.Multiply(type, CpuOptions.Native, data, input, codes[lane], scales[lane], actual[lane], sums[lane]);
             Assert.Equal(expected[lane], actual[lane]);
             Array.Fill(actual[lane], float.NaN);
+        }
+
+        // Interleaved prompt positions share the unpacked weights. Check
+        // each lane against its own reference, including mixed zero minima.
+        var inputs = new CpuKernels.Quartet[width / WeightMatrix.Block];
+        var totals = new Vector128<int>[inputs.Length];
+        for (var j = 0; j < inputs.Length; j++)
+        {
+            var offset = j * WeightMatrix.Block;
+            CpuKernels.Activation Load(int i) => new(Vector128.LoadUnsafe(ref codes[i][offset]),
+                Vector128.LoadUnsafe(ref codes[i][offset + 16]));
+            inputs[j] = new(Load(0), Load(1), Load(2), Load(3),
+                Vector128.Create(scales[0][j], scales[1][j], scales[2][j], scales[3][j]));
+            totals[j] = Vector128.Create(sums[0][j], sums[1][j], sums[2][j], sums[3][j]);
+        }
+        KQuant.MultiplyFour(type, data, inputs, actual[0], actual[1], actual[2], actual[3], totals);
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(expected[i], actual[i]);
+            Array.Fill(actual[i], float.NaN);
         }
 
         if (CpuOptions.Native == CpuKernel.Avx2)

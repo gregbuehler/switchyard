@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Switchyard;
@@ -19,6 +20,10 @@ internal static class Benchmark
             name += "-" + file.Map.Id;
         monitor?.Load(name);
         var config = file.Config;
+        if (options.Mtp && (file.ArchitectureId != "qwen35moe" || config.MtpDepth != 1))
+            throw new NotSupportedException("--mtp requires a qwen35moe GGUF with one prediction layer.");
+        if (config.Hybrid && (options.Lookup || options.DraftModel != null))
+            throw new NotSupportedException("Hybrid models support only native single-token MTP verification.");
         var plan = LayerPlan.Create(config.Depth, options.Skip, options.Loop, options.Iterations);
         var variant = file.Map?.Id ?? (options.Skip != null || options.Loop != null ? "experimental" : "original");
         var backend = options.Cuda != null ? "CPU + experimental CUDA" : options.MetalOutput ? "CPU + experimental Metal output" : "CPU";
@@ -35,25 +40,60 @@ internal static class Benchmark
             Console.WriteLine($"Loop          {loop.First}-{loop.Last} · {loop.Passes} damped passes · first-pass KV");
         Console.WriteLine($"Block steps   {plan.Steps} per token");
         Console.WriteLine($"CPU           {options.Cpu}");
-        var bytes = config.WeightBytes(file, plan, options.Cpu);
-        var cache = KvCache.BytesPerPosition(config.KvWidth, plan.Layers.Length, options.Cpu.KvPrecision, config.KvHeads);
+        var bytes = config.WeightBytes(file, plan, options.Cpu, includePrediction: options.Mtp);
+        var cache = config.KvBytesPerToken(plan, options.Cpu);
+        if (config.Hybrid)
+        {
+            if (options.Cuda != null || options.MetalOutput)
+                throw new NotSupportedException("Hybrid recurrent models currently require CPU inference.");
+            if (options.AutoCache || options.PromptCacheTokens > 0 || options.PromptCacheMiB > 0)
+                throw new NotSupportedException("Prompt caching for hybrid models requires a recurrent state snapshot.");
+            if (options.ExpertSweep != null)
+                throw new NotSupportedException("Expert sweeps require batched scoring, unavailable on hybrid recurrent models.");
+            Console.WriteLine($"Hybrid        {config.RecurrentBytes(plan) / 1048576.0:F2} MiB recurrent state per session · serial prefill · prediction layers {config.MtpDepth}");
+            if (options.Mtp)
+            {
+                var extra = bytes - config.WeightBytes(file, plan, options.Cpu);
+                var kv = KvCache.BytesPerPosition(config.KvWidth, 1, options.Cpu.KvPrecision, config.KvHeads);
+                cache = checked(cache + kv);
+                Console.WriteLine($"MTP overhead  {extra / 1048576.0:F2} MiB weights · {kv} KV bytes per position · {config.RecurrentBytes(plan) / 1048576.0:F2} MiB checkpoint");
+            }
+        }
         Console.WriteLine($"Estimated     {bytes / 1048576.0:F2} MiB weights · {cache} KV bytes per position");
         if (config.ExpertCount > 0)
         {
-            var routed = config.ExpertBytes(file, plan, options.Cpu);
+            var routed = config.ExpertBytes(file, plan, options.Cpu, includePrediction: options.Mtp);
             Console.WriteLine($"Experts       {config.ExpertsUsed} of {config.ExpertCount} per token per layer · {config.Hidden} hidden");
             Console.WriteLine($"Weights       {(bytes - routed) / 1048576.0:F2} MiB shared · {routed / 1048576.0:F2} MiB routed · {routed / 1048576.0 * config.ExpertsUsed / config.ExpertCount:F2} MiB routed per token");
         }
         var (cuda, capture, evaluation) = RoutingTrace.Configure(options, file, config, plan);
         if (cuda != null)
         {
+            DeviceRouter.Validate(cuda, config);
             var budget = cuda.WeightLimit is long cap ? $"{cap / 1048576} MiB weight cap" : "automatic weight budget";
             var policy = CudaPlacementPlanner.Name(cuda.Placement);
             var graphs = cuda.Graphs ? " · CUDA graphs" : "";
             var kvBytes = CudaBackend.KvReservation(cuda, config, plan, options.Cpu);
+            var staging = CudaBackend.PrefillReservation(cuda, config, options.Cpu, kvBytes);
             var kv = kvBytes == 0 ? "host KV" : $"host KV + {kvBytes / 1048576.0:F2} MiB device KV ({cuda.KvTokens} positions)";
             if (kvBytes != 0 && cuda.WeightLimit != null)
                 budget = $"{cuda.WeightLimit / 1048576} MiB weights + KV cap";
+            if (MoeShape.Create(cuda, config, options.Cpu) is { } moe)
+            {
+                MoeShape.ValidateWeights(file, config, plan);
+                kv += $" · MoE {moe.Precision} batch {moe.Batch} · {2.0 * moe.BankBytes / 1048576:F1} MiB double buffer";
+            }
+            if (cuda.TensorPrefill)
+                kv += " · FP16 Tensor Core prefill";
+            if (cuda.KvExperts)
+                kv += " · KV expert cache";
+            if (staging != 0)
+            {
+                budget = cuda.WeightLimit is long limit ? $"{limit / 1048576} MiB combined cap" : "automatic combined budget";
+                kv += $" · {staging / 1048576} MiB prefill slots";
+                if (cuda.AdaptivePrefill)
+                    kv += " · adaptive prefill";
+            }
             Console.WriteLine($"Placement     CUDA device {cuda.Device} · {budget} · {policy}{graphs} · CPU retains all weights · {kv}");
             if (options.Command == "plan" && cuda.WeightLimit != null)
                 CudaPlacementPreview.Create(file, config, plan, options.Cpu, cuda)
@@ -86,6 +126,15 @@ internal static class Benchmark
         {
             model.Cuda.Profiling = options.Profile;
             Console.WriteLine(model.Cuda);
+            if (options.Profile && model.PrefillCosts != null)
+                foreach (var (format, cost) in model.PrefillCosts)
+                    Console.WriteLine(FormattableString.Invariant(
+                        $"Prefill costs {format.Gate}/{format.Up}/{format.Down} · µs/assignment CPU {cost.Cpu:F2} GPU {cost.Gpu:F2} · µs/expert pack {cost.Pack:F1} transfer {cost.Transfer:F1}"));
+        }
+        if (options.Fidelity != null)
+        {
+            model.MeasureFidelity(path, options);
+            return;
         }
         if (options.MeasureCosts != null)
         {
@@ -94,7 +143,7 @@ internal static class Benchmark
         }
         if (model.Metal is { } gpu)
             Console.WriteLine($"Metal         {gpu.Device} · vocabulary projection only · {gpu.WeightBytes / 1048576.0:F2} MiB extra weights");
-        if (options.DraftModel != null)
+        if (options.DraftModel != null || options.Lookup || options.Mtp)
         {
             DraftBenchmark.Run(file, model, prompt, options);
             return;
@@ -199,7 +248,11 @@ internal static class Benchmark
                 Console.WriteLine($"Warm-up       {session.PromptTokens} prompt · {session.CompletionTokens} generated · {session.FinishReason}");
                 Console.WriteLine($"Completion    {sample}");
                 if (tokenIds != null)
+                {
                     reference = tokenIds.ToArray();
+                    var ids = MemoryMarshal.AsBytes(reference.AsSpan());
+                    Console.WriteLine($"Token SHA256  {Convert.ToHexStringLower(SHA256.HashData(ids))}");
+                }
                 continue;
             }
 
@@ -240,8 +293,16 @@ internal static class Benchmark
             Console.WriteLine($"CUDA work     {stats.Launches} launches · {stats.UploadedBytes / 1048576.0:F2} MiB sent · {stats.DownloadedBytes / 1048576.0:F2} MiB received including warm-up");
             if (stats.DeviceAssignments + stats.HostAssignments > 0)
                 Console.WriteLine($"Expert work   {stats.DeviceAssignments} GPU · {stats.HostAssignments} CPU token/expert pairs including warm-up");
+            if (stats.KvExperts)
+                Console.WriteLine($"KV experts    {stats.KvExpertBytes / 1048576.0:F2} MiB borrowed · {stats.PrefillReused} slot hits · {stats.PrefillReusedAssignments} assignments reused");
+            if (stats.PrefillBytes > 0 || stats.KvExperts)
+                Console.WriteLine($"Streaming     {stats.StreamedExperts} expert uploads · {stats.StreamedAssignments} assignments · {stats.StreamedBytes / 1048576.0:F2} MiB including warm-up");
+            if (stats.AdaptivePrefill)
+                Console.WriteLine($"Adaptive      {stats.PrefillSkipped} candidates skipped · {stats.PrefillReused} slot hits · {stats.PrefillReusedAssignments} assignments reused including warm-up");
+            if (stats.ExpertGraphReplays > 0 || stats.AttentionGraphReplays > 0 || stats.DeviceRoutes > 0)
+                Console.WriteLine($"GPU dispatch  {stats.AttentionGraphReplays} attention graph replays · {stats.ExpertGraphReplays} expert graph replays · {stats.DeviceRoutes} device routes including warm-up");
             if (stats.KvBytes > 0)
-                Console.WriteLine($"GPU attention {stats.AttentionTokens} token/layer pairs including warm-up · combined attention and projection times in proj");
+                Console.WriteLine($"GPU attention {stats.AttentionTokens} token/layer pairs including warm-up · {stats.GroupedAttentionTokens} grouped · {stats.TensorPrefillTokens} Tensor Core · {stats.FlashTokens} Flash · combined attention and projection times in proj");
             if (stats.Placement == "prefetch")
                 Console.WriteLine($"Prefetch      {stats.ExpertReplacements} uploads · {stats.PrefetchBytes / 1048576.0:F2} MiB · {stats.PrefetchHits}/{stats.PrefetchEvaluated} next-token hits · {stats.PrefetchSkipped} skipped while busy");
         }

@@ -46,7 +46,7 @@ internal static class Service
         builder.WebHost.ConfigureKestrel(server =>
         {
             server.Listen(IPAddress.Loopback, port);
-            server.Limits.MaxRequestBodySize = 64 * 1024;
+            server.Limits.MaxRequestBodySize = 1024 * 1024;
         });
         return builder;
     }

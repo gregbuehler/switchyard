@@ -62,7 +62,37 @@ internal sealed partial class Gguf : IDisposable
 
     public IEnumerable<uint> TensorTypes => tensors.Values.Select(t => t.Type).Distinct().Order();
     public int TensorCount => tensors.Count;
-    public static bool IsSupportedType(uint type) => type is 0 or 8 or 11 or 12 or 13 or 14;
+    public static bool IsSupportedType(uint type) => type is 0 or 1 or 2 or 3 or 8 or 10 or 11 or 12 or 13 or 14 or 20 or 23 or 30 or 40;
+
+    internal void ValidateTypes()
+    {
+        foreach (var (name, tensor) in tensors)
+        {
+            if (!IsSupportedType(tensor.Type))
+                throw new NotSupportedException($"Unsupported GGUF tensor type {tensor.Type} for {name}.");
+            if (tensor.Type == 40)
+                ValidateNvfp4(name);
+        }
+    }
+
+    // NVFP4's four block scales are self-contained. Some exports also
+    // require per-tensor or per-expert rescaling outside the block format.
+    private void ValidateNvfp4(string name)
+    {
+        var stem = name.EndsWith(".weight", StringComparison.Ordinal) ? name[..^7] : name;
+        foreach (var suffix in Nvfp4Scales)
+        {
+            var companion = stem + suffix;
+            if (tensors.ContainsKey(companion) || metadata.ContainsKey(companion))
+                throw new NotSupportedException($"NVFP4 tensor {name} requires unsupported external scale {companion}.");
+        }
+    }
+
+    private static readonly string[] Nvfp4Scales =
+    [
+        ".scale", ".input_scale", ".weight_scale", ".weight_scale_2", ".weight_global_scale",
+        ".input_global_scale", ".activation_scale", ".global_scale", ".weight.scale", ".weight.input_scale"
+    ];
 
     public WeightMatrix ReadMatrix(string name, int columns, int rows, bool packed, bool interleave = false) =>
         ReadMatrix(Validate(name, [columns, rows]), columns, rows, packed, interleave);
@@ -126,6 +156,8 @@ internal sealed partial class Gguf : IDisposable
     {
         if (!tensors.TryGetValue(name, out var tensor) || !tensor.Shape.AsSpan().SequenceEqual(shape))
             throw new InvalidDataException($"Missing or incorrectly shaped tensor: {name}.");
+        if (tensor.Type == 40)
+            ValidateNvfp4(name);
 
         var bytes = EncodedBytes(tensor.Type, shape[0], Elements(shape));
         var position = checked(tensorData + tensor.Offset);
@@ -163,10 +195,7 @@ internal sealed partial class Gguf : IDisposable
             var data = buffer[..(blocks * bytes)];
             source.ReadExactly(data);
             var values = destination[..(blocks * elements)];
-            if (type == 8)
-                WeightMatrix.Expand(data, values);
-            else
-                KQuant.Expand(type, data, values);
+            WeightMatrix.Expand(type, data, values);
             destination = destination[values.Length..];
         }
     }

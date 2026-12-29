@@ -13,9 +13,18 @@ namespace Switchyard;
 // Unaligned vector loads stay within one row (FP32) or a single 34-byte block (Q8_0).
 internal static class CpuKernels
 {
-    // Q8_0 scale fields are raw binary16. Cache the conversion once across all
+    // GGUF block scales are raw binary16. Cache the conversion once across all
     // models and threads to avoid converting the same values in each dot product.
     private static readonly float[] Scales = CreateScales();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static float HalfValue(ushort bits) => Scales[bits];
+
+    internal static void ExpandHalf(ReadOnlySpan<byte> data, Span<float> output)
+    {
+        for (var i = 0; i < output.Length; i++)
+            output[i] = Scales[BinaryPrimitives.ReadUInt16LittleEndian(data[(2 * i)..])];
+    }
 
     private static float[] CreateScales()
     {

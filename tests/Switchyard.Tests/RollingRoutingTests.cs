@@ -18,6 +18,34 @@ public class RollingRoutingTests
     }
 
     [Fact]
+    public void SmoothedPlacementKeepsFractionalHitsAndReusesTheSameSeed()
+    {
+        var options = Options.Parse(["serve", "model", "--cuda-placement", "smoothed"]).Cuda!;
+        Assert.Equal(CudaPlacement.Smoothed, options.Placement);
+        Assert.Equal("smoothed", CudaPlacementPlanner.Name(options.Placement));
+        var trace = new RoutingTrace(1, "router", [0], 3, 1, [[1, 5, 3]]);
+        Assert.Equal(CudaPlacementPlanner.Order(options with { Placement = CudaPlacement.Balanced, Calibration = trace }, [0], 3),
+            CudaPlacementPlanner.Order(options with { Calibration = trace }, [0], 3));
+        var tracker = new RollingRouting(1, 3, smoothed: true);
+        static bool Resident(int _, int id) => id == 0;
+        // Two equal challengers with four hits each are below threshold.
+        // Both retain 3.5 hits. Four more yield 7.5 hits in fixed point.
+        for (var i = 0; i < 2 * RollingRouting.SmoothedInterval; i++)
+        {
+            tracker.Observe(0, [new ExpertChoice(i % 2 + 1, 1)]);
+            var moves = tracker.Advance(Resident, [1024]);
+            if (i < 2 * RollingRouting.SmoothedInterval - 1)
+                Assert.True(moves.IsEmpty);
+            else
+            {
+                Assert.Equal(1, moves.Length);
+                Assert.Equal((0, 2), (moves[0].Outgoing, moves[0].Incoming));
+                Assert.Equal(7 * 256 + 128, moves[0].Gain);
+            }
+        }
+    }
+
+    [Fact]
     public void RanksByGainWithinEachLayerAndIgnoresCloseCalls()
     {
         var tracker = new RollingRouting(4, 3);

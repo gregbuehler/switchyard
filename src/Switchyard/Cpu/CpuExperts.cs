@@ -6,12 +6,16 @@ internal sealed partial class TransformerModel
     // routed to the same CPU expert. GPU assignments never enter this queue.
     private sealed class ExpertSchedule(TransformerModel model)
     {
-        private const int Positions = 8;
+        // Keep two AVX2 octets on one worker for hot experts so the second
+        // group reuses the first group's weight tile before it leaves cache.
+        private const int MinimumPositions = 8;
+        private readonly int positions = model.Cpu.Kernel == CpuKernel.Avx2 && model.Cpu.Quantize ? 16 : MinimumPositions;
         private readonly bool[] prepared = new bool[model.Cpu.BatchSize];
         private readonly CpuMatVec?[] inputs = new CpuMatVec[model.Cpu.BatchSize];
         private readonly Slot?[] slots = new Slot[checked(model.Cpu.BatchSize * model.expertsUsed)];
-        private readonly Tile[] tiles = new Tile[checked(model.expertCount + model.Cpu.BatchSize * model.expertsUsed / Positions)];
+        private readonly Tile[] tiles = new Tile[checked(model.expertCount + model.Cpu.BatchSize * model.expertsUsed / MinimumPositions)];
         private int count, next, stripes;
+        private bool dynamicRows;
         private CancellationToken cancellation;
         private Action<int>? runTiles, runGate, runDown;
 
@@ -26,11 +30,11 @@ internal sealed partial class TransformerModel
             public Memory<float> Output;
         }
 
-        private sealed class Tile
+        private sealed class Tile(int capacity)
         {
-            public readonly Slot[] Slots = new Slot[Positions];
-            public readonly CpuMatVec[] GateUp = new CpuMatVec[Positions];
-            public readonly CpuMatVec[] Down = new CpuMatVec[Positions];
+            public readonly Slot[] Slots = new Slot[capacity];
+            public readonly CpuMatVec[] GateUp = new CpuMatVec[capacity];
+            public readonly CpuMatVec[] Down = new CpuMatVec[capacity];
             public Expert Expert = null!;
             public int Length;
 
@@ -56,7 +60,8 @@ internal sealed partial class TransformerModel
             }
         }
 
-        public void Run(Layer layer, ReadOnlySpan<Lane> tokens, ExpertGroups groups, CancellationToken token)
+        public void Run(Layer layer, ReadOnlySpan<Lane> tokens, ExpertGroups groups,
+            CancellationToken token, Action? submit = null)
         {
             cancellation = token;
             count = 0;
@@ -66,15 +71,15 @@ internal sealed partial class TransformerModel
             {
                 var group = groups.For(id);
                 var expert = layer.Experts[id];
-                if (expert.Resident)
+                if (groups.OnDevice(expert, id))
                     continue;
                 assignments += group.Length;
                 while (!group.IsEmpty)
                 {
                     token.ThrowIfCancellationRequested();
-                    var tile = tiles[count++] ??= new Tile();
+                    var tile = tiles[count++] ??= new Tile(positions);
                     tile.Expert = expert;
-                    tile.Length = Math.Min(Positions, group.Length);
+                    tile.Length = Math.Min(positions, group.Length);
                     for (var i = 0; i < tile.Length; i++)
                     {
                         var (position, rank) = group[i];
@@ -94,10 +99,14 @@ internal sealed partial class TransformerModel
             }
 
             if (count == 0)
+            {
+                submit?.Invoke();
                 return;
+            }
             var team = model.workers;
             if (team.Count == 1 || 3L * assignments * model.width * model.hiddenWidth < 32768)
             {
+                submit?.Invoke();
                 for (var i = 0; i < count; i++)
                     ComputeTile(tiles[i]);
             }
@@ -110,6 +119,7 @@ internal sealed partial class TransformerModel
                 if (count != assignments)
                     Array.Sort(tiles, 0, count, ByLength);
                 next = team.Count - 1;
+                submit?.Invoke();
                 team.Run(runTiles ??= ComputeTiles);
             }
             else
@@ -119,12 +129,26 @@ internal sealed partial class TransformerModel
                 // all gate/up and all down products for the entire layer.
                 for (var i = 0; i < count; i++)
                     CpuMatVec.BindExpertBatch(tiles[i].GateUp, tiles[i].Length);
-                // On asymmetric ARM CPUs small row jobs let faster cores
-                // pick up extra work. Equal stripes avoid atomics elsewhere.
-                stripes = model.Cpu.Kernel == CpuKernel.Neon
-                    ? (team.Count * 8 + count - 1) / count : team.Count;
+                // Smaller jobs let workers take over from a delayed core.
+                // Bound AVX2 decode jobs by the cost of each projection so
+                // that tiny experts don't pay for a queue of single rows.
+                stripes = team.Count;
+                dynamicRows = model.Cpu.Kernel == CpuKernel.Neon;
+                if (dynamicRows)
+                    stripes = (team.Count * 8 + count - 1) / count;
+                else if (tokens.Length == 1 && model.Cpu.Kernel == CpuKernel.Avx2 && model.Cpu.Quantize)
+                {
+                    var limit = (long)model.width * model.hiddenWidth / (12 * 1024);
+                    var target = (team.Count * 32 + count - 1) / count;
+                    stripes = Math.Max(team.Count, (int)Math.Min(limit, target));
+                    dynamicRows = stripes > team.Count;
+                }
                 next = team.Count - 1;
-                team.Run(runGate ??= GateRows);
+                // Dynamic row jobs can absorb a delayed caller. With fixed
+                // partitions, submit first so all cores start together.
+                if (!dynamicRows)
+                    submit?.Invoke();
+                team.Run(runGate ??= GateRows, dynamicRows ? submit : null);
                 for (var i = 0; i < count; i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -164,7 +188,6 @@ internal sealed partial class TransformerModel
             var alignment = gate ? Math.Max(expert.Gate.RowGroup, expert.Up.RowGroup) : expert.Down.RowGroup;
             var rows = (gate ? model.hiddenWidth : model.width) / alignment;
             var parts = Math.Min(stripes, rows);
-            var dynamicRows = model.Cpu.Kernel == CpuKernel.Neon;
             for (var job = worker; job < count * parts;
                  job = dynamicRows ? Interlocked.Increment(ref next) : job + model.workers.Count)
             {

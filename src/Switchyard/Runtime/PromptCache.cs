@@ -5,7 +5,9 @@ internal sealed record PromptCacheStats(int Capacity, int MaxEntries, int Entrie
 
 internal sealed partial class TransformerModel
 {
-    public long KvBytesPerToken => KvCache.BytesPerPosition(kvWidth, layers.Length, Cpu.KvPrecision, kvHeads);
+    public long KvBytesPerToken => KvCache.BytesPerPosition(kvWidth,
+        layers.Count(layer => layer.Recurrent == null), Cpu.KvPrecision, kvHeads);
+    public bool SupportsPromptCache => !hybrid;
 
     public static int PromptCacheCapacity(int tokens, int context, int maxEntries = 16)
     {
@@ -44,6 +46,8 @@ internal sealed partial class TransformerModel
         public PromptCache(TransformerModel owner, int capacity, int maxEntries = 16, bool continuations = false)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+            if (!owner.SupportsPromptCache)
+                throw new NotSupportedException("Prompt caching for hybrid models requires a recurrent state snapshot.");
             this.owner = owner;
             pageSize = (int)Math.Clamp((128L << 20) / Math.Max(1, owner.KvBytesPerToken), 1, 512);
             Capacity = PromptCacheCapacity(capacity, owner.ContextLength, maxEntries);

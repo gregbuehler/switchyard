@@ -6,6 +6,7 @@ internal sealed class Options
 {
     public const string Help = """
         Switchyard · local GGUF inference
+          switchyard --version
           switchyard list
           switchyard inspect <model>
           switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--format integer|time | --json-schema FILE] [--max-tokens N] [--stats] [--remote name-or-URL]
@@ -17,9 +18,10 @@ internal sealed class Options
           switchyard bench <model> --cuda-mib N --measure-costs costs.json
           switchyard bench <model> --expert-map map.json --expert-sweep texts.json [--report scores.json]
           switchyard bench <model> --expert-map ref.json --expert-sweep heldout.json --compare-maps a.json,b.json
+          switchyard bench [model] --fidelity capture.bin [--report results.json]
           switchyard bench [model] --tasks cases.json [--effort LEVEL] [--constrain] [--report results.json]
           switchyard compare <baseline.json> <candidate.json>
-          switchyard bench <target> [prompt] --draft-model <draft> [--draft-tokens N]
+          switchyard bench <target> [prompt] (--draft-model <draft> | --lookup | --adaptive-lookup | --mtp) [--draft-tokens N]
           switchyard serve <model> [--model-id ID] [--port PORT] [--monitor] [--queue-size N]
           switchyard remote add <name> <URL> | list | remove <name>
           switchyard status [--remote name-or-URL] [--json]
@@ -40,22 +42,34 @@ internal sealed class Options
           --rng dotnet|mt19937              sampling random stream (default dotnet)
         The service listens on 127.0.0.1:8080 by default. --queue-size accepts 0 (default) to 128 waiting requests.
         Local execution options for run, serve, plan and bench
+          --lookup                         propose from repeated suffixes on greedy raw run or bench
+          --adaptive-lookup                pause costly matches and retry periodically
+          --draft-tokens N                 maximum lookup proposal length (1 to 7, default 3)
           --tuned                          reuse measured settings for this model and hardware
                                            add --activations q8 to opt into matching approximate trials
           --threads N                      maximum workers (default up to 4)
-          --batch-size N                   prompt tokens per batch (1 to 128, default 32)
+          --batch-size N                   prompt tokens per batch (1 to 512, default 32)
           --prompt-cache N|auto            total retained prefix tokens (0 disables)
           --cache-continuations            keep completed direct chat prefixes in that budget
           --prompt-cache-mib N             alternatively limit retained KV by MiB
           --prompt-cache-entries N         maximum cached prompts (default 16)
           --cuda                           offload projections to NVIDIA (experimental)
           --cuda-device N                  select device ordinal (default 0, implies --cuda)
-          --cuda-mib N                     cap device weights plus KV in MiB (implies --cuda)
-          --cuda-kv N                      keep N positions on CUDA for compatible FP32 attention
-          --cuda-graphs                    replay eligible decode projections (implies --cuda)
+          --cuda-mib N                     cap device weights, KV and prefill staging in MiB (implies --cuda)
+          --cuda-kv N                      keep N FP32 or FP16 KV positions on CUDA for compatible models
+          --cuda-kv-experts                cache hot prefill experts in unused --cuda-kv space (experimental)
+          --cuda-prefill-mib N             reserve temporary GPU expert slots for prompt batches
+          --cuda-prefill-adaptive          choose uploads by measured cost and reuse paired slots (requires --cuda-prefill-mib)
+          --cuda-routing                   experimental on-device routing for fully resident layers
+          --cuda-moe-prefill N             experimental streamed Q4_K experts, 128–8192 tokens, multiple of 32
+          --cuda-moe-precision q8|f16      streamed projection arithmetic (default q8)
+          --cuda-moe-min N                 override measured crossover for streamed prefill
+          --cuda-tensor-prefill            experimental FP16 Tensor Core attention with --cuda-kv and --kv-cache f16
+          --cuda-flash                     experimental Flash-Decoding with --cuda-kv (changes FP32 reduction order)
+          --cuda-graphs                    replay decode projections, device attention and experts (implies --cuda)
           --cuda-placement MODE            enable CUDA with round-robin (default), contiguous,
-                                           frequency, balanced, adaptive, rolling, prefetch or cost placement
-          --cuda-routes FILE               required for frequency, balanced and cost, optional for adaptive, rolling or prefetch
+                                           frequency, balanced, adaptive, rolling, smoothed, prefetch or cost placement
+          --cuda-routes FILE               required for frequency, balanced and cost, optional for adaptive, rolling, smoothed or prefetch
           --cuda-costs FILE                use measured expert costs with --cuda-placement cost
           --measure-costs FILE             time routed expert groups on CPU and CUDA (bench)
           --expert-map FILE                load a pinned second GGUF for the listed MoE layers
@@ -105,6 +119,12 @@ internal sealed class Options
 
     public int CacheTokens(long bytesPerToken, int context, bool interactiveChat = false)
     {
+        if (bytesPerToken == 0)
+        {
+            if (AutoCache || PromptCacheTokens > 0 || PromptCacheMiB > 0)
+                throw new ArgumentException("This model has no cacheable attention history.");
+            return 0;
+        }
         if (AutoCache)
         {
             // Bound a single conversation by a fraction of the runtime's
@@ -128,10 +148,14 @@ internal sealed class Options
     public SamplingOptions Sampling { get; private set; } = new();
     public string? Report { get; private set; }
     public int Runs { get; private set; } = 5;
+    public bool Mtp { get; private set; }
+    public bool Lookup { get; private set; }
+    public bool AdaptiveLookup { get; private set; }
     public string? DraftModel { get; private set; }
     public int DraftTokens { get; private set; } = 2;
     public bool Constrain { get; private set; }
     public string? AnswerFormat { get; private set; }
+    public string? Fidelity { get; private set; }
     public string? Tasks { get; private set; }
     public bool MetalOutput { get; private set; }
     public bool Monitor { get; private set; }
@@ -179,6 +203,7 @@ internal sealed class Options
         var kernel = CpuKernel.Auto;
         var packed = true;
         var quantize = false;
+        bool? moeHalf = null;
         var kvPrecision = KvPrecision.Float32;
         var tiledAttention = false;
         var batchSize = CpuOptions.DefaultBatchSize;
@@ -218,6 +243,47 @@ internal sealed class Options
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { KvTokens = Integer() };
                     if (options.Cuda.KvTokens <= 0)
                         throw new ArgumentException("Use a positive CUDA KV position count.");
+                    break;
+                case "--cuda-kv-experts" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { KvExperts = true };
+                    break;
+                case "--cuda-prefill-mib" when cpuCommand:
+                    var mib = Integer();
+                    if (mib <= 0)
+                        throw new ArgumentException("Expected a positive --cuda-prefill-mib budget.");
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { PrefillBytes = (long)mib << 20 };
+                    break;
+                case "--cuda-prefill-adaptive" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { AdaptivePrefill = true };
+                    break;
+                case "--cuda-routing" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { DeviceRouting = true };
+                    break;
+                case "--cuda-moe-prefill" when cpuCommand:
+                    var batch = Integer();
+                    if (batch is < 128 or > 8192 || batch % 32 != 0)
+                        throw new ArgumentException("Use --cuda-moe-prefill with a multiple of 32 from 128 to 8192.");
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { MoeBatch = batch, TensorPrefill = true };
+                    break;
+                case "--cuda-moe-precision" when cpuCommand:
+                    moeHalf = Value() switch
+                    {
+                        "q8" => false,
+                        "f16" => true,
+                        _ => throw new ArgumentException("Use --cuda-moe-precision q8 or f16.")
+                    };
+                    break;
+                case "--cuda-moe-min" when cpuCommand:
+                    var minimum = Integer();
+                    if (minimum < 32)
+                        throw new ArgumentException("Use --cuda-moe-min with at least 32 tokens.");
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { MoeMinimum = minimum };
+                    break;
+                case "--cuda-tensor-prefill" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { TensorPrefill = true };
+                    break;
+                case "--cuda-flash" when cpuCommand:
+                    options.Cuda = (options.Cuda ?? new CudaOptions()) with { FlashDecode = true };
                     break;
                 case "--cuda-graphs" when cpuCommand || tuning:
                     options.Cuda = (options.Cuda ?? new CudaOptions()) with { Graphs = true };
@@ -280,8 +346,13 @@ internal sealed class Options
                 case "--chat" when options.Command == "run": options.Chat = true; break;
                 case "--effort" when generation: options.Reasoning = options.Reasoning with { Effort = Value() }; break;
                 case "--report" when options.Command == "bench": options.Report = Value(); break;
+                case "--mtp" when options.Command == "bench": options.Mtp = true; break;
+                case "--lookup" when options.Command is "run" or "bench": options.Lookup = true; break;
+                case "--adaptive-lookup" when options.Command is "run" or "bench":
+                    options.Lookup = options.AdaptiveLookup = true;
+                    break;
                 case "--draft-model" when options.Command == "bench": options.DraftModel = Value(); break;
-                case "--draft-tokens" when options.Command == "bench": options.DraftTokens = LimitOf(Value()); break;
+                case "--draft-tokens" when options.Command is "run" or "bench": options.DraftTokens = LimitOf(Value()); break;
                 case "--runs" when options.Command is "bench" or "tune":
                     options.Runs = Integer();
                     if (options.Runs is < 1 or > 1000)
@@ -344,6 +415,7 @@ internal sealed class Options
                     options.Chat = true;
                     break;
                 case "--constrain" when options.Command == "bench": options.Constrain = true; break;
+                case "--fidelity" when options.Command == "bench": options.Fidelity = Value(); break;
                 case "--tasks" when options.Command == "bench": options.Tasks = Value(); break;
                 case "--profile" when options.Command == "bench": options.Profile = true; break;
                 case "--metal-output" when options.Command == "bench": options.MetalOutput = true; break;
@@ -375,10 +447,29 @@ internal sealed class Options
 
         if (options.JsonSchema != null && (options.Remote != null || options.Thinking == true || options.AnswerFormat != null))
             throw new ArgumentException("Use --json-schema for direct local chat without --format.");
+        if (moeHalf.HasValue)
+        {
+            if (options.Cuda is not { MoeBatch: > 0 })
+                throw new ArgumentException("--cuda-moe-precision requires --cuda-moe-prefill.");
+            options.Cuda = options.Cuda with { MoeHalf = moeHalf.Value };
+        }
+        if (options.Cuda is { } mode && (mode.MoeMinimum > mode.MoeBatch ||
+            mode.MoeBatch > 0 && (!quantize || mode.KvTokens < mode.MoeBatch || mode.KvExperts || mode.PrefillBytes != 0 || mode.DeviceRouting)))
+            throw new ArgumentException("Use --cuda-moe-prefill with Q8 activations, enough CUDA KV slots, no other expert staging or device routing and a minimum within the batch.");
+        if (options.Cuda is { TensorPrefill: true } tensor && (tensor.KvTokens <= 128 || kvPrecision != KvPrecision.Float16 || batchSize < 16))
+            throw new ArgumentException("--cuda-tensor-prefill requires --kv-cache f16, --cuda-kv > 128 and --batch-size >= 16.");
+        if (options.Cuda is { FlashDecode: true, KvTokens: <= CudaBackend.SplitThreshold })
+            throw new ArgumentException($"--cuda-flash requires --cuda-kv greater than {CudaBackend.SplitThreshold}.");
         if (tiledAttention && options.Cuda?.KvTokens > 0)
             throw new ArgumentException("--tiled-attention requires host attention. Remove --cuda-kv.");
+        if (options.Cuda is { KvExperts: true } elastic && (elastic.KvTokens <= 0 || elastic.PrefillBytes != 0 || batchSize < PrefillPlan.MinimumUses))
+            throw new ArgumentException("--cuda-kv-experts requires --cuda-kv, --batch-size >= 16 and no separate --cuda-prefill-mib.");
+        if (options.Cuda is { AdaptivePrefill: true, PrefillBytes: 0 })
+            throw new ArgumentException("--cuda-prefill-adaptive requires --cuda-prefill-mib.");
+        if (options.Cuda is { PrefillBytes: > 0 } stage && (batchSize < 16 || stage.PrefillBytes >= stage.WeightLimit))
+            throw new ArgumentException("Expert streaming requires --batch-size of at least 16 and space for permanent weights.");
         if (options.Tuned && (options.Remote != null || options.ExpertMap != null || options.MetalOutput ||
-            options.DraftModel != null || options.Skip != null || options.Loop != null || options.Cuda?.KvTokens > 0 ||
+            options.DraftModel != null || options.Lookup || options.Cuda is { PrefillBytes: > 0 } or { DeviceRouting: true } || options.Skip != null || options.Loop != null || options.Cuda?.KvTokens > 0 ||
             seen.Overlaps(["--threads", "--batch-size", "--kernel", "--weights", "--kv-cache", "--tiled-attention"])))
             throw new ArgumentException("Use --tuned with the original local model and no manual CPU or KV settings except --activations.");
         if ((tuning || options.Tuned) && options.Cuda is { } gpu &&
@@ -413,7 +504,7 @@ internal sealed class Options
         if (options.Cuda?.Placement is (CudaPlacement.Frequency or CudaPlacement.Balanced) && options.CudaRoutes == null)
             throw new ArgumentException("Frequency and balanced placement require --cuda-routes FILE.");
         if (options.CudaRoutes != null && options.Cuda?.Placement is (CudaPlacement.RoundRobin or CudaPlacement.Contiguous))
-            throw new ArgumentException("Use --cuda-routes with frequency, balanced, adaptive, rolling, prefetch or cost placement.");
+            throw new ArgumentException("Use --cuda-routes with frequency, balanced, adaptive, rolling, smoothed, prefetch or cost placement.");
         if (options.EvalRoutes != null && options.Cuda?.WeightLimit == null)
             throw new ArgumentException("Use --eval-routes with an explicit --cuda-mib budget.");
         if (options.SaveRoutes != null && options.DraftModel != null)
@@ -443,13 +534,47 @@ internal sealed class Options
         if (options.Constrain && (options.Tasks == null || options.Thinking != false))
             throw new ArgumentException("Use --constrain with --tasks and --effort none.");
         options.Sampling.Validate();
-        if (options.DraftModel == null && seen.Contains("--draft-tokens"))
-            throw new ArgumentException("--draft-tokens requires --draft-model.");
+        var greedyDraft = options.Sampling.Temperature is null or 0 &&
+            options.Sampling == new SamplingOptions(Temperature: options.Sampling.Temperature);
+        if (options.Fidelity != null && (positional.Count > 1 ||
+            seen.Except(["--fidelity", "--report", "--threads", "--kernel", "--weights", "--activations", "--kv-cache",
+                "--batch-size", "--tiled-attention", "--cuda", "--cuda-mib", "--cuda-device", "--cuda-graphs",
+                "--cuda-kv", "--cuda-kv-experts", "--cuda-flash", "--cuda-tensor-prefill", "--cuda-moe-prefill", "--cuda-moe-precision", "--cuda-moe-min", "--cuda-placement", "--cuda-routes",
+                "--cuda-prefill-mib", "--cuda-prefill-adaptive", "--metal-output"]).Any()))
+            throw new ArgumentException("Use --fidelity with a reference file and local execution settings only.");
+        if (options.Mtp)
+        {
+            if (!greedyDraft || seen.Contains("--draft-tokens") && options.DraftTokens != 1 ||
+                seen.Except(["--mtp", "--temperature", "--draft-tokens", "--threads", "--kernel", "--weights", "--activations",
+                    "--kv-cache", "--max-tokens", "--runs", "--batch-size"]).Any())
+                throw new ArgumentException("Use --mtp on a raw greedy CPU benchmark with one draft token.");
+            options.DraftTokens = 1;
+        }
+        else if (options.Lookup)
+        {
+            if (!seen.Contains("--draft-tokens"))
+                options.DraftTokens = 3;
+            if (options.AdaptiveLookup && seen.Contains("--lookup") || options.Chat || options.Thinking != null ||
+                options.Remote != null || options.DraftModel != null || options.DraftTokens > 7 || batchSize < 2 || options.Tasks != null || options.Profile ||
+                options.Monitor || options.MetalOutput || options.Skip != null || options.Loop != null || cacheOption ||
+                options.SaveRoutes != null || options.ExpertMap != null || !greedyDraft ||
+                options.Cuda is
+            {
+                Placement: not (CudaPlacement.RoundRobin or CudaPlacement.Contiguous or
+                    CudaPlacement.Frequency or CudaPlacement.Balanced)
+            } or { FlashDecode: true } or
+            { PrefillBytes: > 0 } or { DeviceRouting: true })
+                throw new ArgumentException("Choose --lookup or --adaptive-lookup with raw greedy run or bench, fixed placement and 1 to 7 draft tokens.");
+            if (options.Cuda != null)
+                options.Cuda = options.Cuda with { Verification = true };
+        }
+        else if (options.DraftModel == null && seen.Contains("--draft-tokens"))
+            throw new ArgumentException("--draft-tokens requires --draft-model, --lookup or --adaptive-lookup.");
         if (options.DraftModel != null && (cacheOption || options.Cuda != null || options.Tasks != null || options.Profile || options.MetalOutput ||
-            options.Skip != null || options.Loop != null || options.Sampling != new SamplingOptions()))
+            options.Skip != null || options.Loop != null || !greedyDraft))
             throw new ArgumentException("Use --draft-model with a raw greedy CPU benchmark and unmodified layers.");
-        if (options.Command == "bench" && options.Tasks == null && options.ExpertSweep == null && (options.Report != null || options.Thinking != null))
-            throw new ArgumentException("Use --report with --tasks or --expert-sweep, and --effort with --tasks.");
+        if (options.Command == "bench" && options.Tasks == null && options.ExpertSweep == null && options.Fidelity == null && (options.Report != null || options.Thinking != null))
+            throw new ArgumentException("Use --report with --tasks, --fidelity or --expert-sweep, and --effort with --tasks.");
         if (options.Tasks != null && (positional.Count > 1 || seen.Contains("--runs")))
             throw new ArgumentException("Use --tasks without a positional prompt or --runs.");
         if (options.Tasks != null && options.Profile && options.Cuda == null)

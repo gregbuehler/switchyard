@@ -19,7 +19,9 @@ internal sealed class CpuWorkers(int count) : IDisposable
 
     public void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref stopped), this);
 
-    public void Run(Action<int> action)
+    // Optional caller-only work can run while the other partitions start.
+    // Join the team even if that work fails before partition zero begins.
+    public void Run(Action<int> action, Action? beforeCaller = null)
     {
         lock (dispatch)
         {
@@ -38,6 +40,7 @@ internal sealed class CpuWorkers(int count) : IDisposable
             Wake();
             try
             {
+                beforeCaller?.Invoke();
                 action(0);
             }
             finally

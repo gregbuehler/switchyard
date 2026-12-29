@@ -18,8 +18,9 @@ internal sealed class QwenTurn : IChatTurn
 
     public QwenTurn() { }
 
-    public QwenTurn(QwenTokenizer tokenizer, int? limit, bool supportsThinking = true, ToolCallParser? parser = null)
+    public QwenTurn(QwenTokenizer tokenizer, int? limit, bool supportsThinking = true, ToolCallParser? parser = null, bool startsInside = false)
     {
+        inside = startsInside;
         this.parser = parser;
         closed = !supportsThinking;
         this.limit = limit;

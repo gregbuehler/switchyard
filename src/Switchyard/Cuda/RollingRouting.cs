@@ -10,11 +10,16 @@ internal interface IPlacementTracker
 
 // Per-session decode observations. Each refresh sees full layers and the same
 // number of tokens per layer. Slots are exchanged only within their own layer.
-internal sealed class RollingRouting(int layers, int experts, double[]? benefitPerByte = null) : IPlacementTracker
+internal sealed class RollingRouting(int layers, int experts, double[]? benefitPerByte = null,
+    bool smoothed = false) : IPlacementTracker
 {
     public const int Interval = 16;
     public const int MaxSwaps = 8;
+    internal const int SmoothedInterval = 8;
     private const int MinGain = 5;
+    // Eight fractional bits retain sparse observations through multiple
+    // refreshes. Keep ordinary rolling and cost scores in whole hits.
+    private readonly int unit = smoothed ? 256 : 1;
     public const long ByteBudget = 24L << 20;
 
     internal readonly record struct Swap(int Layer, int Outgoing, int Incoming, int Gain);
@@ -29,14 +34,14 @@ internal sealed class RollingRouting(int layers, int experts, double[]? benefitP
     {
         var offset = layer * experts;
         foreach (var choice in choices)
-            scores[offset + choice.Id]++;
+            scores[offset + choice.Id] += unit;
     }
 
     // Sort from coldest to hottest within each layer. An idle expert
     // cannot displace a resident. Require a margin to avoid churn on ties.
     public ReadOnlySpan<Swap> Advance(Func<int, int, bool> resident, ReadOnlySpan<long> sizes)
     {
-        if (++steps == Interval)
+        if (++steps == (smoothed ? SmoothedInterval : Interval))
         {
             candidates.Clear();
             steps = next = 0;
@@ -46,7 +51,8 @@ internal sealed class RollingRouting(int layers, int experts, double[]? benefitP
                 for (var i = 0; i < experts; i++)
                 {
                     order[i] = (row[i], i);
-                    row[i] >>= 1;
+                    // Floor at each refresh so stale scores reach zero.
+                    row[i] = smoothed ? row[i] * 7 >> 3 : row[i] >> 1;
                 }
                 Array.Sort(order);
                 int low = 0, high = experts - 1;
@@ -55,7 +61,7 @@ internal sealed class RollingRouting(int layers, int experts, double[]? benefitP
                     while (low < high && !resident(layer, order[low].Id)) low++;
                     while (low < high && resident(layer, order[high].Id)) high--;
                     var gain = order[high].Score - order[low].Score;
-                    if (gain < MinGain)
+                    if (gain < MinGain * unit)
                         break;
                     candidates.Add(new Swap(layer, order[low++].Id, order[high--].Id, gain));
                 }
@@ -102,7 +108,7 @@ internal sealed partial class TransformerModel
         if (moves.IsEmpty)
             return;
         using var scope = gpu.Enter();
-        if (routing is PredictiveRouting && !gpu.BeginPrefetch(moves.Length))
+        if (!gpu.BeginExpertTransfers(moves.Length, rollingCosts!))
             return;
         foreach (var move in moves)
         {

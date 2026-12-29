@@ -161,10 +161,10 @@ public sealed class CoderToolTests : IDisposable
         Assert.Empty(parser.Calls);
     }
 
-    private TransformerModel Fixture()
+    private TransformerModel Fixture(string template = Template)
     {
         MoeFixture.Write(path, generated: ["Checking. <tool_", One[6..], "\n<tool_call><function=ping>", "</function></tool_call>"],
-            chatTemplate: Template);
+            chatTemplate: template);
         using var file = new Gguf(path);
         return new TransformerModel(file);
     }
@@ -194,10 +194,12 @@ public sealed class CoderToolTests : IDisposable
         Assert.Equal("length", truncated.FinishReason);
     }
 
-    [Fact]
-    public async Task HttpAndSseAgreeAndRejectParallelCallsWhenDisabled()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpAndSseAgreeAndRejectParallelCallsWhenDisabled(bool unsloth)
     {
-        using var model = Fixture();
+        using var model = Fixture(unsloth ? UnslothCoderToolTests.Template : Template);
         await using var app = Service.Create(model, "coder", 0, monitor: false);
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };

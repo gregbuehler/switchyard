@@ -53,6 +53,7 @@ public sealed class TuningTests : IDisposable
         Assert.Equal(2, profile.OutputTokens);
         Assert.Contains(profile.Trials, t => t.BatchSize == 8 && !t.Quantize);
         Assert.Contains(profile.Trials, t => t.BatchSize == 64 && !t.Quantize);
+        Assert.DoesNotContain(profile.Trials, t => t.BatchSize == 128);
         Assert.All(profile.Trials, t => Assert.True(t.FirstMs > 0 && t.TotalMs >= t.FirstMs));
         if (new CpuOptions().InterleaveRows == new CpuOptions(quantize: true).InterleaveRows)
             Assert.Contains(profile.Trials, t => t.Quantize);
@@ -68,6 +69,25 @@ public sealed class TuningTests : IDisposable
         var session = model.CreateSession(prompt, 2);
         session.Prefill(default);
         Assert.InRange(session.Decode(default).Id, 0, model.Tokenizer.Count - 1);
+    }
+
+    [Fact]
+    public void LongCpuPromptsMeasureLargeBatchesAndOnlySelectMatchingOutput()
+    {
+        MoeFixture.Write(Model);
+        var prompt = string.Concat(Enumerable.Repeat("ABC", 45));
+        var options = Options.Parse(["tune", Model, prompt, "--runs", "1", "--max-tokens", "3"]);
+        var profile = TransformerModel.Tune(Model, options, temp.FullName);
+        var saved = TuningProfile.Load(temp.FullName, profile.Key);
+        var large = Assert.Single(saved.Trials, t => t.BatchSize == 128 && !t.Quantize);
+        Assert.True(large.Matched);
+        var baseline = saved.Trials[0] with { TotalMs = 12, FirstMs = 10 };
+        large = large with { TotalMs = 6, FirstMs = 4 };
+        var faster = saved with { Trials = [baseline, large] };
+        Assert.Equal(128, faster.Select(false).BatchSize);
+        var mismatch = faster with { Trials = [baseline, large with { Matched = false }] };
+        Assert.Equal(32, mismatch.Select(false).BatchSize);
+        Assert.Throws<InvalidDataException>(() => (faster with { PromptTokens = 64 }).Save(temp.FullName));
     }
 
     [Fact]

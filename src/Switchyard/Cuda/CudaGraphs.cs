@@ -4,13 +4,13 @@ namespace Switchyard;
 
 internal sealed unsafe partial class CudaBackend
 {
-    private bool graphsEnabled;
+    internal bool GraphsEnabled { get; private set; }
     private long graphReplays;
     private readonly record struct GraphKey(WeightMatrix First, WeightMatrix? Second, WeightMatrix? Third, bool Quantized);
-    private readonly record struct Captured(nint Exec, long Kernels, long Upload, long Download);
+    private readonly record struct Captured(nint Exec, long Kernels, long Upload, long Download, int Result);
     private readonly Dictionary<GraphKey, Captured> graphs = [];
 
-    // Capture only fixed single-token projections. They always use the same
+    // Capture fixed single-token projections. They always use the same
     // device weights, scratch offsets, shape and pinned transfer addresses.
     // The caller holds Enter() until all queued work is complete.
     public void Project(ReadOnlySpan<CpuMatVec.Projection> group, bool quantized, int width, int n)
@@ -18,7 +18,7 @@ internal sealed unsafe partial class CudaBackend
         foreach (var (matrix, _) in group)
             if (matrix.Device != this || matrix.Columns != width)
                 throw new InvalidOperationException("Invalid CUDA projection group.");
-        if (!graphsEnabled || n != 1)
+        if (!GraphsEnabled || n != 1)
         {
             QueueProjection(group, quantized, width, n);
             return;
@@ -26,40 +26,163 @@ internal sealed unsafe partial class CudaBackend
 
         var key = new GraphKey(group[0].Matrix, group.Length >= 2 ? group[1].Matrix : null,
             group.Length == 3 ? group[2].Matrix : null, quantized);
-        if (!graphs.TryGetValue(key, out var capture))
+        if (Replay(graphs, key, out _))
+            return;
+        var before = BeginCapture();
+        try
         {
-            var before = (launches, uploads, downloads);
-            Check(cuStreamBeginCapture_v2(stream, 1)); // thread-local capture
-            try
-            {
-                QueueProjection(group, quantized, width, n);
-            }
-            catch
-            {
-                if (cuStreamEndCapture(stream, out var partial) == 0 && partial != 0)
-                    cuGraphDestroy(partial);
-                throw;
-            }
-            Check(cuStreamEndCapture(stream, out var graph));
-            try
-            {
-                Check(cuGraphInstantiateWithFlags(out var exec, graph, 0));
-                capture = new Captured(exec, launches - before.launches, uploads - before.uploads, downloads - before.downloads);
-                graphs.Add(key, capture);
-            }
-            finally
-            {
-                cuGraphDestroy(graph);
-            }
+            QueueProjection(group, quantized, width, n);
         }
-        else
+        catch
         {
-            graphReplays++;
-            Interlocked.Add(ref launches, capture.Kernels);
-            Interlocked.Add(ref uploads, capture.Upload);
-            Interlocked.Add(ref downloads, capture.Download);
+            AbortCapture();
+            throw;
         }
+        EndCapture(graphs, key, before);
+    }
+
+    private (long Launches, long Uploads, long Downloads) BeginCapture()
+    {
+        Check(cuStreamBeginCapture_v2(stream, 1)); // thread-local capture
+        return (launches, uploads, downloads);
+    }
+
+    private void AbortCapture()
+    {
+        if (cuStreamEndCapture(stream, out var partial) == 0 && partial != 0)
+            cuGraphDestroy(partial);
+    }
+
+    private void EndCapture<T>(Dictionary<T, Captured> cache, T key,
+        (long Launches, long Uploads, long Downloads) before, int result = 0) where T : struct
+    {
+        Check(cuStreamEndCapture(stream, out var graph));
+        try
+        {
+            Check(cuGraphInstantiateWithFlags(out var exec, graph, 0));
+            cache.Add(key, new Captured(exec, launches - before.Launches,
+                uploads - before.Uploads, downloads - before.Downloads, result));
+            Check(cuGraphLaunch(exec, stream));
+        }
+        finally
+        {
+            cuGraphDestroy(graph);
+        }
+    }
+
+    private bool Replay<T>(Dictionary<T, Captured> cache, T key, out int result) where T : struct
+    {
+        result = 0;
+        if (!cache.TryGetValue(key, out var capture))
+            return false;
         Check(cuGraphLaunch(capture.Exec, stream));
+        Interlocked.Increment(ref graphReplays);
+        Interlocked.Add(ref launches, capture.Kernels);
+        Interlocked.Add(ref uploads, capture.Upload);
+        Interlocked.Add(ref downloads, capture.Download);
+        result = capture.Result;
+        return true;
+    }
+
+    internal const int PositionHeader = 8; // keep the input aligned to 32 bytes
+    private long attentionGraphReplays;
+    private readonly record struct AttentionKey(int Layer, bool Quantized, AttentionGrid Grid);
+    private readonly Dictionary<AttentionKey, Captured> attentionGraphs = [];
+
+    // The weights, KV arena and workspace of a layer have stable addresses.
+    // RestoreKv and the host mirror commit stay outside the graph. Replay
+    // uploads fresh inputs, rotation and position from the pinned buffer.
+    internal void ProjectAttention(in AttentionBatch batch, WeightMatrix query, WeightMatrix key,
+        WeightMatrix value, WeightMatrix output, bool quantized)
+    {
+        var position = batch.Position;
+        var grid = PlanAttention(position, batch.Count, batch.Heads, batch.HeadWidth, batch.Attention);
+        if (!batch.Replayable)
+        {
+            QueueAttention(batch, query, key, value, output, quantized, position, grid);
+            return;
+        }
+
+        var slot = Host(batch.Header - PositionHeader, PositionHeader);
+        slot.Clear();
+        slot[^1] = BitConverter.Int32BitsToSingle(position);
+        var cacheKey = new AttentionKey(batch.Layer, quantized, grid.ForReplay());
+        if (Replay(attentionGraphs, cacheKey, out _))
+        {
+            Interlocked.Increment(ref attentionGraphReplays);
+            Interlocked.Increment(ref attentionTokens);
+            if (grid.Flash)
+                Interlocked.Increment(ref flashTokens);
+            return;
+        }
+
+        var before = BeginCapture();
+        try
+        {
+            // A fixed negative offset from Q points to the position just before X.
+            var offset = batch.Header - 1 - batch.Q;
+            QueueAttention(batch, query, key, value, output, quantized, offset, cacheKey.Grid);
+        }
+        catch
+        {
+            AbortCapture();
+            throw;
+        }
+        EndCapture(attentionGraphs, cacheKey, before);
+    }
+
+    private void QueueAttention(in AttentionBatch batch, WeightMatrix query, WeightMatrix key,
+        WeightMatrix value, WeightMatrix output, bool quantized, int position, AttentionGrid grid)
+    {
+        var n = batch.Count;
+        UploadInput(0, batch.Q, quantized && query.Packed ? n * batch.Width : 0, batch.HostOffset);
+        ProjectQkv(query, key, value, n, batch.Header);
+        Attend(batch.Layer, position, n, batch.Heads, batch.KvHeads, batch.HeadWidth, batch.Epsilon,
+            batch.Q, batch.Attention, grid);
+        if (quantized && output.Packed)
+            Round(batch.Attention, n * output.Columns);
+        Multiply(output, batch.Attention, batch.Projected, n);
+        Download(batch.K, batch.OutputSize, batch.HostOffset + batch.Q, batch.Replayable);
+    }
+
+    // Tile addresses and expert IDs live in the pinned descriptor buffer.
+    // Replaying the upload reads each token's new selection. A fully device-
+    // routed layer instead captures its own immutable router and slot table.
+    private readonly record struct ExpertKey(int Tiles, int Ranks, int Selected, int Width, int Hidden,
+        bool Gate, bool Up, bool Down, DeviceRouter? Router);
+    private readonly Dictionary<ExpertKey, Captured> expertGraphs = [];
+
+    public int RunTiles(int tiles, int n, int ranks, int selected, int width, int hidden,
+        bool roundGate, bool roundUp, bool roundDown, DeviceRouter? router = null, RankPrefix prefix = default)
+    {
+        if (prefix.Tokens != 0 && (n == 1 || prefix.Tokens > n || prefix.Ranks > ranks ||
+            prefix.Inputs > selected || selected == n * ranks || router != null))
+            throw new ArgumentException("Rank prefixes require a mixed expert batch.");
+        if (roundGate != roundUp)
+        {
+            var src = tiles * TileFloats + (selected == n * ranks ? selected : prefix.Inputs);
+            Host(src, n * width).CopyTo(Host(src + n * width, n * width));
+        }
+        if (!GraphsEnabled || n != 1)
+            return QueueTiles(tiles, n, ranks, selected, width, hidden, roundGate, roundUp, roundDown, router, prefix);
+        var key = new ExpertKey(tiles, ranks, selected, width, hidden, roundGate, roundUp, roundDown, router);
+        if (Replay(expertGraphs, key, out var result))
+        {
+            Interlocked.Increment(ref expertGraphReplays);
+            return result;
+        }
+        var before = BeginCapture();
+        try
+        {
+            result = QueueTiles(tiles, n, ranks, selected, width, hidden, roundGate, roundUp, roundDown, router, prefix);
+        }
+        catch
+        {
+            AbortCapture();
+            throw;
+        }
+        EndCapture(expertGraphs, key, before, result);
+        return result;
     }
 
     private void QueueProjection(ReadOnlySpan<CpuMatVec.Projection> group, bool quantized, int width, int n)

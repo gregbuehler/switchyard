@@ -176,9 +176,24 @@ internal sealed class RemoteClient(Uri root) : IDisposable
                         Console.WriteLine($"CUDA  {gpu.Device} · {gpu.WeightBytes / 1048576.0:F1}{cap} MiB weights{placement}");
                         if (gpu.KvBytes > 0)
                             Console.WriteLine($"GPU attention  {gpu.KvBytes / 1048576.0:F1} MiB KV · {gpu.AttentionTokens} token/layer pairs");
+                        if (gpu.TensorPrefillTokens > 0)
+                            Console.WriteLine($"Tensor Core prefill  {gpu.TensorPrefillTokens} token/layer pairs");
+                        if (gpu.MoePrefillBatch > 0)
+                        {
+                            var range = gpu.MoePrefillMinimum > gpu.MoePrefillBatch ? "inactive" :
+                                $"{gpu.MoePrefillMinimum}–{gpu.MoePrefillBatch} tokens";
+                            Console.WriteLine($"MoE prefill  {gpu.MoePrecision} {range} · {gpu.MoePrefillTokens} processed · {gpu.MoePrefillBytes / 1048576.0:F1} MiB uploaded · {gpu.MoeCalibrationMs:F0} ms calibration");
+                        }
                         var total = gpu.DeviceAssignments + gpu.HostAssignments;
                         var share = total > 0 ? $" · {100.0 * gpu.DeviceAssignments / total:F1}% of assignments on GPU" : "";
                         Console.WriteLine($"GPU   {gpu.Experts} resident experts · {gpu.Launches} launches{share}");
+                        if (gpu.KvExperts)
+                            Console.WriteLine($"KV experts  {gpu.KvExpertBytes / 1048576.0:F1} MiB borrowed · {gpu.StreamedExperts} uploads · {gpu.PrefillReused} hits");
+                        if (gpu.PrefillBytes > 0)
+                        {
+                            var mode = gpu.AdaptivePrefill ? $"adaptive · {gpu.PrefillReused} reused · {gpu.PrefillSkipped} skipped" : "fixed";
+                            Console.WriteLine($"Prefill   {gpu.PrefillBytes / 1048576.0:F1} MiB slots · {gpu.StreamedExperts} uploads ({gpu.StreamedBytes / 1048576.0:F1} MiB) · {mode}");
+                        }
                         if (gpu.Placement == "prefetch")
                             Console.WriteLine($"Prefetch  {gpu.PrefetchHits}/{gpu.PrefetchEvaluated} next-token hits · {gpu.PrefetchBytes / 1048576.0:F1} MiB uploaded · {gpu.PrefetchSkipped} skipped");
                     }

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -24,6 +25,13 @@ internal static class CoderTools
             !template.Contains("</tools>") || !template.Contains("<parameters>"))
             return null;
 
+        // Unsloth's Coder template changes both the instructions and the
+        // rendering rules. Check the specific macro uses, not a model name.
+        const string unslothHeader = "\n\nYou have access to the following functions:\n\n";
+        var unsloth = template.Contains("macro render_item_list(") &&
+            template.Contains("render_item_list(param_fields.enum, 'enum')") &&
+            template.Contains("render_item_list(tool.parameters.required, 'required')") &&
+            template.Contains("args_value | string");
         const string prefix = "<|im_start|>system\n";
         string? system = null, header = null, instructions = null;
         foreach (var line in template.Split('\n'))
@@ -35,6 +43,7 @@ internal static class CoderTools
             if (literal.Length < 2 || literal[0] is not ('"' or '\'') || literal[^1] != literal[0])
                 continue;
             if (!literal.Contains("<|im_start|>system") && !literal.Contains("# Tools") &&
+                !(unsloth && literal.Contains("following functions:")) &&
                 !literal.Contains("<function="))
                 continue;
             // The supported Coder template uses both quote styles and escaped
@@ -46,7 +55,7 @@ internal static class CoderTools
                 var value = JsonSerializer.Deserialize<string>(literal)!;
                 if (value.StartsWith(prefix, StringComparison.Ordinal))
                     system = value[prefix.Length..];
-                else if (value.Contains("# Tools"))
+                else if (unsloth ? value == unslothHeader : value.Contains("# Tools"))
                     header = value;
                 else if (value.Contains("<tool_call>") && value.Contains("<parameter=") && value.Contains("</tool_call>"))
                     instructions = value;
@@ -57,15 +66,15 @@ internal static class CoderTools
             }
         }
         return system != null && header != null && instructions != null
-            ? new QwenTools(header + "<tools>", "\n</tools>" + instructions + "<|im_end|>\n", system)
+            ? new QwenTools(header + "<tools>", "\n</tools>" + instructions + "<|im_end|>\n", system, unsloth)
             : null;
     }
 
-    public static void Definition(StringBuilder prompt, ToolDefinition tool)
+    public static void Definition(StringBuilder prompt, ToolDefinition tool, bool unsloth)
     {
         prompt.Append("\n<function>\n<name>").Append(tool.Name).Append("</name>");
-        if (tool.Description != null)
-            Field(prompt, "description", tool.Description.Trim());
+        if (unsloth || tool.Description != null)
+            Field(prompt, "description", tool.Description?.Trim() ?? "");
         prompt.Append("\n<parameters>");
         if (tool.Parameters.TryGetProperty("properties", out var properties))
         {
@@ -80,27 +89,49 @@ internal static class CoderTools
                 Field(prompt, "name", property.Name);
                 if (schema.TryGetProperty("type", out var type))
                 {
-                    // The template uses Python's string representation for
-                    // type unions, while other schema arrays use JSON.
+                    // Both templates use Python's string representation for type unions.
                     if (type.ValueKind == JsonValueKind.String)
                         Field(prompt, "type", type.GetString()!);
                     else if (type.ValueKind == JsonValueKind.Array && type.EnumerateArray().All(t => t.ValueKind == JsonValueKind.String))
-                        Field(prompt, "type", "[" + string.Join(", ", type.EnumerateArray().Select(t => $"'{t.GetString()}'")) + "]");
+                        Field(prompt, "type", PythonRepr(type));
                     else
                         throw new ArgumentException("Expected a string or list of parameter types.", "tools");
                 }
                 if (schema.TryGetProperty("description", out var description) && description.ValueKind == JsonValueKind.String)
                     Field(prompt, "description", description.GetString()!.Trim());
+                if (unsloth)
+                    ItemList(prompt, schema, "enum");
                 foreach (var extra in schema.EnumerateObject())
-                    if (extra.Name is not ("type" or "name" or "description"))
-                        Field(prompt, extra.Name, Value(extra.Value));
+                {
+                    if (extra.Name is "type" or "description" ||
+                        (unsloth ? extra.Name is "enum" or "required" : extra.Name == "name"))
+                        continue;
+                    Field(prompt, extra.Name, unsloth && extra.Value.ValueKind == JsonValueKind.Array
+                        ? PythonRepr(extra.Value) : Value(extra.Value));
+                }
+                if (unsloth)
+                    ItemList(prompt, schema, "required");
                 prompt.Append("\n</parameter>");
             }
         }
-        foreach (var field in tool.Parameters.EnumerateObject())
-            if (field.Name is not ("type" or "properties"))
-                Field(prompt, field.Name, Value(field.Value));
+        if (unsloth)
+            ItemList(prompt, tool.Parameters, "required");
+        else
+            foreach (var field in tool.Parameters.EnumerateObject())
+                if (field.Name is not ("type" or "properties"))
+                    Field(prompt, field.Name, Value(field.Value));
         prompt.Append("\n</parameters>\n</function>");
+    }
+
+    private static void ItemList(StringBuilder prompt, JsonElement schema, string name)
+    {
+        if (!schema.TryGetProperty(name, out var list))
+            return;
+        if (list.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException($"Expected an array for {name}.", "tools");
+        if (list.GetArrayLength() > 0)
+            Field(prompt, name, "[" + string.Join(", ", list.EnumerateArray().Select(item =>
+                item.ValueKind == JsonValueKind.String ? "`" + item.GetString() + "`" : PythonRepr(item))) + "]");
     }
 
     private static bool ValidKey(string name) =>
@@ -114,17 +145,50 @@ internal static class CoderTools
         prompt.Append("\n<").Append(name).Append('>').Append(value).Append("</").Append(name).Append('>');
     }
 
-    public static void History(StringBuilder prompt, string name, JsonElement arguments)
+    public static void History(StringBuilder prompt, string name, JsonElement arguments, bool unsloth)
     {
         prompt.Append("<tool_call>\n<function=").Append(name).Append(">\n");
         foreach (var arg in arguments.EnumerateObject())
         {
-            var value = Value(arg.Value);
+            var value = unsloth && arg.Value.ValueKind != JsonValueKind.String ? PythonRepr(arg.Value) : Value(arg.Value);
             if (!ValidKey(arg.Name) || value.AsSpan().ContainsAny(Delimiters))
                 throw new ArgumentException("Invalid name or reserved Coder delimiter in function history.", "messages");
             prompt.Append("<parameter=").Append(arg.Name).Append(">\n").Append(value).Append("\n</parameter>\n");
         }
         prompt.Append("</function>\n</tool_call>");
+    }
+
+    // Unsloth applies Jinja's |string to past arguments, including nested
+    // lists and dictionaries. This is output formatting only. Never evaluate
+    // a Python literal when parsing a generated call or a client request.
+    private static string PythonRepr(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Array => "[" + string.Join(", ", value.EnumerateArray().Select(PythonRepr)) + "]",
+        JsonValueKind.Object => "{" + string.Join(", ", value.EnumerateObject().Select(
+            item => PythonString(item.Name) + ": " + PythonRepr(item.Value))) + "}",
+        JsonValueKind.String => PythonString(value.GetString()!),
+        _ => Value(value)
+    };
+
+    private static string PythonString(string value)
+    {
+        var quote = value.Contains('\'') && !value.Contains('"') ? '"' : '\'';
+        var text = new StringBuilder().Append(quote);
+        foreach (var rune in value.EnumerateRunes())
+        {
+            var c = rune.Value;
+            if (c == quote || c == '\\')
+                text.Append('\\').Append((char)c);
+            else if (c is '\n' or '\r' or '\t')
+                text.Append(c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t");
+            else if (c != ' ' && Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or
+                UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.SpaceSeparator or
+                UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned)
+                text.Append(c <= 255 ? $"\\x{c:x2}" : c <= 65535 ? $"\\u{c:x4}" : $"\\U{c:x8}");
+            else
+                text.Append(rune);
+        }
+        return text.Append(quote).ToString();
     }
 
     // Match the native template's scalar string conversion and its JSON

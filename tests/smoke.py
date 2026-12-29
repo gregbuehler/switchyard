@@ -18,10 +18,10 @@ def run(*args):
     return subprocess.check_output(CLI + list(args), cwd=ROOT, text=True, timeout=30)
 
 
-def post(root, prompt, limit, stream=False):
+def post(root, prompt, limit, stream=False, body_size=0):
     body = dict(model="stories15m", messages=[dict(role="user", content=prompt)],
                 temperature=0, max_completion_tokens=limit, stream=stream)
-    request = Request(root + "/v1/chat/completions", json.dumps(body).encode(),
+    request = Request(root + "/v1/chat/completions", json.dumps(body).encode().ljust(body_size),
                       headers={"Content-Type": "application/json"})
     return urlopen(request, timeout=10)
 
@@ -62,6 +62,8 @@ def main():
     assert hashlib.sha256(MODEL.read_bytes()).hexdigest() == "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
     assert run(str(MODEL), PROMPT, "24") == EXPECTED + "\n"
     assert run("run", MODEL.stem, PROMPT) == EXPECTED + "\n"
+    for mode in ("--lookup", "--adaptive-lookup"):
+        assert run("run", MODEL.stem, PROMPT, mode) == EXPECTED + "\n"
     profile = run("bench", MODEL.stem, PROMPT, "--max-tokens", "24", "--runs", "2", "--profile")
     assert profile.count("all 24 IDs match warm-up") == 2
     assert profile.count("steps 1-23 ") == 2
@@ -78,6 +80,14 @@ def main():
             with urlopen(root + "/v1/models", timeout=5) as response:
                 assert json.load(response)["data"][0]["id"] == "stories15m"
             assert run("run", "stories15m", PROMPT, "--remote", root) == EXPECTED + "\n"
+            # Whitespace isolates the HTTP boundary from the fixture's small token window.
+            with post(root, PROMPT, 24, body_size=1024 * 1024) as response:
+                assert json.load(response)["choices"][0]["message"]["content"] == EXPECTED
+            try:
+                with post(root, PROMPT, 24, body_size=1024 * 1024 + 1):
+                    raise AssertionError("Accepted an oversized request")
+            except HTTPError as error:
+                assert error.code == 413
             check_cancel(root, "prefill", " A" * 115, 4)
             check_cancel(root, "decode", PROMPT, 115)
             print("CLI, JSON, early streaming, busy slot, disconnects and recovery passed.")

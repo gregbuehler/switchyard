@@ -21,6 +21,11 @@ catch (Exception error) when (error is IOException or UnauthorizedAccessExceptio
 
 static async Task<int> MainAsync(string[] args)
 {
+    if (args is ["--version"])
+    {
+        Console.WriteLine($"Switchyard {typeof(Options).Assembly.GetName().Version!.ToString(3)}");
+        return 0;
+    }
     if (args is [] or ["--help"] or ["-h"] or ["help"])
     {
         Console.WriteLine(Options.Help);
@@ -123,6 +128,8 @@ static async Task<int> MainAsync(string[] args)
         }
         if (options.Chat)
             file.Text.RequireChat();
+        if (options.Lookup && file.Config.Hybrid)
+            throw new NotSupportedException("History lookup requires a target with KV rollback and no recurrent state.");
         var cuda = options.Cuda;
         if (cuda != null && cuda.Placement != CudaPlacement.RoundRobin)
         {
@@ -149,7 +156,7 @@ static async Task<int> MainAsync(string[] args)
 
     var interactive = options.Prompt == null && !Console.IsInputRedirected;
     var chatLoop = interactive && options.Chat;
-    var cache = model?.CreatePromptCache(options.CacheTokens(model.KvBytesPerToken, model.ContextLength, chatLoop),
+    var cache = model?.CreatePromptCache(options.CacheTokens(model.KvBytesPerToken, model.ContextLength, chatLoop && model.SupportsPromptCache),
         options.PromptCacheEntries, options.CacheContinuations);
     var cacheKey = chatLoop && remote != null ? Guid.NewGuid().ToString("N") : null;
     var history = new List<ChatMessage>();
@@ -234,12 +241,22 @@ static async Task<int> MainAsync(string[] args)
                         cancellation: cancel.Token, format: options.AnswerFormat, schema: schema)
                     : model!.CreateSession(prompt, options.Limit, cancellation: cancel.Token,
                         legacy: options.Command == "legacy", sampling: options.Sampling.Resolve());
-                session.Prefill(cancel.Token, cache);
+                if (options.Lookup)
+                {
+                    var result = SpeculativeDecoding.Generate(session, null, options.DraftTokens, cancel.Token,
+                        options.AdaptiveLookup, Write);
+                    if (stats)
+                        Console.Error.WriteLine($"Lookup        {result.Accepted}/{result.Proposed} accepted · {result.Skipped} skipped · {result.Rounds} rounds");
+                }
+                else
+                {
+                    session.Prefill(cancel.Token, cache);
+                    while (session.FinishReason == null)
+                        Write(session.Decode(cancel.Token).Text);
+                }
                 cachedTokens = cache == null ? null : session.CachedTokens;
-                while (session.FinishReason == null)
-                    Write(session.Decode(cancel.Token).Text);
                 count = session.CompletionTokens;
-                reason = session.FinishReason;
+                reason = session.FinishReason ?? throw new InvalidOperationException("Generation did not finish.");
                 thinkingTokens = session.Turn?.ThinkingTokens;
                 unfinished = session.Turn?.Unfinished == true;
             }

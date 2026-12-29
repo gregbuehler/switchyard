@@ -6,7 +6,7 @@ namespace Switchyard;
 
 // Read the fixed instructions around the tool definitions from the GGUF.
 // Never execute the template as code. Only Coder supplies a fallback system role.
-internal sealed record QwenTools(string Before, string After, string? DefaultSystem = null)
+internal sealed record QwenTools(string Before, string After, string? DefaultSystem = null, bool Unsloth = false)
 {
     public bool Coder => DefaultSystem != null;
     private static readonly JsonSerializerOptions Json = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
@@ -48,7 +48,7 @@ internal sealed record QwenTools(string Before, string After, string? DefaultSys
                 throw new ArgumentException("Expected unique function names and JSON Schema objects.", "tools");
             if (Coder)
             {
-                CoderTools.Definition(prompt, tool);
+                CoderTools.Definition(prompt, tool, Unsloth);
                 continue;
             }
             var function = new { name = tool.Name, description = tool.Description, parameters = tool.Parameters };
@@ -58,8 +58,9 @@ internal sealed record QwenTools(string Before, string After, string? DefaultSys
     }
 
     public static void History(StringBuilder prompt, ToolCall[] calls, IReadOnlyList<ChatMessage> messages,
-        ref int index, HashSet<string> ids, bool hasText, bool coder)
+        ref int index, HashSet<string> ids, bool hasText, QwenTools? template)
     {
+        var coder = template?.Coder == true;
         if (calls.Length == 0)
             throw new ArgumentException("Expected assistant function calls.", "messages");
         if (hasText && coder)
@@ -76,7 +77,7 @@ internal sealed record QwenTools(string Before, string After, string? DefaultSys
                 if (hasText)
                     prompt.Append('\n');
                 if (coder)
-                    CoderTools.History(prompt, call.Name, args.RootElement);
+                    CoderTools.History(prompt, call.Name, args.RootElement, template!.Unsloth);
                 else
                     prompt.Append("<tool_call>\n{\"name\": \"").Append(call.Name)
                         .Append("\", \"arguments\": ").Append(JsonSerializer.Serialize(args.RootElement)).Append("}\n</tool_call>");

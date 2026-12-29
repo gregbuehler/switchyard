@@ -42,6 +42,28 @@ public sealed class ExpertScheduleTests : IDisposable
     }
 
     [Fact]
+    public void SingleTokenRowJobsMatchSerialAcrossExpertCounts()
+    {
+        foreach (var active in new[] { 1, 2, 3 })
+        {
+            MoeFixture.Write(path, active: active, attention: true, layers: new([14, 12]));
+            using var file = new Gguf(path);
+            using var serial = new TransformerModel(file, cpu: new CpuOptions(threads: 1, quantize: true, batchSize: 1));
+            using var parallel = new TransformerModel(file,
+                cpu: new CpuOptions(threads: Math.Min(2, Environment.ProcessorCount), quantize: true, batchSize: 1));
+            var expected = serial.CreateSession("ABCACBBCA", 5);
+            var actual = parallel.CreateSession("ABCACBBCA", 5);
+            expected.Prefill(default);
+            actual.Prefill(default);
+            while (expected.FinishReason == null)
+            {
+                Assert.Equal(expected.Decode(default), actual.Decode(default));
+                Assert.True(expected.LastLogits.SequenceEqual(actual.LastLogits));
+            }
+        }
+    }
+
+    [Fact]
     public void CancellationAfterRoutingStopsBeforeReductionAndModelRemainsUsable()
     {
         MoeFixture.Write(path, width: 128, expertWidth: 128);
