@@ -200,11 +200,15 @@ internal sealed partial class Gguf : IDisposable
         }
     }
 
-    private void ReadHeader()
+    internal static void CheckVersion(BinaryReader reader)
     {
         if (reader.ReadUInt32() != 0x46554747 || reader.ReadUInt32() != 3)
             throw new InvalidDataException("Expected a little-endian GGUF version 3 file.");
+    }
 
+    private void ReadHeader()
+    {
+        CheckVersion(reader);
         var tensorCount = ReadCount();
         var metadataCount = ReadCount();
         for (var i = 0; i < metadataCount; i++)

@@ -4,12 +4,11 @@ For a packaged executable, start with [installation](installation.md). These sou
 
 ## CPU smoke run
 
-Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The following example uses a POSIX shell and curl from the repository root.
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). Run these commands in a POSIX shell from the repository root.
 
 ```sh
-mkdir -p models
-curl -fL https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf \
-  -o models/stories15M-q8_0.gguf
+dotnet run --project src/Switchyard -c Release -- \
+  pull ggml-org/tiny-llamas --file stories15M-q8_0.gguf --revision 99dd1a73db5a37100bd4ae633f4cfce6560e1567
 dotnet run --project src/Switchyard -c Release -- \
   models/stories15M-q8_0.gguf "Once upon a time" 24
 ```
@@ -84,9 +83,8 @@ To watch a loopback service over [SSH](cli.md#watch-a-service), save a remote wi
 `bench` defaults to the [Qwen3-0.6B Q8_0 fixture](../benchmarks/methodology.md#reference-artifacts). Download the pinned model once. The file is about 610 MiB. Packed weights occupy 604 MiB in memory, plus tokenizer, scratch and KV memory. Expanding weights to FP32 uses 2.22 GiB for weights alone.
 
 ```sh
-mkdir -p models
-curl -fL https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf \
-  -o models/Qwen3-0.6B-Q8_0.gguf
+dotnet run --project src/Switchyard -c Release -- \
+  pull Qwen/Qwen3-0.6B-GGUF --revision 23749fefcc72300e3a2ad315e1317431b06b590a
 dotnet run --project src/Switchyard -c Release -- bench
 ```
 

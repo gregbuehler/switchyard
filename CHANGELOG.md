@@ -4,6 +4,7 @@
 
 First developer preview of Switchyard, a local C# inference engine for GGUF models.
 
+- [Search Hugging Face and pull GGUFs](docs/guides/cli.md#download-from-hugging-face) into `./models`. Select a file or quantization, pin a revision and verify downloads with SHA-256.
 - Run a model in the terminal or serve it through [OpenAI Chat Completions](docs/guides/http-api.md). Stream replies, reuse prompt prefixes and monitor a local or remote service with `switchyard top`.
 - [Inspect a GGUF](docs/guides/cli.md) before loading it. The [compatibility table](README.md#compatibility) covers dense Qwen3, Qwen3 MoE, hybrid Qwen, Granite MoE and raw Llama completion.
 - Use [JSON Schema constraints](docs/guides/structured-output.md) for direct answers or call functions with supported Qwen templates. The client executes tools.

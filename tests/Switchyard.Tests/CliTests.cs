@@ -28,6 +28,16 @@ public sealed class CliTests
     }
 
     [Fact]
+    public async Task ExecutableOffersModelDiscoveryWithoutNetworkAccessForHelp()
+    {
+        var help = await Run("--help");
+        Assert.Contains(HuggingFace.SearchHelp, help);
+        Assert.Contains(HuggingFace.PullHelp, help);
+        Assert.Equal(HuggingFace.SearchHelp, await Run("search", "--help"));
+        Assert.Equal(HuggingFace.PullHelp, await Run("pull", "--help"));
+    }
+
+    [Fact]
     public async Task ExecutableReportsVersionAndRunsChat()
     {
         var version = typeof(Options).Assembly.GetName().Version!.ToString(3);

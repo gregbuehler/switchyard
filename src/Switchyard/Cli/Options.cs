@@ -4,9 +4,11 @@ namespace Switchyard;
 
 internal sealed class Options
 {
-    public const string Help = """
+    public const string Help = $"""
         Switchyard · local GGUF inference
           switchyard --version
+          {HuggingFace.SearchHelp}
+          {HuggingFace.PullHelp}
           switchyard list
           switchyard inspect <model>
           switchyard run [model] [prompt] [--chat] [--effort LEVEL] [--format integer|time | --json-schema FILE] [--max-tokens N] [--stats] [--remote name-or-URL]
@@ -28,6 +30,7 @@ internal sealed class Options
           switchyard top [--remote name-or-URL]
           switchyard <model.gguf> <prompt> [max-new-tokens]
 
+        Search public Hugging Face repos. Use pull <owner/repo> --list to see files and sizes.
         For --remote, use a saved name, an HTTP(S) root or ssh+http://user@host:8080.
         Use bench --monitor [--port N] to follow progress with status or top.
         Use a GGUF path or a name from ./models. Run without a prompt to type

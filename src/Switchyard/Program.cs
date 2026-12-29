@@ -32,6 +32,9 @@ static async Task<int> MainAsync(string[] args)
         return 0;
     }
 
+    if (args[0] is "search" or "pull")
+        return await HuggingFace.RunAsync(args);
+
     var settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".switchyard");
     var remotes = new Remotes(settings);
     if (args[0] == "compare")

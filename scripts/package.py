@@ -52,8 +52,10 @@ def package(rid, cross):
             f"Switchyard {tag} for {rid}\n\n"
             f"{prefix}{command} --version\n"
             f"{prefix}{command} --help\n"
-            f"{prefix}{command} run model.gguf --chat\n\n"
-            "Supply a supported GGUF separately. The .NET runtime is included.\n"
+            f"{prefix}{command} search Qwen3-0.6B\n"
+            f"{prefix}{command} pull Qwen/Qwen3-0.6B-GGUF --revision 23749fefcc72300e3a2ad315e1317431b06b590a\n"
+            f"{prefix}{command} run Qwen3-0.6B-Q8_0 --chat\n\n"
+            "The .NET runtime is included. The example downloads 610 MiB to ./models.\n"
             f"https://github.com/gregbuehler/switchyard/tree/{tag}#quickstart\n",
             encoding="utf-8")
         archive = Path(shutil.make_archive(str(work / name), "zip" if win else "gztar",

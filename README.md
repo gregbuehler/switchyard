@@ -30,15 +30,16 @@ Use `./bin/Switchyard` in place of `switchyard` below.
 
 </details>
 
-Download [Qwen3-0.6B Q8_0](docs/benchmarks/methodology.md#reference-artifacts) (610 MiB) and start a CPU chat. In Windows PowerShell, use `curl.exe`.
+Search Hugging Face, pull [Qwen3-0.6B Q8_0](docs/benchmarks/methodology.md#reference-artifacts) (610 MiB) and start a CPU chat. The revision pins the same file used in our benchmarks.
 
 ```sh
 switchyard --version
-curl -fL --create-dirs -o models/Qwen3-0.6B-Q8_0.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+switchyard search Qwen3-0.6B
+switchyard pull Qwen/Qwen3-0.6B-GGUF --revision 23749fefcc72300e3a2ad315e1317431b06b590a
 switchyard run Qwen3-0.6B-Q8_0 --chat
 ```
 
-Try a follow-up to see prompt reuse.
+`pull` verifies the download and saves it in `./models`. You can now chat offline from the same directory. Try a follow-up to see prompt reuse.
 
 ```text
 What does a railway switch do? Answer in one sentence.
@@ -48,7 +49,7 @@ Explain that to a five-year-old.
 
 After the second reply, check the timing and cached token count. Use `/clear` to reset or `/exit` to quit.
 
-**Already have a GGUF?** Pass its path to `switchyard inspect` to check chat support and `switchyard plan` to estimate memory. Short names resolve under `./models`.
+**Trying another model?** [List files and choose a quantization](docs/guides/cli.md#download-from-hugging-face) or pass an existing GGUF path to `switchyard inspect` to check chat support and `switchyard plan` to estimate memory.
 
 ## Connect an app
 

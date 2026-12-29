@@ -35,7 +35,7 @@ internal static class ModelLibrary
     public static string Choose(string[] models)
     {
         if (models.Length == 0)
-            throw new ArgumentException("No models available. For a local run, supply a GGUF path or follow the README download instructions.");
+            throw new ArgumentException("No models available. For a local run, supply a GGUF path or use 'switchyard search' and 'switchyard pull'.");
         if (models.Length == 1)
             return models[0];
         if (Console.IsInputRedirected)
@@ -59,7 +59,7 @@ internal static class ModelLibrary
     {
         var paths = Paths();
         if (paths.Length == 0)
-            Console.WriteLine("No GGUF files in ./models. Supply a local path or see the README for sample models.");
+            Console.WriteLine("No GGUF files in ./models. Supply a local path or try 'switchyard search Qwen3-0.6B'.");
         foreach (var path in paths)
             Console.WriteLine($"{Path.GetFileNameWithoutExtension(path),-32} {Size(path),13}");
     }

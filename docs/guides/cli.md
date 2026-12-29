@@ -24,6 +24,28 @@ switchyard status --remote desktop.local --json
 
 The URL port is the Switchyard port on the remote loopback interface. The client runs OpenSSH in batch mode using the existing SSH configuration, host keys and credentials. Confirm ordinary key-based SSH and TCP forwarding work first. No persistent tunnel or listening port on the client is needed. The same remote works with `run --remote`. Omit the username to use the SSH configuration.
 
+## Download from Hugging Face
+
+Search public GGUF repositories by name. Use `--list` to see the available files and sizes before downloading weights.
+
+```sh
+switchyard search Qwen3-0.6B --limit 5
+switchyard pull unsloth/Qwen3-0.6B-GGUF --list
+switchyard pull unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
+switchyard list
+switchyard inspect Qwen3-0.6B-Q4_K_M
+```
+
+`search` requests up to 10 repositories by default, sorted by downloads. Set `--limit` from 1 to 50. Results can include architectures and tensor types that Switchyard cannot run. Check [compatibility](../../README.md#compatibility) and the publisher’s model license before pulling.
+
+- If there’s one eligible file, `switchyard pull owner/repo` downloads it. With multiple files, it lists choices and exits. Rerun it with a selection.
+- `--quant Q4_K_M` matches a filename suffix, ignoring case. For an exact choice, use `--file Qwen3-0.6B-Q4_K_M.gguf` or the full path shown by `--list`, including any subdirectory.
+- `--revision` accepts a branch, tag or full commit ID. The [quickstart](../../README.md#quickstart) pins a commit. Without this flag, Switchyard resolves the default branch.
+
+`pull` writes the filename under `./models` in the current directory. It checks the size, SHA-256 and GGUF v3 header before making the file available. Repeat pulls verify and reuse matching files. A name collision leaves the existing file intact. Ctrl+C discards the partial download. The final path goes to stdout and progress goes to stderr.
+
+These commands use anonymous access to Hugging Face. Gated repositories, split GGUFs and multimodal projectors are excluded. After a pull, local `list`, `inspect`, `run` and `serve` work offline.
+
 ## Find and run a model
 
 - `tune MODEL [PROMPT]` measures greedy inference and [saves a local profile](tuning.md). Add `--tuned` to local `plan`, `run`, `serve` or `bench` to apply it. Approximate activations require a separate `--activations q8`.

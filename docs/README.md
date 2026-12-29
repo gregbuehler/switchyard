@@ -7,6 +7,7 @@ New to Switchyard? [Install the CLI](guides/installation.md), [chat with a small
 | Goal | Guide |
 | --- | --- |
 | Check a small model or build the Metal experiment | [Reference models and examples](guides/examples.md) |
+| Search Hugging Face and download a GGUF | [Model downloads](guides/cli.md#download-from-hugging-face) |
 | Select a model, run chat, set effort or watch a remote service | [Command line](guides/cli.md) |
 | Connect an application, stream text or handle tool calls | [HTTP API](guides/http-api.md) |
 | Return JSON or handle a coding agent’s tools | [Structured output](guides/structured-output.md) and [Qwen3-Coder tools](guides/coder-tools.md) |
