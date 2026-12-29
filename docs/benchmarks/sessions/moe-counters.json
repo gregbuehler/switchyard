@@ -1,0 +1,69 @@
+{
+  "binarySha256": "2cf9ade649c0973e7f85ac02258ff4554690bb5f082463ca80badb9b268fe9db",
+  "sessions": {
+    "switchyard-moe-2048-32": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "weightBytes": 4656087040,
+      "kvBytes": 3422552064,
+      "workspaceBytes": 390326816,
+      "experts": 1267,
+      "moePrefillBatch": 2048,
+      "moePrefillMinimum": 128,
+      "moeCalibrationMs": 1215.6303,
+      "moePrefillTokens": 31972,
+      "moePrefillBytes": 211622658048,
+      "moePrefillGroups": 6710,
+      "streamedExperts": 79731,
+      "deviceAssignments": 12394881,
+      "hostAssignments": 93183
+    },
+    "switchyard-moe-8192-a-32": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "weightBytes": 4656087040,
+      "kvBytes": 3422552064,
+      "workspaceBytes": 900334112,
+      "experts": 1267,
+      "moePrefillBatch": 8192,
+      "moePrefillMinimum": 128,
+      "moeCalibrationMs": 1234.5466,
+      "moePrefillTokens": 31972,
+      "moePrefillBytes": 73248178176,
+      "moePrefillGroups": 2260,
+      "streamedExperts": 27597,
+      "deviceAssignments": 12394881,
+      "hostAssignments": 93183
+    },
+    "switchyard-moe-8192-b-32": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "weightBytes": 4656087040,
+      "kvBytes": 3422552064,
+      "workspaceBytes": 900334112,
+      "experts": 1267,
+      "moePrefillBatch": 8192,
+      "moePrefillMinimum": 128,
+      "moeCalibrationMs": 1269.1384,
+      "moePrefillTokens": 31972,
+      "moePrefillBytes": 73248178176,
+      "moePrefillGroups": 2260,
+      "streamedExperts": 27597,
+      "deviceAssignments": 12394881,
+      "hostAssignments": 93183
+    },
+    "switchyard-moe-8192-c-32": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "weightBytes": 4656087040,
+      "kvBytes": 3422552064,
+      "workspaceBytes": 900334112,
+      "experts": 1267,
+      "moePrefillBatch": 8192,
+      "moePrefillMinimum": 128,
+      "moeCalibrationMs": 1270.0627,
+      "moePrefillTokens": 31972,
+      "moePrefillBytes": 73248178176,
+      "moePrefillGroups": 2260,
+      "streamedExperts": 27597,
+      "deviceAssignments": 12394881,
+      "hostAssignments": 93183
+    }
+  }
+}

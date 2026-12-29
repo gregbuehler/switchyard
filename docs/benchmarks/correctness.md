@@ -62,6 +62,8 @@ On Apple silicon, Qwen3-0.6B Q8_0 with four CPU threads and Q8 activations score
 
 ## Independent numerical check
 
+For longer histories, [replay a fixed corpus](fidelity.md) and compare numerical behavior by depth alongside a paired capability evaluation.
+
 The [reference generator](../../tests/peer/coder.c) uses [llama.cpp b13729](https://github.com/ggml-org/llama.cpp/releases/tag/b13729) on CPU with FP32 KV and flash attention disabled. Only the test assembly embeds its [capture](../../tests/peer/coder.json). Switchyard has no llama.cpp runtime or build dependency. We used the Windows x64 CPU archive with SHA-256 `3b6294cce190079e62d8d331557991d0ce88108451f1d34b4b187679eb6e1f4a`.
 
 The [numerical test](../../tests/Switchyard.Tests/CoderTests.cs) checks all 27 rendered prompt IDs, then eight next-token decisions for task 6. At each position it compares the scores of the peer's top eight tokens and the eight selected experts at every layer. After a disagreement it feeds the peer prefix back to Switchyard. Expert overlap ignores rank. First-expert agreement measures rank one separately. The CUDA check uses a smaller 1,408 MiB cap and 64 KV positions.

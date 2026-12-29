@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "modelSha256": "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
+  "captureSha256": "dc15ce12e243c305a1025b5f277d4361de01d675054b12e22858805fafa7fd3b",
+  "cpu": "Avx2 \u00B7 6 threads \u00B7 packed weights \u00B7 FP32 activations \u00B7 FP32 KV \u00B7 batch 128",
+  "cuda": null,
+  "device": null,
+  "metal": false,
+  "windows": {
+    "0": {
+      "rows": 512,
+      "referencePerplexity": 7.298852704033121,
+      "perplexity": 7.318434747811534,
+      "deltaNll": 0.002679300869920631,
+      "meanKl": 0.003411400490885198,
+      "p95Kl": 0.013548794079124356,
+      "maxKl": 0.13601922215911516,
+      "worstPosition": 0,
+      "top1": 0.98046875,
+      "top5Overlap": 0.96328125,
+      "largestDisagreementMargin": 0.3154640197753906,
+      "expertOverlap": 0.9805399576822916,
+      "firstExpert": 0.9704182942708334
+    }
+  },
+  "overall": {
+    "rows": 512,
+    "referencePerplexity": 7.298852704033121,
+    "perplexity": 7.318434747811534,
+    "deltaNll": 0.002679300869920631,
+    "meanKl": 0.003411400490885198,
+    "p95Kl": 0.013548794079124356,
+    "maxKl": 0.13601922215911516,
+    "worstPosition": 0,
+    "top1": 0.98046875,
+    "top5Overlap": 0.96328125,
+    "largestDisagreementMargin": 0.3154640197753906,
+    "expertOverlap": 0.9805399576822916,
+    "firstExpert": 0.9704182942708334
+  }
+}
