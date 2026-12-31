@@ -5,11 +5,11 @@
 [![MIT license](https://badgen.net/badge/license/MIT/blue)](LICENSE)
 [![Windows, Linux and macOS](https://badgen.net/badge/platforms/Windows%20%7C%20Linux%20%7C%20macOS/52667A)](docs/guides/installation.md#choose-a-build)
 
-Switchyard is a C# inference engine for running GGUF language models locally. Chat in a terminal or serve a model through the OpenAI Chat Completions API.
+Switchyard is a C# inference engine for running GGUF language models locally. Chat in a browser or terminal or serve a model through the OpenAI Chat Completions API.
 
 **Run models larger than VRAM** by [sharing work between the CPU and one NVIDIA GPU](#how-a-model-larger-than-vram-runs). CUDA is experimental. CPU inference works on Windows, Linux and macOS without GPU libraries or llama.cpp.
 
-**v0.1.0 developer preview** · [Install](docs/guides/installation.md) · [Supported models](#compatibility) · [API](docs/guides/http-api.md) · [Benchmarks](#performance-vs-llamacpp) · [Changelog](CHANGELOG.md)
+**v0.2.0 developer preview** · [Install](docs/guides/installation.md) · [Supported models](#compatibility) · [API](docs/guides/http-api.md) · [Benchmarks](#performance-vs-llamacpp) · [Changelog](CHANGELOG.md)
 
 ## Quickstart
 
@@ -59,6 +59,8 @@ Exit chat and start the server.
 switchyard serve Qwen3-0.6B-Q8_0 --model-id local --monitor
 ```
 
+Open [Switchyard in your browser](http://127.0.0.1:8080/) to chat with the loaded model. Press Enter to send or Shift+Enter for a new line. Use the sliders button to adjust temperature and the output token limit. Reloading the page or choosing **New chat** clears the conversation.
+
 Use **`http://127.0.0.1:8080/v1`** and model **`local`** in an OpenAI client. The CLI takes the server root without `/v1`. Try these commands in a second terminal.
 
 ```sh
@@ -96,7 +98,7 @@ Use `switchyard run model.gguf --chat --cuda --stats` for [automatic GPU budgeti
 | `granitemoe` | [Granite 3.1 1B-A400M Instruct](docs/architecture/granite.md) with direct chat |
 | `llama` | Raw text completion, including the [27 MB TinyStories example](docs/guides/examples.md#cpu-smoke-run) |
 
-Support depends on the tokenizer, chat template and [tensor types](docs/architecture/k-quants.md). The [CUDA fast path](docs/guides/cuda.md#large-moe-prompts) has additional layout requirements.
+The browser sends conversation history for chat models and one prompt at a time for raw completion models. Support depends on the tokenizer, chat template and [tensor types](docs/architecture/k-quants.md). The [CUDA fast path](docs/guides/cuda.md#large-moe-prompts) has additional layout requirements.
 
 ## Performance vs. llama.cpp
 

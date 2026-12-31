@@ -78,6 +78,23 @@ internal static class Service
                 Cuda = model.Cuda?.Stats
             });
 
+        void Asset(string path, string name, string type)
+        {
+            app.MapGet(path, (HttpResponse response) =>
+            {
+                response.Headers.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+                response.Headers.CacheControl = "no-store";
+                return Results.Stream(typeof(Service).Assembly.GetManifestResourceStream($"Switchyard.Web.{name}")!, type);
+            });
+        }
+
+        Asset("/", "index.html", "text/html; charset=utf-8");
+        Asset("/chat.css", "chat.css", "text/css");
+        Asset("/chat.js", "chat.js", "text/javascript");
+        Asset("/rail.svg", "rail.svg", "image/svg+xml");
+        Asset("/switch.svg", "switch.svg", "image/svg+xml");
+        app.MapGet("/chat/config", () => new { id, model.SupportsChat, model.ContextLength });
+
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         app.MapGet("/v1/models", () => new
         {

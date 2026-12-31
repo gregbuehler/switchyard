@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Open the URL printed by `switchyard serve` to [chat in your browser](README.md#connect-an-app). The interface ships inside the executable and works offline.
+- Stream plain-text replies, stop generation, see output token counts and adjust temperature or the output limit. Conversation history lives in the current tab. Raw completion models receive only the latest prompt.
+
 ## 0.1.0
 
 First developer preview of Switchyard, a local C# inference engine for GGUF models.

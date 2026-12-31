@@ -10,7 +10,7 @@ The [CI workflow](../.github/workflows/ci.yml) builds the same three self-contai
 
 ## Prepare a version
 
-1. Set `Version` in [Switchyard.csproj](../src/Switchyard/Switchyard.csproj) to three decimal components, for example `0.1.0`. The CLI reads the assembly version and [packaging](../scripts/package.py) checks the tag against the project. Branches and suffixes such as `-rc.1` cannot trigger publication.
+1. Set `Version` in [Switchyard.csproj](../src/Switchyard/Switchyard.csproj) to three decimal components, for example `0.2.0`. The CLI reads the assembly version and [packaging](../scripts/package.py) checks the tag against the project. Branches and suffixes such as `-rc.1` cannot trigger publication.
 2. Update the [changelog](../CHANGELOG.md), [installation examples](guides/installation.md) and [compatibility table](../README.md#compatibility). Identify experimental features and any hardware that has not been verified.
 3. Review the intended commit and its history for credentials, private data, large files and model weights. Check the [MIT license](../LICENSE), third-party notices and fixture redistribution terms. Review the visibility of build logs and artifacts.
 4. Run the [contributor checks](../CONTRIBUTING.md) on a clean checkout. Repeat optional integrations for changes to accelerators, real-model templates or tool handling. The CI smoke test runs a synthetic MoE on CPU.
@@ -34,8 +34,8 @@ On Windows, `py -3` can replace `python3`. An archive lands in `artifacts/` afte
 Once the candidate has been approved, create an annotated tag on the tested commit. **Pushing this tag publishes the release.** Replace the example version when preparing later releases.
 
 ```sh
-git tag -a v0.1.0 -m "Switchyard v0.1.0" <tested-commit-sha>
-git push origin refs/tags/v0.1.0
+git tag -a v0.2.0 -m "Switchyard v0.2.0" <tested-commit-sha>
+git push origin refs/tags/v0.2.0
 ```
 
 Only the publishing job has `contents: write`. It uses the workflow token, verifies the remote commit and checks the downloaded archives against `SHA256SUMS`. The repository must allow GitHub Actions to create releases. No personal token is needed.

@@ -16,6 +16,7 @@ Point an OpenAI client at a Switchyard base URL ending in `/v1`, discover a serv
 
 | Request | Result |
 | --- | --- |
+| `GET /` | Built-in browser chat. It reads the model ID, chat support and context length from `GET /chat/config` and streams text through the completions endpoint. |
 | `GET /v1/models` | `200` with `{"object":"list","data":[{"id":"example-chat","object":"model","created":1798281600,"owned_by":"switchyard"}]}` for one ready model. |
 | `POST /v1/chat/completions` | `200` with one assistant choice as JSON, or a sequence of server-sent events when `stream` is true. |
 

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Switchyard</title>
+  <link rel="icon" href="/switch.svg">
+  <link rel="stylesheet" href="/chat.css">
+  <script defer src="/chat.js"></script>
+</head>
+<body>
+  <header>
+    <img src="/switch.svg" width="34" alt="">Switchyard
+    <span id="status" role="status">Connecting</span>
+    <button id="clear"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>New chat</button>
+  </header>
+  <main>
+    <section id="welcome">
+      <img src="/rail.svg" alt="" width="430" height="144">
+      <h1>What’s on your mind?</h1>
+    </section>
+    <section id="thread" aria-label="Conversation" role="log" hidden></section>
+    <div id="dock">
+      <div id="error" role="alert"></div>
+      <form>
+        <textarea rows="2" placeholder="Message Switchyard…" aria-label="Message" autofocus></textarea>
+        <div class="tools">
+          <svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+          <span id="model">Loading model…</span>
+          <button type="button" aria-label="Generation settings" title="Generation settings" popovertarget="settings">
+            <svg viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+          </button>
+          <button id="send" disabled aria-label="Send message" title="Send message">
+            <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+          </button>
+        </div>
+      </form>
+      <div id="ideas">
+        <button data-prompt="Explain how a railway switch works in simple terms."><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9zM10 21h4"/></svg>Explain a concept</button>
+        <button data-prompt="Write a Python function to find duplicate items in a list."><svg viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>Write code</button>
+        <button data-prompt="Suggest five weekend projects I could build with a local language model."><svg viewBox="0 0 24 24"><path d="m10 5 2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 2v6m-3-3h6"/></svg>Brainstorm ideas</button>
+      </div>
+    </div>
+  </main>
+  <div id="settings" popover>
+    <strong>Generation settings</strong>
+    <label>Temperature <input type="number" min="0" max="2" step="any" placeholder="Default" id="temp"></label>
+    <label>Max output tokens <input type="number" min="1" placeholder="Auto" id="limit"></label>
+    <button id="reset">Reset defaults</button>
+    <button id="apply">Done</button>
+  </div>
+</body>
+</html>

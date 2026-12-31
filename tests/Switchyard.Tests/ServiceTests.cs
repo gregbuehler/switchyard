@@ -29,6 +29,32 @@ public sealed class ServiceTests : IAsyncLifetime
         model.Dispose();
     }
 
+    [Theory]
+    [InlineData("/", "text/html")]
+    [InlineData("/chat.js", "text/javascript")]
+    [InlineData("/chat.css", "text/css")]
+    [InlineData("/rail.svg", "image/svg+xml")]
+    [InlineData("/switch.svg", "image/svg+xml")]
+    public async Task BrowserAssetsAreEmbedded(string path, string type)
+    {
+        using var response = await client.GetAsync(path);
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(type, response.Content.Headers.ContentType?.MediaType);
+        Assert.NotEmpty(await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task BrowserUsesLoadedModelWithoutMonitoring()
+    {
+        await using var host = Service.Create(model, "browser", 0, monitor: false);
+        await host.StartAsync();
+        using var browser = new HttpClient { BaseAddress = new Uri(host.Urls.Single()) };
+        var config = await browser.GetFromJsonAsync<JsonElement>("chat/config");
+        Assert.Equal("browser", config.GetProperty("id").GetString());
+        Assert.Equal(model.SupportsChat, config.GetProperty("supportsChat").GetBoolean());
+        Assert.Equal(model.ContextLength, config.GetProperty("contextLength").GetInt32());
+    }
+
     [Fact]
     public async Task DiscoveryJsonAndRemoteStreamingAgree()
     {

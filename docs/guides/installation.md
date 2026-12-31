@@ -4,13 +4,13 @@ The CLI, local server and remote monitor share one executable. A self-contained 
 
 ## Choose a build
 
-Look for a matching archive and `SHA256SUMS` on [GitHub Releases](https://github.com/gregbuehler/switchyard/releases). If the version you want is still in development, [build from source](#build-from-source). The examples below use v0.1.0.
+Look for a matching archive and `SHA256SUMS` on [GitHub Releases](https://github.com/gregbuehler/switchyard/releases). If the version you want is still in development, [build from source](#build-from-source). The examples below use v0.2.0.
 
 | Platform | Archive | Execution |
 | --- | --- | --- |
-| Windows x64 | `switchyard-v0.1.0-win-x64.zip` | CPU, optional NVIDIA CUDA |
-| Linux x64 with glibc | `switchyard-v0.1.0-linux-x64.tar.gz` | CPU, optional NVIDIA CUDA |
-| macOS on Apple silicon | `switchyard-v0.1.0-osx-arm64.tar.gz` | CPU |
+| Windows x64 | `switchyard-v0.2.0-win-x64.zip` | CPU, optional NVIDIA CUDA |
+| Linux x64 with glibc | `switchyard-v0.2.0-linux-x64.tar.gz` | CPU, optional NVIDIA CUDA |
+| macOS on Apple silicon | `switchyard-v0.2.0-osx-arm64.tar.gz` | CPU |
 
 Start on CPU. [CUDA](cuda.md) needs a compatible NVIDIA driver and model layout. The [Metal projection experiment](examples.md#experimental-metal-projection) is available in a separate benchmark build. Preview binaries lack publisher signatures and macOS notarization.
 
@@ -20,8 +20,8 @@ Run these commands from the download directory. Choose the archive for the curre
 
 ```sh
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) build=switchyard-v0.1.0-osx-arm64 ;;
-  Linux-x86_64) build=switchyard-v0.1.0-linux-x64 ;;
+  Darwin-arm64) build=switchyard-v0.2.0-osx-arm64 ;;
+  Linux-x86_64) build=switchyard-v0.2.0-linux-x64 ;;
   *) echo "Use the source build for this platform" >&2; exit 1 ;;
 esac
 awk -v f="$build.tar.gz" '$2 == f' SHA256SUMS | shasum -a 256 -c -
@@ -42,7 +42,7 @@ For a persistent installation, move the extracted directory to a permanent locat
 Run these commands in the download directory. The script checks the ZIP against the matching line in `SHA256SUMS` before extraction.
 
 ```powershell
-$build = 'switchyard-v0.1.0-win-x64'
+$build = 'switchyard-v0.2.0-win-x64'
 $archive = "$build.zip"
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash
 if ((Get-Content -LiteralPath SHA256SUMS) -notcontains "$hash  $archive") {
